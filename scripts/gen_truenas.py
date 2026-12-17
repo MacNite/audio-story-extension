@@ -101,6 +101,8 @@ services:
       HOERWERK_ADMIN_USER: admin
       HOERWERK_ADMIN_PASSWORD: "BITTE_AENDERN_ADMINPASSWORT"
       HOERWERK_COOKIE_SECURE: "false"
+      # Nur bei Reverse-Proxy, der den Host umschreibt: z. B. "https://hoerwerk.example.org"
+      HOERWERK_TRUSTED_ORIGINS: ""
     volumes: *volumes
     depends_on: *depends
     networks: [internal, egress]

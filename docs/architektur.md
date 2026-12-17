@@ -75,7 +75,8 @@ gesamte Projektverzeichnis entfernt, inklusive abgeleiteter Stimmdateien.
 ## Sicherheit
 
 * Anmeldung mit Argon2-Passworthash, Sitzungs-Cookie `HttpOnly`/`SameSite=Strict`, CSRF-Token für alle
-  schreibenden Anfragen plus Origin-Prüfung, Login-Bremse.
+  schreibenden Anfragen plus Origin-Prüfung (Herkunft muss zum Host samt Port passen, den nginx
+  weiterreicht; weitere Adressen nur über `HOERWERK_TRUSTED_ORIGINS`), Login-Bremse.
 * Pfade werden ausschließlich serverseitig aus IDs gebildet und gegen das Datenverzeichnis geprüft.
 * Uploads: Größenlimit, Endungs-Whitelist, Inhaltsprüfung mit ffprobe, Prüfsumme gegen Duplikate.
 * Logs enthalten keine Inhalte (keine Transkripte oder Skripttexte), nur Auftragsarten, IDs und

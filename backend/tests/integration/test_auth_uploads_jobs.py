@@ -30,6 +30,16 @@ def test_login_csrf_and_origin(client: Any) -> None:
         "/api/projects", json={"title": "A"}, headers={"X-CSRF-Token": token, "Origin": "http://testserver"}
     )
     assert ok.status_code == 200
+    # Hinter nginx: Host samt Port (z. B. TrueNAS-Port) muss zur Herkunft des Browsers passen
+    proxied = {"X-CSRF-Token": token, "X-Forwarded-Host": "nas.local:30080"}
+    with_port = client.post(
+        "/api/projects", json={"title": "B"}, headers={**proxied, "Origin": "http://nas.local:30080"}
+    )
+    assert with_port.status_code == 200
+    without_port = client.post(
+        "/api/projects", json={"title": "B"}, headers={**proxied, "Origin": "http://nas.local"}
+    )
+    assert without_port.status_code == 403
     client.post("/api/auth/logout", headers={"X-CSRF-Token": token})
     assert client.get("/api/auth/me").status_code == 401
 

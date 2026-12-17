@@ -139,7 +139,9 @@ den [Abnahmetest](abnahme.md) ausführen.
 * Die Anmeldung ist immer aktiv. Fehlversuche werden gebremst.
 * Für Zugriff von außerhalb des LANs **keine Portweiterleitung** im Router einrichten. Verwenden Sie
   ein VPN (z. B. WireGuard/Tailscale) oder einen HTTPS-Reverse-Proxy. Bei HTTPS davor
-  `HOERWERK_COOKIE_SECURE: "true"` setzen.
+  `HOERWERK_COOKIE_SECURE: "true"` setzen. Reicht der Reverse-Proxy den ursprünglichen Host-Header
+  nicht weiter, werden Änderungen mit „Anfrage von fremder Herkunft abgelehnt“ blockiert; dann die
+  öffentliche Adresse eintragen: `HOERWERK_TRUSTED_ORIGINS: "https://hoerwerk.example.org"`.
 
 ## 7. Diagnose
 

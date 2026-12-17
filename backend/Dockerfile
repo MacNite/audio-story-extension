@@ -76,7 +76,8 @@ FROM runtime-base AS api
 COPY --from=deps-api /opt/venv /opt/venv
 COPY --from=deps-api /app /app
 WORKDIR /app
-ENV HOERWERK_ROLE=api
+# Laufzeit-Caches (numba über librosa, matplotlib) nur im beschreibbaren tmpfs (read-only-Container)
+ENV HOERWERK_ROLE=api NUMBA_CACHE_DIR=/tmp/numba-cache MPLCONFIGDIR=/tmp/matplotlib
 USER 568:568
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=6s --start-period=60s --retries=3 CMD ["python", "-m", "hoerwerk", "healthcheck"]
@@ -86,7 +87,8 @@ FROM runtime-base AS worker-asr
 COPY --from=deps-asr /opt/venv /opt/venv
 COPY --from=deps-api /app /app
 WORKDIR /app
-ENV HOERWERK_ROLE=worker-asr
+# Laufzeit-Caches (numba über librosa, matplotlib) nur im beschreibbaren tmpfs (read-only-Container)
+ENV HOERWERK_ROLE=worker-asr NUMBA_CACHE_DIR=/tmp/numba-cache MPLCONFIGDIR=/tmp/matplotlib
 USER 568:568
 HEALTHCHECK --interval=30s --timeout=6s --start-period=90s --retries=3 CMD ["python", "-m", "hoerwerk", "healthcheck"]
 CMD ["python", "-m", "hoerwerk", "worker"]
@@ -95,7 +97,8 @@ FROM runtime-base AS worker-tts
 COPY --from=deps-tts /opt/venv /opt/venv
 COPY --from=deps-api /app /app
 WORKDIR /app
-ENV HOERWERK_ROLE=worker-tts
+# Laufzeit-Caches (numba über librosa, matplotlib) nur im beschreibbaren tmpfs (read-only-Container)
+ENV HOERWERK_ROLE=worker-tts NUMBA_CACHE_DIR=/tmp/numba-cache MPLCONFIGDIR=/tmp/matplotlib
 USER 568:568
 HEALTHCHECK --interval=30s --timeout=6s --start-period=120s --retries=3 CMD ["python", "-m", "hoerwerk", "healthcheck"]
 CMD ["python", "-m", "hoerwerk", "worker"]

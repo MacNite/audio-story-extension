@@ -10,10 +10,10 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 PLACEHOLDER_MARKERS = ("BITTE_AENDERN", "CHANGE_ME", "changeme", "ERSETZEN")
 
@@ -49,7 +49,9 @@ class Settings(BaseSettings):
     max_upload_bytes: int = 20 * 1024**3  # 20 GiB je Datei
     max_chunk_bytes: int = 64 * 1024**2  # 64 MiB je Upload-Teil
     min_free_bytes: int = 2 * 1024**3  # Reserve, die nie belegt wird
-    trusted_origins: list[str] = Field(default_factory=list)
+    # Zusätzlich erlaubte Herkunft schreibender Anfragen (kommagetrennt), z. B. hinter einem
+    # Reverse-Proxy, der den Host-Header umschreibt: https://hoerwerk.example.org
+    trusted_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
     # --- Rechenressourcen ---
     cpu_threads: int = 4
@@ -109,7 +111,7 @@ class Settings(BaseSettings):
     @classmethod
     def _split_origins(cls, v: object) -> object:
         if isinstance(v, str):
-            return [o.strip() for o in v.split(",") if o.strip()]
+            return [o.strip().rstrip("/") for o in v.split(",") if o.strip()]
         return v
 
     # ------------------------------------------------------------------

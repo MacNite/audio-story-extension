@@ -41,7 +41,8 @@ def ok(name: str, cond: bool, detail: Any = "") -> None:
 
 class Api:
     def __init__(self, client: httpx.Client | None = None) -> None:
-        self.c = client or httpx.Client(base_url=BASE, timeout=120, trust_env=False)
+        # Wie ein Browser: Origin mit Schema, Host und Port (prüft die Herkunftsprüfung hinter nginx)
+        self.c = client or httpx.Client(base_url=BASE, timeout=120, trust_env=False, headers={"Origin": BASE})
         self.csrf = ""
 
     def login(self) -> None:
@@ -182,6 +183,12 @@ def run(api: Api) -> None:
     api.login()
     r = api.c.post("/api/projects", json={"title": "x"})
     ok("Schreiben ohne CSRF-Token abgelehnt", r.status_code == 403)
+    r = api.c.post(
+        "/api/projects",
+        json={"title": "x"},
+        headers={"X-CSRF-Token": api.csrf, "Origin": "https://angreifer.example"},
+    )
+    ok("Schreiben von fremder Herkunft abgelehnt", r.status_code == 403)
 
     p = api.post("/api/projects", {"title": "Sandvik – Fortsetzung", "description": "E2E"})
     pid = p["id"]

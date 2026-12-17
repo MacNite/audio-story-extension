@@ -21,6 +21,11 @@ USER root
 RUN rm -f /etc/nginx/conf.d/default.conf \
  && mkdir -p /etc/nginx/snippets /etc/nginx/templates \
  && sed -i 's#include /etc/nginx/conf.d/\*.conf;#include /etc/nginx/conf.d/*.conf;\n    include /tmp/nginx-conf/*.conf;#' /etc/nginx/nginx.conf
+# /tmp ist im Betrieb ein leeres tmpfs (read_only-Container): Zielordner für die gerenderte
+# Konfiguration vor dem envsubst-Schritt (20-envsubst-on-templates.sh) anlegen.
+RUN printf '#!/bin/sh\nset -e\nmkdir -p "${NGINX_ENVSUBST_OUTPUT_DIR:-/tmp/nginx-conf}"\n' \
+      > /docker-entrypoint.d/05-hoerwerk-conf-dir.sh \
+ && chmod 755 /docker-entrypoint.d/05-hoerwerk-conf-dir.sh
 COPY deploy/nginx/security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY deploy/nginx/default.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=build /src/dist /usr/share/nginx/html
