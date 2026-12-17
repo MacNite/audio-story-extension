@@ -24,5 +24,5 @@ sleep 3
 for role in worker worker-asr worker-tts; do
   (cd backend && HOERWERK_ROLE=$role ../$PY -m hoerwerk worker) & pids+=($!)
 done
-echo "Hörwerk (Testmodus) läuft: API http://127.0.0.1:${HOERWERK_PORT:-8000}/api/docs"
+echo "Hörwerk (Testmodus) läuft: API http://127.0.0.1:${HOERWERK_PORT:-8000}/api/openapi.json"
 wait

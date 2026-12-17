@@ -1,0 +1,702 @@
+/** Typen der Hörwerk-REST-API (siehe backend/hoerwerk/api/*.py). */
+
+export type StepStatus =
+  | 'offen'
+  | 'in_arbeit'
+  | 'laeuft'
+  | 'fertig'
+  | 'freigegeben'
+  | 'veraltet'
+  | 'fehler'
+  | 'gesperrt'
+
+export interface StepError {
+  job_id: string
+  kind: string
+  message: string | null
+  hint: string | null
+}
+
+export interface StepInfo {
+  n: number
+  key: string
+  title: string
+  status: StepStatus
+  detail: string
+  next_action: string
+  stale: string[]
+  last_error?: StepError
+}
+
+export interface Project {
+  id: string
+  title: string
+  description: string
+  meta: Record<string, string>
+  has_cover: boolean
+  last_step: number
+  sources: number
+  duration_s: number
+  created_at: string
+  updated_at: string
+  voices_adopted_at: string | null
+  speakers_confirmed_at: string | null
+  steps?: StepInfo[]
+  current_step?: { n: number; title: string; status: StepStatus }
+  active_jobs?: number
+}
+
+export type JobStatus = 'queued' | 'waiting' | 'running' | 'paused' | 'succeeded' | 'failed' | 'cancelled'
+
+export interface JobProgress {
+  step?: string
+  chapter?: string
+  done?: number
+  total?: number
+  eta_seconds?: number | null
+  message?: string
+  block?: string
+}
+
+export interface Job {
+  id: string
+  project_id: string | null
+  kind: string
+  label: string
+  status: JobStatus
+  control: string
+  params: Record<string, unknown>
+  result: Record<string, unknown>
+  progress: JobProgress
+  error: string | null
+  error_hint: string | null
+  attempts: number
+  created_at: string | null
+  started_at: string | null
+  finished_at: string | null
+}
+
+export const ACTIVE_JOB_STATES: readonly JobStatus[] = ['queued', 'waiting', 'running', 'paused']
+export const TERMINAL_JOB_STATES: readonly JobStatus[] = ['succeeded', 'failed', 'cancelled']
+
+export interface DiskStatus {
+  total: number
+  used: number
+  free: number
+}
+
+// ---------------------------------------------------------------- Schritt 1
+export interface SourceChapter {
+  idx: number
+  title: string
+  start: number
+  end: number
+}
+
+export type SourceStatus = 'uploaded' | 'analyzing' | 'ready' | 'error'
+export type TranscriptStatus = 'none' | 'queued' | 'running' | 'ready' | 'approved' | 'error'
+
+export interface Source {
+  id: string
+  project_id: string
+  original_filename: string
+  display_name: string
+  ext: string
+  sha256: string
+  size_bytes: number
+  format_name: string | null
+  codec: string | null
+  duration_s: number | null
+  sample_rate: number | null
+  channels: number | null
+  bit_rate: number | null
+  tags: Record<string, string>
+  sort_order: number
+  use_text: boolean
+  use_voice: boolean
+  rights_confirmed_at: string | null
+  duplicate_of_id: string | null
+  status: SourceStatus
+  error: string | null
+  transcript_status: TranscriptStatus | string
+  transcript_rev: number
+  transcript_approved_at: string | null
+  diarization_status: string
+  segments: number
+  chapters: SourceChapter[]
+  has_peaks: boolean
+}
+
+export interface SourceList {
+  sources: Source[]
+  disk: DiskStatus
+  rights_statement: string
+}
+
+export interface UploadInfo {
+  id: string
+  filename: string
+  size: number
+  offset: number
+  status: 'open' | 'complete' | 'aborted'
+  source_id: string | null
+  chunk_size: number
+}
+
+export interface Peaks {
+  duration: number
+  points: number
+  peaks: number[]
+}
+
+export interface RegionPeaks {
+  start: number
+  end: number
+  peaks: number[]
+}
+
+// ---------------------------------------------------------------- Schritt 2
+export interface Word {
+  w: string
+  s: number
+  e: number
+  p?: number
+}
+
+export interface Segment {
+  id: string
+  source_id: string
+  chapter_idx: number
+  position: number
+  start: number
+  end: number
+  text: string
+  words: Word[]
+  uncertain: boolean
+  edited: boolean
+  speaker_id: string | null
+  role_id: string | null
+  speaker_overlap: boolean
+  speaker_ambiguous: boolean
+  speaker_manual: boolean
+  source_name?: string
+}
+
+export interface Transcript {
+  source_id: string
+  status: string
+  rev: number
+  approved_at: string | null
+  undo_available: number
+  segments: Segment[]
+  uncertain_count: number
+}
+
+export interface BoundaryIssue {
+  segment_id: string
+  kind: string
+  at: number
+  words?: string
+  gap?: number
+}
+
+export interface BoundaryCheck {
+  issues: BoundaryIssue[]
+  checked: number
+}
+
+// ---------------------------------------------------------------- Schritt 3
+export interface Clip {
+  id: string
+  speaker_id: string
+  source_id: string
+  start: number
+  end: number
+  duration: number
+  ref_text: string
+  ref_text_edited: boolean
+  score: number
+  metrics: Record<string, number>
+  warnings: string[]
+  favorite: boolean
+  manual: boolean
+}
+
+export interface Speaker {
+  id: string
+  label: string
+  name: string
+  color: string
+  source_id: string
+  source_name: string
+  speech_seconds: number
+  segments: number
+  ambiguous: number
+  overlap: number
+  manual: boolean
+  clips: Clip[]
+  has_embedding: boolean
+}
+
+export interface Evidence {
+  segment_id: string
+  quote: string
+}
+
+export interface Role {
+  id: string
+  name: string
+  description: string
+  kind: 'character' | 'narrator'
+  color: string
+  speaker_ids: string[]
+  voice_id: string | null
+  suggested: boolean
+  confirmed: boolean
+  confidence: number | null
+  evidence: Evidence[]
+}
+
+export interface SpeakerMatch {
+  id: string
+  a: string
+  b: string
+  similarity: number
+}
+
+export interface SpeakerOverview {
+  speakers: Speaker[]
+  matches: SpeakerMatch[]
+  roles: Role[]
+}
+
+// ---------------------------------------------------------------- Schritt 4
+export interface ParamSpec {
+  key: string
+  label: string
+  min: number
+  max: number
+  step: number
+  default: number
+  help: string
+  post: boolean
+}
+
+export interface TtsEngine {
+  engine: string
+  label: string
+  clone: boolean
+  design: boolean
+  standard: boolean
+  languages: string[]
+  cpu_note: string
+  params: ParamSpec[]
+  available: boolean
+  unavailable_reason: string | null
+  test_only: boolean
+}
+
+export interface VoiceVersion {
+  id: string
+  voice_id: string
+  version: number
+  engine: string
+  model_id: string
+  model_revision: string
+  ref_text: string | null
+  has_ref_audio: boolean
+  standard_voice: string | null
+  params: Record<string, number>
+  origin: Record<string, unknown>
+  consent_id: string | null
+  confirmed_at: string | null
+  created_at: string
+}
+
+export interface VoiceCandidate {
+  id: string
+  instruct: string
+  text: string
+  seed: number
+  engine: string
+  model_id: string
+  duration: number | null
+  selected: boolean
+  created_at: string
+}
+
+export interface Consent {
+  id: string
+  scope: string
+  statement: string
+  confirmed_by: string
+  confirmed_at: string
+  speaker_id: string | null
+  source_ids: string[]
+  revoked_at: string | null
+}
+
+export type VoiceKind = 'design' | 'standard' | 'reference'
+
+export interface Voice {
+  id: string
+  name: string
+  kind: VoiceKind
+  role_id: string | null
+  locked: boolean
+  current_version_id: string | null
+  roles: string[]
+  versions: VoiceVersion[]
+  candidates: VoiceCandidate[]
+  consents: Consent[]
+  consent_active: boolean
+}
+
+export interface VoiceList {
+  voices: Voice[]
+  consent_statement: string
+  test_mode: boolean
+}
+
+// ---------------------------------------------------------------- Schritt 5
+export interface NamedThing {
+  name: string
+  description: string
+}
+export interface Relation {
+  a: string
+  b: string
+  relation: string
+}
+export interface EventItem {
+  description: string
+  source_ref: string
+}
+export interface BibleContent {
+  premise: string
+  setting: string
+  tone: string
+  characters: NamedThing[]
+  relationships: Relation[]
+  events: EventItem[]
+  open_threads: EventItem[]
+}
+
+export interface Bible {
+  content: BibleContent | null
+  version: number
+  edited: boolean
+  stale: boolean
+  updated_at?: string
+}
+
+export type ScriptStatus = 'draft' | 'approved' | 'archived'
+
+export interface ScriptVersionSummary {
+  id: string
+  number: number
+  status: ScriptStatus
+  mode: 'template' | 'import' | 'transcript'
+  title: string
+  note: string
+  created_at: string
+  updated_at: string
+  approved_at: string | null
+  parent_id: string | null
+}
+
+export interface ScriptList {
+  versions: ScriptVersionSummary[]
+  draft_id: string | null
+  approved_ids: string[]
+}
+
+export interface SceneOutline {
+  id: string
+  summary: string
+  roles: string[]
+  target_words: number
+}
+export interface ChapterOutline {
+  title: string
+  summary: string
+  scenes: SceneOutline[]
+}
+export interface Outline {
+  title?: string
+  logline?: string
+  chapters?: ChapterOutline[]
+  running_summary?: Record<string, string>
+}
+
+export interface ScriptChapter {
+  id: string
+  idx: number
+  title: string
+  summary: string
+  stable_id: string
+}
+
+export interface SfxRef {
+  asset_id: string
+  /** Versatz ab Blockbeginn in Millisekunden */
+  offset_ms?: number
+  gain_db?: number
+}
+
+export interface MusicRef {
+  asset_id?: string
+  stop?: boolean
+  gain_db?: number
+}
+
+export interface ScriptBlock {
+  id: string
+  stable_id: string
+  chapter_id: string
+  position: number
+  scene_id: string
+  role_id: string | null
+  voice_id: string | null
+  text: string
+  direction: string
+  pause_ms: number
+  sfx: SfxRef[]
+  music: MusicRef | null
+  manual: boolean
+  origin: string
+  words: number
+  has_bracket_direction: boolean
+}
+
+export interface ScriptStats {
+  words: number
+  seconds: number
+  missing_casting: Record<string, number>
+  per_chapter: Record<string, { words: number; seconds: number; blocks: number }>
+  estimate_basis: string
+}
+
+export interface ScriptVersionDetail extends ScriptVersionSummary {
+  settings: TemplateSettings
+  outline: Outline
+  bible_version: number | null
+  chapters: ScriptChapter[]
+  blocks: ScriptBlock[]
+  stats: ScriptStats
+}
+
+export interface TemplateSettings {
+  plot?: string
+  questions?: string
+  audience?: string
+  perspective?: string
+  tone?: string
+  target_minutes?: number
+  chapters?: number
+  roles?: string[]
+}
+
+export interface DiffEntry {
+  stable_id: string
+  change: 'added' | 'changed' | 'removed'
+  fields?: string[]
+  old?: ScriptBlock
+  new?: ScriptBlock
+}
+
+export interface Asset {
+  id: string
+  kind: 'music' | 'sfx'
+  name: string
+  duration: number | null
+  license_note: string
+}
+
+// ---------------------------------------------------------------- Schritt 6
+export interface PlanProblem {
+  kind: 'approval' | 'voice' | 'benchmark' | 'storage' | string
+  message: string
+  hint: string
+}
+
+export interface Estimate {
+  sentences: number
+  cached: number
+  audio_seconds: number
+  compute_seconds: number | null
+  mix_seconds: number | null
+  unknown_engines: string[]
+  bytes_needed: number
+  basis: Record<string, { rtf: number; measured_at: string; cpu_threads: number }>
+  chapters?: { idx: number; title: string; sentences: number }[]
+}
+
+export interface PlanVoice {
+  voice_id: string
+  name: string
+  engine: string
+  version: number
+  allowed: boolean
+  reason: string
+  roles: string[]
+}
+
+export interface ProductionPlan {
+  version: { id: string; number: number; status: ScriptStatus; title: string } | null
+  draft_id: string | null
+  estimate: Estimate | null
+  voices: PlanVoice[]
+  disk: DiskStatus
+  problems: PlanProblem[]
+  ready: boolean
+}
+
+export interface ExportFile {
+  id: string
+  kind: 'm4b' | 'mp3_full' | 'mp3_chapter' | 'wav_master' | 'preview' | string
+  chapter_idx: number | null
+  title: string
+  size: number
+  duration: number | null
+  probe: {
+    codec?: string
+    sample_rate?: number
+    channels?: number
+    chapters?: number
+    format?: string
+    tags?: Record<string, string>
+  }
+  url: string
+  download: string
+}
+
+export interface ProductionSummary {
+  id: string
+  kind: 'full' | 'preview'
+  status: string
+  created_at: string | null
+  finished_at: string | null
+  version: { id: string; number: number; title: string } | null
+  job: Job | null
+  stale_reasons: string[]
+  exports: ExportFile[]
+}
+
+export interface RenderVariant {
+  id: string
+  variant: number
+  status: 'ok' | 'warn' | 'failed'
+  qc: { flags?: string[]; metrics?: Record<string, number>; expected_s?: number }
+  duration: number | null
+  url: string
+}
+
+export interface ProductionSentence {
+  key: string
+  text: string
+  index: number
+  selected_variant: number | null
+  variants: RenderVariant[]
+}
+
+export interface ProductionBlock {
+  block_id: string
+  stable_id: string
+  role_id: string | null
+  sentences: ProductionSentence[]
+}
+
+export interface ProductionChapter {
+  idx: number
+  title: string
+  blocks: ProductionBlock[]
+  done: number
+  total: number
+  warnings: number
+}
+
+export interface ProductionDetail extends ProductionSummary {
+  chapters: ProductionChapter[]
+}
+
+// ---------------------------------------------------------------- System
+export interface WorkerInfo {
+  role: string
+  host: string
+  test_mode: boolean
+  cpu_threads: number
+  ts: number
+  tts?: TtsEngine[]
+  modules?: Record<string, boolean>
+}
+
+export interface SystemStatus {
+  version: string
+  test_mode: boolean
+  test_mode_mismatch: string[]
+  disk: DiskStatus
+  workers: Record<string, WorkerInfo | null>
+  heavy_slots: { in_use: number | null; limit: number }
+  cpu_threads: number
+  ffmpeg: boolean
+}
+
+export interface PublicStatus {
+  test_mode: boolean
+  version: string
+}
+
+export interface CatalogModel {
+  key: string
+  group: string
+  worker: string
+  label: string
+  purpose: string
+  source: string
+  license: string
+  approx_bytes: number
+  required: boolean
+  installed: boolean
+  installed_bytes: number
+  note: string
+  selected: boolean
+}
+
+export interface OllamaHealth {
+  ok: boolean
+  url: string
+  version?: string
+  models: string[]
+  model?: string
+  model_installed?: boolean
+  error?: string
+  hint: string | null
+}
+
+export interface SetupOverview {
+  test_mode: boolean
+  models: CatalogModel[]
+  models_dir_bytes: number
+  disk_models: DiskStatus | null
+  ollama: OllamaHealth & {
+    settings: { url: string; model: string; num_ctx: number }
+    options: { model: string; label: string; approx_bytes: number }[]
+  }
+  tts_engines: TtsEngine[]
+  piper_voices: { id: string; label: string }[]
+  prerequisites: { what: string; fix: string }[]
+  ready: boolean
+}
+
+export interface Me {
+  username: string
+  csrf_token: string
+}
+
+/** Live-Ereignis aus /api/events */
+export interface LiveEvent<T = unknown> {
+  type: string
+  project_id: string | null
+  data: T
+}

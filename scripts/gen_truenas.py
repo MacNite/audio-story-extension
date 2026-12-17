@@ -254,7 +254,9 @@ VARIANTS = {
 def render(name: str, tag: str) -> str:
     v = VARIANTS[name]
     head = HEADER.format(variant=v["variant"], extra_header=v["extra_header"], tag=tag)
-    body = BODY.format(registry=REGISTRY, tag=tag, ollama_url=v["ollama_url"], ollama_service=v["ollama_service"])
+    body = BODY.format(
+        registry=REGISTRY, tag=tag, ollama_url=v["ollama_url"], ollama_service=v["ollama_service"]
+    )
     return head + "\n" + body
 
 

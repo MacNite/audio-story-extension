@@ -294,7 +294,7 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
                     project_id=project_id,
                     source_id=sid,
                     label=f"S{k + 1}",
-                    name=f"{src.display_name[:40]} · Sprecher {k + 1}",
+                    name=f"Sprecher {k + 1}",
                     color=spk.color_for(color_offset + k),
                     embedding=c["emb"],
                     speech_seconds=round(sum(b - a for a, b in c["turns"]), 2),
