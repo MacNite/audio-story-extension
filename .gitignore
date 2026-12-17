@@ -1,0 +1,83 @@
+# --- Hörwerk Studio: niemals Nutzerdaten, Modelle oder Geheimnisse committen ---
+
+# Umgebungen und Geheimnisse
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Laufzeitdaten (Medien, Datenbank, Modelle, Caches, Exporte)
+/data/
+/runtime/
+/models/
+/backups/
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+pgdata/
+redisdata/
+ollama/
+
+# Audio und Modellgewichte (Testaudio wird in CI erzeugt, nie eingecheckt)
+*.mp3
+*.m4a
+*.m4b
+*.wav
+*.flac
+*.ogg
+*.opus
+*.aac
+*.onnx
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.gguf
+*.ckpt
+*.tar.bz2
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
+frontend/blob-report/
+frontend/.vite/
+*.tsbuildinfo
+
+# Logs und Diagnose
+*.log
+logs/
+diagnostics/
+test-artifacts/
+
+# Editor/OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+.dev-data*/
+
+# Erzeugte Testdaten (siehe scripts/make_test_audio.py)
+testdata/generated/
+
+# Redis-/Datenbank-Abbilder
+*.rdb
+*.aof
+appendonlydir/

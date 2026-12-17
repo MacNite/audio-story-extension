@@ -1,0 +1,129 @@
+"""Auftragsliste, Steuerung (Pause/Fortsetzen/Abbruch) und Live-Ereignisse per SSE."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections.abc import AsyncIterator
+from typing import Any
+
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from .. import jobs
+from ..errors import NotFound
+from ..events import STREAM
+from ..models import ACTIVE_JOB_STATES, Job
+from ..redis_client import get_async_redis
+from ..serializers import job_to_dict
+from .deps import DB, AuthDep
+
+router = APIRouter(prefix="/api", tags=["Aufträge"])
+EVENT_ID_RE = re.compile(r"^\d{1,20}-\d{1,10}$")
+
+
+@router.get("/jobs")
+def list_jobs(
+    _: AuthDep, db: DB, project_id: str | None = None, active: bool = False, limit: int = 50
+) -> list[dict[str, Any]]:
+    q = select(Job).order_by(Job.created_at.desc()).limit(max(1, min(limit, 200)))
+    if project_id:
+        q = q.where(Job.project_id == project_id)
+    if active:
+        q = q.where(Job.status.in_(ACTIVE_JOB_STATES))
+    return [job_to_dict(j) for j in db.scalars(q).all()]
+
+
+@router.get("/jobs/{job_id}")
+def get_job(job_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    j = db.get(Job, job_id)
+    if j is None:
+        raise NotFound("Auftrag")
+    return job_to_dict(j)
+
+
+class ControlIn(BaseModel):
+    action: str = Field(pattern="^(pause|resume|cancel)$")
+
+
+@router.post("/jobs/{job_id}/control")
+def control_job(job_id: str, body: ControlIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    j = db.get(Job, job_id)
+    if j is None:
+        raise NotFound("Auftrag")
+    return job_to_dict(jobs.request_control(db, j, body.action))
+
+
+@router.post("/jobs/{job_id}/retry")
+def retry_job(job_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    """Startet einen fehlgeschlagenen/abgebrochenen Auftrag erneut (Checkpoints bleiben erhalten)."""
+    j = db.get(Job, job_id)
+    if j is None:
+        raise NotFound("Auftrag")
+    if j.status in ACTIVE_JOB_STATES:
+        return job_to_dict(j)
+    new = jobs.create_job(
+        db, j.kind, j.project_id, dict(j.params or {}), dedupe=j.dedupe_key.split(":", 2)[2] or None
+    )
+    return job_to_dict(new)
+
+
+async def _event_stream(request: Request, last_id: str, project_id: str | None) -> AsyncIterator[bytes]:
+    r: Any = get_async_redis()
+    try:
+        # Rückkanal-Hinweis: Browser verbinden sich nach 3 s automatisch neu
+        yield b"retry: 3000\n\n"
+        if last_id == "$":
+            # aktuelle Position ermitteln, damit IDs stabil sind
+            info = await r.xrevrange(STREAM, count=1)
+            last_id = info[0][0] if info else "0-0"
+            yield f"id: {last_id}\nevent: hello\ndata: {{}}\n\n".encode()
+        while not await request.is_disconnected():
+            try:
+                res = await r.xread({STREAM: last_id}, block=15000, count=100)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                yield b'event: error\ndata: {"message": "Live-Verbindung gest\\u00f6rt"}\n\n'
+                await asyncio.sleep(3)
+                continue
+            if not res:
+                yield b": keepalive\n\n"
+                continue
+            for _stream, entries in res:
+                for eid, fields in entries:
+                    last_id = eid
+                    pid = fields.get("project_id") or None
+                    if project_id and pid and pid != project_id:
+                        continue
+                    payload = json.dumps(
+                        {
+                            "type": fields.get("type"),
+                            "project_id": pid,
+                            "data": json.loads(fields.get("data") or "{}"),
+                        }
+                    )
+                    yield f"id: {eid}\nevent: {fields.get('type', 'message')}\ndata: {payload}\n\n".encode()
+    finally:
+        await r.aclose()
+
+
+@router.get("/events")
+async def events(
+    request: Request, _: AuthDep, project_id: str | None = None, last_event_id: str | None = None
+) -> StreamingResponse:
+    """Server-Sent Events; `Last-Event-ID` (Header oder Parameter) setzt nach Abbruch fort."""
+    lid = request.headers.get("last-event-id") or last_event_id or "$"
+    if lid != "$" and not EVENT_ID_RE.match(lid):
+        lid = "$"
+    headers = {
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+    }
+    return StreamingResponse(
+        _event_stream(request, lid, project_id), media_type="text/event-stream", headers=headers
+    )

@@ -1,0 +1,1199 @@
+"""Auftrags-Handler. Jede Arbeitseinheit ist ein Checkpoint: nach einem Neustart wird fortgesetzt."""
+
+from __future__ import annotations
+
+import logging
+import tarfile
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+from sqlalchemy import delete, select
+
+from .. import audio, events, storage
+from ..config import get_settings
+from ..db import session_scope
+from ..engines import get_asr, get_diarizer, get_tts
+from ..engines.catalog import EMBEDDING, SEGMENTATION, piper_voice_url, tts_specs, whisper_spec
+from ..engines.llm_ollama import OllamaClient
+from ..errors import UserFacingError
+from ..jobs import JobContext, handler
+from ..models import (
+    AsrChunk,
+    Benchmark,
+    ChapterNote,
+    DiarizationTurn,
+    ExportFile,
+    Production,
+    Project,
+    RenderClip,
+    Role,
+    ScriptBlock,
+    ScriptChapter,
+    ScriptVersion,
+    Segment,
+    SeriesBible,
+    Source,
+    SourceChapter,
+    Speaker,
+    SpeakerClip,
+    VoiceDesignCandidate,
+    VoiceProfile,
+    VoiceVersion,
+    utcnow,
+)
+from ..services import production as prod
+from ..services import script as script_svc
+from ..services import speakers as spk
+from ..services import transcript as tr
+from ..services import voices as voice_svc
+from ..services import writing
+
+log = logging.getLogger(__name__)
+
+
+def _source(db: Any, source_id: str) -> Source:
+    src = db.get(Source, source_id)
+    if src is None:
+        raise UserFacingError("Quelle nicht gefunden (evtl. gelöscht).")
+    return src
+
+
+# ---------------------------------------------------------------------------
+# Schritt 1: Analysefassung und Wellenform
+# ---------------------------------------------------------------------------
+@handler("analyze_source")
+def analyze_source(ctx: JobContext) -> dict[str, Any]:
+    sid = ctx.params["source_id"]
+    with session_scope() as db:
+        src = _source(db, sid)
+        original = storage.resolve(src.stored_path)
+        pdir = storage.project_dir(src.project_id) / "sources" / sid
+        src.status = "analyzing"
+    ctx.progress(step="Analysefassung (16 kHz, mono)", done=0, total=2, force=True)
+    analysis = pdir / "analysis.wav"
+    try:
+        storage.require_free_space(int(original.stat().st_size * 2), storage.data_root())
+        if not analysis.exists():
+            with storage.atomic_path(analysis) as tmp:
+                audio.make_analysis(original, tmp)
+        ctx.progress(step="Wellenform berechnen", done=1, total=2, force=True)
+        peaks = audio.compute_peaks_file(analysis)
+        storage.atomic_write_json(pdir / "peaks.json", peaks)
+    except Exception:
+        with session_scope() as db:
+            src = _source(db, sid)
+            src.status = "error"
+            src.error = "Analyse fehlgeschlagen – Datei prüfen oder erneut versuchen."
+        raise
+    with session_scope() as db:
+        src = _source(db, sid)
+        src.analysis_path = storage.rel(analysis)
+        src.peaks_path = storage.rel(pdir / "peaks.json")
+        src.status = "ready"
+        src.error = None
+        events.project_event(src.project_id, "sources")
+    return {"source_id": sid, "duration": peaks["duration"]}
+
+
+# ---------------------------------------------------------------------------
+# Schritt 2: Transkription
+# ---------------------------------------------------------------------------
+@handler("transcribe")
+def transcribe(ctx: JobContext) -> dict[str, Any]:
+    s = get_settings()
+    sid = ctx.params["source_id"]
+    with session_scope() as db:
+        src = _source(db, sid)
+        if not src.analysis_path:
+            raise UserFacingError("Die Analysefassung fehlt noch.", "Warte, bis die Quelle analysiert ist.")
+        analysis = storage.resolve(src.analysis_path)
+        original = storage.resolve(src.stored_path)
+        chapters = [
+            (c.idx, c.start_s, c.end_s, c.title)
+            for c in db.scalars(
+                select(SourceChapter).where(SourceChapter.source_id == sid).order_by(SourceChapter.idx)
+            )
+        ]
+        if not chapters:
+            chapters = [(0, 0.0, src.duration_s, "Gesamt")]
+        src.transcript_status = "running"
+        project_id = src.project_id
+        done_keys = {
+            (c.chapter_idx, c.chunk_idx)
+            for c in db.scalars(select(AsrChunk).where(AsrChunk.source_id == sid))
+        }
+    events.project_event(project_id, "transcript")
+    titles = {c[0]: c[3] for c in chapters}
+    plan = tr.plan_chunks([(c[0], c[1], c[2]) for c in chapters], s.asr_chunk_seconds, s.asr_overlap_seconds)
+    asr = get_asr()
+    total = len(plan)
+    for i, ch in enumerate(plan):
+        ctx.check()
+        if (ch.chapter_idx, ch.chunk_idx) in done_keys:
+            continue
+        ctx.progress(
+            step="Transkription", chapter=titles.get(ch.chapter_idx, ""), done=i, total=total, force=True
+        )
+        samples, _sr = audio.read_wav(analysis, ch.start, ch.end)
+
+        def cb(frac: float, i: int = i, ch: Any = ch) -> None:
+            ctx.progress(done=i + frac, total=total, chapter=titles.get(ch.chapter_idx, ""))
+
+        words = asr.transcribe(samples, ch.start, source_path=original, progress=cb)
+        with session_scope() as db:
+            db.add(
+                AsrChunk(
+                    source_id=sid,
+                    chapter_idx=ch.chapter_idx,
+                    chunk_idx=ch.chunk_idx,
+                    start_s=ch.start,
+                    end_s=ch.end,
+                    words=[w.to_dict() for w in words],
+                    engine=f"{asr.engine_id}:{asr.model_id}",
+                )
+            )
+    ctx.progress(step="Abschnitte bilden", done=total, total=total, force=True)
+    with session_scope() as db:
+        src = _source(db, sid)
+        chunks = db.scalars(
+            select(AsrChunk)
+            .where(AsrChunk.source_id == sid)
+            .order_by(AsrChunk.chapter_idx, AsrChunk.chunk_idx)
+        ).all()
+        by_ch: dict[int, list[tuple[float, float, list[dict[str, Any]]]]] = defaultdict(list)
+        for c in chunks:
+            by_ch[c.chapter_idx].append((c.start_s, c.end_s, c.words))
+        db.execute(delete(Segment).where(Segment.source_id == sid))
+        n = 0
+        for ch_idx, items in sorted(by_ch.items()):
+            stitched = tr.stitch_chunks(items)
+            for k, seg in enumerate(tr.words_to_segments(stitched)):
+                db.add(
+                    Segment(
+                        source_id=sid,
+                        chapter_idx=ch_idx,
+                        position=k * 10,
+                        start_s=seg["start"],
+                        end_s=seg["end"],
+                        text=seg["text"],
+                        words=seg["words"],
+                        uncertain=seg["uncertain"],
+                    )
+                )
+                n += 1
+        src.transcript_status = "ready"
+        src.transcript_rev += 1
+        src.transcript_approved_at = None
+        src.transcript_engine = chunks[0].engine if chunks else ""
+        src.diarization_status = "none"
+        events.project_event(src.project_id, "transcript")
+    return {"segments": n, "chunks": total}
+
+
+# ---------------------------------------------------------------------------
+# Schritt 3: Sprecheranalyse
+# ---------------------------------------------------------------------------
+def _speaker_embedding(dia: Any, samples: np.ndarray, turns: list[tuple[float, float]]) -> list[float]:
+    turns = sorted(turns, key=lambda t: -(t[1] - t[0]))[:8]
+    pieces = [samples[int(a * 16000) : int(b * 16000)] for a, b in turns]
+    pieces = [p for p in pieces if p.size > 16000 * 0.5]
+    if not pieces:
+        return []
+    joined = np.concatenate(pieces)[: 16000 * 30]
+    return [round(float(x), 6) for x in dia.embed(joined)]
+
+
+@handler("diarize")
+def diarize(ctx: JobContext) -> dict[str, Any]:
+    s = get_settings()
+    project_id = ctx.project_id
+    assert project_id
+    with session_scope() as db:
+        q = select(Source).where(
+            Source.project_id == project_id, Source.transcript_status.in_(("ready", "approved"))
+        )
+        if ctx.params.get("source_ids"):
+            q = q.where(Source.id.in_(ctx.params["source_ids"]))
+        sources = [
+            (x.id, x.display_name, x.analysis_path, x.duration_s, x.diarization_status)
+            for x in db.scalars(q.order_by(Source.sort_order)).all()
+        ]
+        color_offset = len(db.scalars(select(Speaker.id).where(Speaker.project_id == project_id)).all())
+    if not sources:
+        raise UserFacingError("Keine transkribierte Quelle gefunden.", "Starte zuerst die Transkription.")
+    dia = get_diarizer()
+    total = len(sources)
+    for n, (sid, name, analysis_rel, duration, status) in enumerate(sources):
+        ctx.check()
+        if status == "done" and not ctx.params.get("force"):
+            continue
+        ctx.progress(step="Sprecher erkennen", chapter=name, done=n, total=total, force=True)
+        if not analysis_rel:
+            raise UserFacingError(f"Analysedatei fehlt: {name}", "Quelle in Schritt 1 erneut analysieren.")
+        analysis = storage.resolve(analysis_rel)
+        win = max(60, s.diarization_window_seconds)
+        # Fensterweise analysieren (begrenzt RAM), danach fensterübergreifend clustern
+        local: list[dict[str, Any]] = []
+        t = 0.0
+        while t < duration:
+            ctx.check()
+            end = min(duration, t + win)
+            samples, _ = audio.read_wav(analysis, t, end)
+
+            def cb(frac: float, t: float = t, n: int = n, end: float = end, dur: float = duration) -> None:
+                ctx.progress(done=n + min(0.9, (t + frac * (end - t)) / max(dur, 1) * 0.9), total=total)
+
+            turns = dia.diarize(samples, progress=cb)
+            by_spk: dict[int, list[tuple[float, float]]] = defaultdict(list)
+            for tt in turns:
+                by_spk[tt.speaker].append((tt.start, tt.end))
+            for k, tl in by_spk.items():
+                emb = _speaker_embedding(dia, samples, tl)
+                local.append({"key": f"{t}:{k}", "emb": emb, "turns": [(a + t, b + t) for a, b in tl]})
+            t = end
+        clusters: list[dict[str, Any]] = []
+        for item in local:
+            best = None
+            for c in clusters:
+                sim = spk.cosine(c["emb"], item["emb"]) if c["emb"] and item["emb"] else 0
+                if sim >= 0.72 and (best is None or sim > best[0]):
+                    best = (sim, c)
+            if best is None:
+                clusters.append({"emb": item["emb"], "turns": list(item["turns"]), "n": 1})
+            else:
+                c = best[1]
+                c["turns"] += item["turns"]
+                if c["emb"] and item["emb"]:
+                    v = (np.asarray(c["emb"]) * c["n"] + np.asarray(item["emb"])) / (c["n"] + 1)
+                    c["emb"] = (v / (np.linalg.norm(v) or 1)).round(6).tolist()
+                c["n"] += 1
+        clusters.sort(key=lambda c: -sum(b - a for a, b in c["turns"]))
+        with session_scope() as db:
+            src = _source(db, sid)
+            old_ids = [x.id for x in db.scalars(select(Speaker).where(Speaker.source_id == sid)).all()]
+            if old_ids:
+                for clip in db.scalars(select(SpeakerClip).where(SpeakerClip.speaker_id.in_(old_ids))).all():
+                    storage.resolve(clip.path).unlink(missing_ok=True)
+                    db.delete(clip)
+                db.execute(delete(DiarizationTurn).where(DiarizationTurn.source_id == sid))
+                for seg in db.scalars(select(Segment).where(Segment.source_id == sid)).all():
+                    seg.speaker_id, seg.speaker_manual, seg.speaker_overlap, seg.speaker_ambiguous = (
+                        None,
+                        False,
+                        False,
+                        False,
+                    )
+                db.execute(delete(Speaker).where(Speaker.id.in_(old_ids)))
+            all_turns: list[tuple[float, float, str]] = []
+            for k, c in enumerate(clusters):
+                sp = Speaker(
+                    project_id=project_id,
+                    source_id=sid,
+                    label=f"S{k + 1}",
+                    name=f"{src.display_name[:40]} · Sprecher {k + 1}",
+                    color=spk.color_for(color_offset + k),
+                    embedding=c["emb"],
+                    speech_seconds=round(sum(b - a for a, b in c["turns"]), 2),
+                )
+                db.add(sp)
+                db.flush()
+                for a, b in c["turns"]:
+                    db.add(DiarizationTurn(source_id=sid, speaker_id=sp.id, start_s=a, end_s=b))
+                    all_turns.append((a, b, sp.id))
+            color_offset += len(clusters)
+            spk.apply_assignment(db, src, all_turns)
+            db.flush()
+            ctx.progress(step="Hörproben auswählen", chapter=name, done=n + 0.95, total=total, force=True)
+            for sp in db.scalars(select(Speaker).where(Speaker.source_id == sid)).all():
+                spk.select_clips(db, sp)
+            src.diarization_status = "done"
+    with session_scope() as db:
+        matches = spk.update_matches(db, project_id)
+        events.project_event(project_id, "speakers")
+    return {"sources": total, "match_suggestions": matches}
+
+
+@handler("suggest_roles")
+def suggest_roles(ctx: JobContext) -> dict[str, Any]:
+    project_id = ctx.project_id
+    assert project_id
+    ctx.progress(step="Kontext sammeln", done=0, total=2, force=True)
+    with session_scope() as db:
+        speakers = db.scalars(
+            select(Speaker).where(Speaker.project_id == project_id, Speaker.merged_into_id.is_(None))
+        ).all()
+        if not speakers:
+            raise UserFacingError(
+                "Es wurden noch keine Sprecher erkannt.", "Starte zuerst „Sprecher erkennen“."
+            )
+        payload = []
+        label_map = {}
+        for sp in speakers:
+            label = f"{sp.label}-{sp.id[:4]}"
+            label_map[label] = sp.id
+            segs = db.scalars(select(Segment).where(Segment.speaker_id == sp.id)).all()
+            segs = sorted(segs, key=lambda x: -len(x.text))[:8]
+            samples = []
+            for seg in segs:
+                prev = db.scalar(
+                    select(Segment)
+                    .where(
+                        Segment.source_id == seg.source_id,
+                        Segment.chapter_idx == seg.chapter_idx,
+                        Segment.position < seg.position,
+                    )
+                    .order_by(Segment.position.desc())
+                )
+                samples.append(
+                    {
+                        "segment_id": seg.id,
+                        "text": seg.text,
+                        "context": prev.text if prev and prev.speaker_id != sp.id else "",
+                    }
+                )
+            payload.append({"label": label, "name": sp.name, "samples": samples})
+    ctx.progress(step="Ollama schlägt Rollennamen vor", done=1, total=2, force=True)
+    result = writing.suggest_roles(OllamaClient(), payload)
+    created = 0
+    with session_scope() as db:
+        roles = {r.name.lower(): r for r in db.scalars(select(Role).where(Role.project_id == project_id))}
+        count = len(roles)
+        for sug in result.roles:
+            sid = label_map[sug.speaker_label]
+            name = spk.clean_name(sug.name)
+            role = roles.get(name.lower())
+            ev = [e.model_dump() for e in sug.evidence]
+            if role is None:
+                role = Role(
+                    project_id=project_id,
+                    name=name,
+                    kind=sug.kind,
+                    color=spk.color_for(count),
+                    speaker_ids=[sid],
+                    suggested=True,
+                    confirmed=False,
+                    confidence=sug.confidence,
+                    evidence=ev,
+                    description=sug.reason,
+                )
+                db.add(role)
+                roles[name.lower()] = role
+                count += 1
+                created += 1
+            else:
+                role.speaker_ids = sorted({*(role.speaker_ids or []), sid})
+                if not role.confirmed:
+                    role.evidence = [*(role.evidence or []), *ev][:8]
+        events.project_event(project_id, "roles")
+    return {"suggestions": len(result.roles), "created": created}
+
+
+# ---------------------------------------------------------------------------
+# Schritt 5: Serienbibel, Handlungsplan, Szenen
+# ---------------------------------------------------------------------------
+def bible_input(db: Any, project_id: str) -> tuple[list[dict[str, Any]], str]:
+    sources = db.scalars(
+        select(Source)
+        .where(
+            Source.project_id == project_id, Source.use_text.is_(True), Source.transcript_status == "approved"
+        )
+        .order_by(Source.sort_order)
+    ).all()
+    items = []
+    for src in sources:
+        titles = {
+            c.idx: c.title for c in db.scalars(select(SourceChapter).where(SourceChapter.source_id == src.id))
+        }
+        segs = db.scalars(
+            select(Segment).where(Segment.source_id == src.id).order_by(Segment.chapter_idx, Segment.position)
+        ).all()
+        by: dict[int, list[str]] = defaultdict(list)
+        for sg in segs:
+            by[sg.chapter_idx].append(sg.text)
+        for idx, texts in sorted(by.items()):
+            items.append(
+                {
+                    "source_id": src.id,
+                    "source": src.display_name,
+                    "chapter_idx": idx,
+                    "title": titles.get(idx, f"Kapitel {idx + 1}"),
+                    "text": " ".join(texts),
+                }
+            )
+    fp = writing.fingerprint([(s.id, s.transcript_rev) for s in sources])
+    return items, fp
+
+
+@handler("bible")
+def bible(ctx: JobContext) -> dict[str, Any]:
+    project_id = ctx.project_id
+    assert project_id
+    with session_scope() as db:
+        items, fp = bible_input(db, project_id)
+        existing = db.scalar(select(SeriesBible).where(SeriesBible.project_id == project_id))
+        if existing and existing.edited and not ctx.params.get("force"):
+            raise UserFacingError(
+                "Die Serienbibel wurde manuell bearbeitet.",
+                "Bestätige das Überschreiben ausdrücklich, um sie neu zu erzeugen.",
+            )
+    if not items:
+        raise UserFacingError(
+            "Keine freigegebenen Transkripte von Textquellen.",
+            "Gib in Schritt 2 die Transkripte frei und markiere sie als Textquelle.",
+        )
+    client = OllamaClient()
+    client.num_ctx = client.context_length()
+    notes: list[tuple[str, writing.ChapterNotes]] = []
+    total = len(items) + 1
+    for i, it in enumerate(items):
+        ctx.check()
+        ctx.progress(
+            step="Kapitel analysieren",
+            chapter=f"{it['source']} – {it['title']}",
+            done=i,
+            total=total,
+            force=True,
+        )
+        cfp = writing.fingerprint([it["text"], client.model])
+        with session_scope() as db:
+            cached = db.scalar(
+                select(ChapterNote).where(
+                    ChapterNote.source_id == it["source_id"], ChapterNote.chapter_idx == it["chapter_idx"]
+                )
+            )
+            if cached and cached.fingerprint == cfp:
+                notes.append(
+                    (f"{it['source']} / {it['title']}", writing.ChapterNotes.model_validate(cached.content))
+                )
+                continue
+        ref = f"{it['source']} / {it['title']}"
+        n = writing.chapter_notes(client, it["title"], it["text"], ref)
+        notes.append((ref, n))
+        with session_scope() as db:
+            row = db.scalar(
+                select(ChapterNote).where(
+                    ChapterNote.source_id == it["source_id"], ChapterNote.chapter_idx == it["chapter_idx"]
+                )
+            )
+            if row is None:
+                row = ChapterNote(
+                    project_id=project_id,
+                    source_id=it["source_id"],
+                    chapter_idx=it["chapter_idx"],
+                    fingerprint=cfp,
+                    content={},
+                )
+                db.add(row)
+            row.fingerprint, row.content = cfp, n.model_dump()
+    ctx.check()
+    ctx.progress(step="Serienbibel zusammenführen", done=len(items), total=total, force=True)
+    b = writing.reduce_bible(client, notes)
+    with session_scope() as db:
+        brow = db.scalar(select(SeriesBible).where(SeriesBible.project_id == project_id))
+        if brow is None:
+            brow = SeriesBible(project_id=project_id)
+            db.add(brow)
+        brow.content = b.model_dump()
+        brow.version = (brow.version or 0) + 1
+        brow.edited = False
+        brow.input_fingerprint = fp
+        brow.updated_at = utcnow()
+        events.project_event(project_id, "bible")
+    return {"chapters": len(items)}
+
+
+def _role_names(db: Any, project_id: str) -> tuple[list[str], dict[str, str]]:
+    roles = db.scalars(select(Role).where(Role.project_id == project_id)).all()
+    names = [r.name for r in roles]
+    return names, {r.name: r.id for r in roles}
+
+
+@handler("outline")
+def outline(ctx: JobContext) -> dict[str, Any]:
+    vid = ctx.params["version_id"]
+    with session_scope() as db:
+        v = script_svc.get_version(db, vid)
+        script_svc.ensure_editable(v)
+        bible_row = db.scalar(select(SeriesBible).where(SeriesBible.project_id == v.project_id))
+        if bible_row is None or not bible_row.content:
+            raise UserFacingError("Es gibt noch keine Serienbibel.", "Erstelle zuerst die Serienbibel.")
+        script_svc.ensure_narrator(db, v.project_id)
+        names, _ = _role_names(db, v.project_id)
+        bible_c, settings, bver = dict(bible_row.content), dict(v.settings or {}), bible_row.version
+    ctx.progress(step="Handlungsplan erstellen", done=0, total=1, force=True)
+    o = writing.make_outline(OllamaClient(), bible_c, settings, names)
+    with session_scope() as db:
+        v = script_svc.get_version(db, vid)
+        v.outline = {**o.model_dump(), "running_summary": {}}
+        v.bible_version = bver
+        v.title = o.title[:200]
+        existing = script_svc.chapters(db, vid)
+        has_blocks = db.scalar(select(ScriptBlock.id).where(ScriptBlock.version_id == vid))
+        if not has_blocks:
+            for ch in existing:
+                db.delete(ch)
+            db.flush()
+            for i, co in enumerate(o.chapters):
+                db.add(ScriptChapter(version_id=vid, idx=i, title=co.title, summary=co.summary))
+        v.updated_at = utcnow()
+        events.project_event(v.project_id, "script")
+    return {"chapters": len(o.chapters)}
+
+
+def _insert_scene_blocks(
+    db: Any,
+    v: ScriptVersion,
+    chapter: ScriptChapter,
+    scene_id: str,
+    scene: writing.Scene,
+    role_ids: dict[str, str],
+    start_pos: int,
+) -> int:
+    pos = start_pos
+    for b in scene.blocks:
+        pos += 10
+        db.add(
+            ScriptBlock(
+                version_id=v.id,
+                chapter_id=chapter.id,
+                position=pos,
+                scene_id=scene_id,
+                role_id=role_ids.get(b.role),
+                text=script_svc.spoken_text(b.text),
+                direction=b.direction,
+                pause_ms=b.pause_ms,
+                origin="llm",
+                manual=False,
+            )
+        )
+    return pos
+
+
+@handler("scenes")
+def scenes(ctx: JobContext) -> dict[str, Any]:
+    vid = ctx.params["version_id"]
+    with session_scope() as db:
+        v = script_svc.get_version(db, vid)
+        script_svc.ensure_editable(v)
+        if not v.outline or not v.outline.get("chapters"):
+            raise UserFacingError("Es gibt noch keinen Handlungsplan.", "Erstelle zuerst den Handlungsplan.")
+        outline_c = dict(v.outline)
+        bible_row = db.scalar(select(SeriesBible).where(SeriesBible.project_id == v.project_id))
+        bible_c = dict(bible_row.content) if bible_row else {}
+        settings = dict(v.settings or {})
+        names, _ = _role_names(db, v.project_id)
+        chapter_ids = [c.id for c in script_svc.chapters(db, vid)]
+    client = OllamaClient()
+    client.num_ctx = client.context_length()
+    all_scenes = [(ci, ch, sc) for ci, ch in enumerate(outline_c["chapters"]) for sc in ch["scenes"]]
+    summaries: dict[str, str] = dict(outline_c.get("running_summary") or {})
+    running = ""
+    written = 0
+    for i, (ci, ch, sc) in enumerate(all_scenes):
+        ctx.check()
+        ctx.progress(step="Szenen schreiben", chapter=ch["title"], done=i, total=len(all_scenes), force=True)
+        if ci >= len(chapter_ids):
+            continue
+        with session_scope() as db:
+            exists = db.scalar(
+                select(ScriptBlock.id).where(ScriptBlock.version_id == vid, ScriptBlock.scene_id == sc["id"])
+            )
+        if exists:
+            running = summaries.get(sc["id"], running)
+            continue
+        scene = writing.write_scene(
+            client,
+            bible=bible_c,
+            outline=outline_c,
+            chapter_title=ch["title"],
+            scene=sc,
+            running_summary=running,
+            role_names=names,
+            settings=settings,
+        )
+        running = (running + " " + scene.scene_summary).strip()[-2500:]
+        summaries[sc["id"]] = running
+        with session_scope() as db:
+            v = script_svc.get_version(db, vid)
+            chapter = db.get(ScriptChapter, chapter_ids[ci])
+            if chapter is None:
+                raise UserFacingError(
+                    "Kapitel wurde während der Erzeugung gelöscht.", "Auftrag erneut starten."
+                )
+            _, role_ids = _role_names(db, v.project_id)
+            last = max(
+                [
+                    b.position
+                    for b in db.scalars(select(ScriptBlock).where(ScriptBlock.chapter_id == chapter.id))
+                ]
+                or [0]
+            )
+            _insert_scene_blocks(db, v, chapter, sc["id"], scene, role_ids, last)
+            v.outline = {**(v.outline or {}), "running_summary": summaries}
+            v.updated_at = utcnow()
+            events.project_event(v.project_id, "script")
+        written += 1
+    return {"scenes_written": written, "scenes_total": len(all_scenes)}
+
+
+@handler("rewrite_scene")
+def rewrite_scene(ctx: JobContext) -> dict[str, Any]:
+    vid, scene_id = ctx.params["version_id"], ctx.params["scene_id"]
+    instruction = ctx.params.get("instruction", "")
+    with session_scope() as db:
+        v = script_svc.get_version(db, vid)
+        script_svc.ensure_editable(v)
+        bl = [b for b in script_svc.blocks(db, vid) if b.scene_id == scene_id]
+        if not bl:
+            raise UserFacingError("Szene nicht gefunden.")
+        roles = {r.id: r.name for r in db.scalars(select(Role).where(Role.project_id == v.project_id))}
+        fixed = [
+            {"role": roles.get(b.role_id or "", ""), "text": b.text, "direction": b.direction}
+            for b in bl
+            if b.manual
+        ]
+        sc = next(
+            (s for ch in (v.outline or {}).get("chapters", []) for s in ch["scenes"] if s["id"] == scene_id),
+            {"id": scene_id, "summary": "Szene überarbeiten", "target_words": 250},
+        )
+        chapter = db.get(ScriptChapter, bl[0].chapter_id)
+        names, _ = _role_names(db, v.project_id)
+        prev = (v.outline or {}).get("running_summary", {}).get(scene_id, "")
+        bible_row = db.scalar(select(SeriesBible).where(SeriesBible.project_id == v.project_id))
+        args = {
+            "bible": dict(bible_row.content) if bible_row else {},
+            "outline": dict(v.outline or {}),
+            "chapter_title": chapter.title if chapter else "",
+            "scene": sc,
+            "running_summary": prev,
+            "role_names": names,
+            "settings": dict(v.settings or {}),
+        }
+        first_pos = bl[0].position
+    ctx.progress(step="Szene neu schreiben", done=0, total=1, force=True)
+    scene = writing.write_scene(OllamaClient(), fixed_blocks=fixed, instruction=instruction, **args)
+    with session_scope() as db:
+        v = script_svc.get_version(db, vid)
+        bl = [b for b in script_svc.blocks(db, vid) if b.scene_id == scene_id]
+        chapter = db.get(ScriptChapter, bl[0].chapter_id)
+        assert chapter is not None
+        for b in bl:
+            if not b.manual:
+                db.delete(b)
+        db.flush()
+        _, role_ids = _role_names(db, v.project_id)
+        _insert_scene_blocks(db, v, chapter, scene_id, scene, role_ids, first_pos - 5)
+        db.flush()
+        script_svc.renumber(db, chapter.id)
+        events.project_event(v.project_id, "script")
+    return {"blocks": len(scene.blocks), "kept_manual": len(fixed)}
+
+
+# ---------------------------------------------------------------------------
+# Schritt 4: Stimmen
+# ---------------------------------------------------------------------------
+@handler("voice_design")
+def voice_design(ctx: JobContext) -> dict[str, Any]:
+    voice_id = ctx.params["voice_id"]
+    instruct, text = ctx.params["instruct"], ctx.params["text"]
+    count = int(ctx.params.get("count", 3))
+    with session_scope() as db:
+        voice = voice_svc.get_voice(db, voice_id)
+        project_id = voice.project_id
+        engine_id = ctx.params.get("engine", "qwen3-tts")
+    engine = get_tts(engine_id)
+    made = []
+    base_seed = int(ctx.params.get("seed", int(time.time()) % 100000))
+    for i in range(count):
+        ctx.check()
+        ctx.progress(step="Stimmvarianten erzeugen", done=i, total=count, force=True)
+        res = engine.design(text, instruct, ctx.params.get("params", {}), base_seed + i)
+        with session_scope() as db:
+            c = VoiceDesignCandidate(
+                voice_id=voice_id,
+                instruct=instruct,
+                text=text,
+                path="",
+                seed=base_seed + i,
+                engine=engine.engine_id,
+                model_id=res.model_id,
+            )
+            db.add(c)
+            db.flush()
+            rel, dur = voice_svc.save_synth(
+                res,
+                storage.rel(
+                    storage.ensure_dir(storage.project_dir(project_id) / "voices" / voice_id / "design")
+                ),
+                f"{c.id}.wav",
+            )
+            c.path, c.duration_s = rel, dur
+            made.append(c.id)
+    events.project_event(project_id, "voices")
+    return {"candidates": made}
+
+
+@handler("voice_test")
+def voice_test(ctx: JobContext) -> dict[str, Any]:
+    text = ctx.params["text"]
+    with session_scope() as db:
+        vv = db.get(VoiceVersion, ctx.params["version_id"])
+        if vv is None:
+            raise UserFacingError("Stimmversion nicht gefunden.")
+        voice = db.get(VoiceProfile, vv.voice_id)
+        assert voice is not None
+        ctx.progress(step="Testsatz synthetisieren", done=0, total=1, force=True)
+        t0 = time.monotonic()
+        res = voice_svc.synthesize(db, vv, text)
+        dt = time.monotonic() - t0
+        name = f"test-{voice_svc.params_hash({'t': text, 'v': vv.id, 'p': vv.params})}.wav"
+        rel, dur = voice_svc.save_synth(
+            res,
+            storage.rel(
+                storage.ensure_dir(storage.project_dir(voice.project_id) / "voices" / voice.id / "tests")
+            ),
+            name,
+        )
+    return {
+        "path": rel,
+        "duration": dur,
+        "compute_seconds": round(dt, 2),
+        "version_id": ctx.params["version_id"],
+    }
+
+
+@handler("block_preview")
+def block_preview(ctx: JobContext) -> dict[str, Any]:
+    with session_scope() as db:
+        b = db.get(ScriptBlock, ctx.params["block_id"])
+        if b is None:
+            raise UserFacingError("Textblock nicht gefunden.")
+        v = script_svc.get_version(db, b.version_id)
+        plans = prod.build_plan(db, v, block_ids=[b.id])
+        units = prod.all_units(plans)
+        project_id = v.project_id
+    if not units:
+        raise UserFacingError("Dieser Block enthält keinen gesprochenen Text.")
+    pieces = []
+    for i, u in enumerate(units):
+        ctx.check()
+        ctx.progress(step="Block vorhören", done=i, total=len(units), force=True)
+        with session_scope() as db:
+            clip = prod.render_unit(db, project_id, u)
+            pieces.append(audio.decode(storage.resolve(clip.path), sr=24000))
+            pieces.append(audio.silence(prod.SENTENCE_GAP_MS, 24000))
+    target = storage.project_dir(project_id) / "previews" / f"block-{ctx.params['block_id']}.wav"
+    with storage.atomic_path(target) as tmp:
+        audio.write_wav(tmp, np.concatenate(pieces), 24000)
+    return {"path": storage.rel(target)}
+
+
+# ---------------------------------------------------------------------------
+# Schritt 6: Probesynthese, Vorschau, Produktion
+# ---------------------------------------------------------------------------
+BENCH_TEXTS = [
+    "Der Regen hatte am Abend nachgelassen, und über dem Hafen hing ein feiner Nebel.",
+    "Glaubst du wirklich, dass wir den Schlüssel noch vor Mitternacht finden?",
+    "Niemand im Dorf sprach über das alte Haus am Waldrand, doch jeder kannte seine Geschichte.",
+]
+
+
+@handler("benchmark")
+def benchmark(ctx: JobContext) -> dict[str, Any]:
+    s = get_settings()
+    project_id = ctx.project_id
+    with session_scope() as db:
+        q = select(VoiceProfile).where(
+            VoiceProfile.current_version_id.is_not(None), VoiceProfile.locked.is_(False)
+        )
+        if project_id:
+            q = q.where(VoiceProfile.project_id == project_id)
+        voices = db.scalars(q).all()
+        by_engine: dict[str, str] = {}
+        for vp in voices:
+            vv = db.get(VoiceVersion, vp.current_version_id)
+            if vv:
+                by_engine.setdefault(vv.engine, vv.id)
+    if not by_engine:
+        raise UserFacingError(
+            "Keine bestätigte Stimme vorhanden.", "Bestätige in Schritt 4 mindestens eine Stimme."
+        )
+    results = {}
+    total = len(by_engine) * len(BENCH_TEXTS) + 1
+    done = 0
+    all_audio = []
+    for engine, vid in by_engine.items():
+        comp = 0.0
+        dur = 0.0
+        chars = 0
+        for text in BENCH_TEXTS:
+            ctx.check()
+            ctx.progress(step=f"Probesynthese {engine}", done=done, total=total, force=True)
+            with session_scope() as db:
+                vv = db.get(VoiceVersion, vid)
+                assert vv is not None
+                t0 = time.monotonic()
+                res = voice_svc.synthesize(db, vv, text)
+                comp += time.monotonic() - t0
+            d = res.samples.size / res.sample_rate
+            dur += d
+            chars += len(text)
+            all_audio.append(audio.resample(res.samples, res.sample_rate, 24000))
+            done += 1
+        with session_scope() as db:
+            db.add(
+                Benchmark(
+                    engine=engine,
+                    model_id=res.model_id,
+                    rtf=round(comp / max(dur, 1e-3), 4),
+                    chars_per_audio_second=round(chars / max(dur, 1e-3), 3),
+                    cpu_threads=s.cpu_threads,
+                    test_mode=s.test_mode,
+                    details={"audio_seconds": round(dur, 2), "compute_seconds": round(comp, 2)},
+                )
+            )
+        results[engine] = {"rtf": round(comp / max(dur, 1e-3), 3), "audio_seconds": round(dur, 2)}
+    # Mischung/Export messen
+    ctx.progress(step="Mischung messen", done=done, total=total, force=True)
+    tmp = storage.ensure_dir(storage.tmp_dir() / f"bench-{ctx.job_id}")
+    src = tmp / "in.wav"
+    audio.write_wav(src, np.concatenate(all_audio), 24000)
+    t0 = time.monotonic()
+    prod._ffmpeg(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            str(src),
+            "-af",
+            f"loudnorm=I={s.export_loudness_lufs}:TP={s.export_true_peak_db}",
+            "-ar",
+            "44100",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            str(tmp / "out.mp3"),
+        ]
+    )
+    mix_t = time.monotonic() - t0
+    mix_dur = audio.wav_duration(src)
+    storage.remove_tree(tmp)
+    with session_scope() as db:
+        db.add(
+            Benchmark(
+                engine="mix",
+                model_id="ffmpeg",
+                rtf=round(mix_t / max(mix_dur, 1e-3), 4),
+                chars_per_audio_second=0,
+                cpu_threads=s.cpu_threads,
+                test_mode=s.test_mode,
+                details={},
+            )
+        )
+    results["mix"] = {"rtf": round(mix_t / max(mix_dur, 1e-3), 4)}
+    return {"results": results}
+
+
+def _production_context(db: Any, production_id: str) -> tuple[Production, ScriptVersion, Project]:
+    p = db.get(Production, production_id)
+    if p is None:
+        raise UserFacingError("Produktion nicht gefunden.")
+    v = script_svc.get_version(db, p.script_version_id)
+    project = db.get(Project, p.project_id)
+    assert project is not None
+    return p, v, project
+
+
+def _check_voices(db: Any, plans: list[prod.ChapterPlan]) -> None:
+    for vid in {u.voice_version_id for u in prod.all_units(plans)}:
+        vv = db.get(VoiceVersion, vid)
+        if vv is None:
+            raise UserFacingError("Eine Stimmversion fehlt.")
+        voice_svc.ensure_synthesis_allowed(db, vv)
+
+
+@handler("production")
+def production(ctx: JobContext) -> dict[str, Any]:
+    pid = ctx.params["production_id"]
+    with session_scope() as db:
+        p, v, project = _production_context(db, pid)
+        if v.status != "approved":
+            raise UserFacingError(
+                "Nur freigegebene Skriptversionen dürfen vollständig produziert werden.",
+                "Gib das Skript in Schritt 5 frei.",
+                403,
+            )
+        plans = prod.build_plan(db, v)
+        _check_voices(db, plans)  # Berechtigung auch beim Fortsetzen prüfen
+        p.plan = prod.plan_to_json(plans)
+        p.status = "rendering"
+        project_id = p.project_id
+        storage.require_free_space(prod.estimate(db, plans)["bytes_needed"] // 2)
+    units = prod.all_units(plans)
+    unit_chapter = {u.key: c.title for c in plans for b in c.blocks for u in b.sentences}
+    total = len(units)
+    rendered = 0
+    for i, u in enumerate(units):
+        ctx.check()
+        ctx.progress(
+            step="Sätze vertonen",
+            chapter=unit_chapter.get(u.key, ""),
+            done=i,
+            total=total,
+            extra={"block": u.block_stable_id},
+        )
+        with session_scope() as db:
+            vv = db.get(VoiceVersion, u.voice_version_id)
+            assert vv is not None
+            voice_svc.ensure_synthesis_allowed(db, vv)
+            cached = prod.selected_clip(db, u.key)
+            clip = prod.render_unit(db, project_id, u)
+            if cached is None or cached.id != clip.id:
+                rendered += 1
+    ctx.progress(step="Kapitel mischen", done=0, total=len(plans) + 1, force=True)
+    remixed = 0
+    out_dir = storage.project_dir(project_id) / "exports" / pid
+    chapter_wavs: list[tuple[int, str, Path]] = []
+    with session_scope() as db:
+        p, v, project = _production_context(db, pid)
+        mix_fps = dict(p.mix_fingerprints or {})
+        mix_settings = {"lufs": get_settings().export_loudness_lufs, "tp": get_settings().export_true_peak_db}
+    for n, cp in enumerate(plans):
+        ctx.check()
+        ctx.progress(step="Kapitel mischen", chapter=cp.title, done=n, total=len(plans) + 1, force=True)
+        wav = out_dir / "kapitel" / f"kapitel-{n + 1:02d}.wav"
+        with session_scope() as db:
+            fp = prod.chapter_fingerprint(db, cp, mix_settings)
+            if mix_fps.get(str(cp.idx)) != fp or not wav.exists():
+                prod.mix_chapter(db, project_id, cp, wav)
+                remixed += 1
+                mix_fps[str(cp.idx)] = fp
+                prow = db.get(Production, pid)
+                assert prow is not None
+                prow.mix_fingerprints = dict(mix_fps)
+        chapter_wavs.append((cp.idx, cp.title, wav))
+    export_fp = writing.fingerprint([mix_fps, [c.title for c in plans]])
+    with session_scope() as db:
+        p, v, project = _production_context(db, pid)
+        have = db.scalars(select(ExportFile).where(ExportFile.production_id == pid)).all()
+        if p.export_fingerprint == export_fp and have and all(storage.resolve(e.path).exists() for e in have):
+            p.status = "done"
+            return {
+                "exports": len(have),
+                "reused": True,
+                "sentences": total,
+                "rendered": rendered,
+                "chapters_remixed": remixed,
+            }
+        p.status = "exporting"
+    ctx.progress(step="Exportieren (WAV, MP3, M4B)", done=len(plans), total=len(plans) + 1, force=True)
+    with session_scope() as db:
+        p, v, project = _production_context(db, pid)
+        exports = prod.export_all(
+            db,
+            project,
+            pid,
+            chapter_wavs,
+            out_dir,
+            export_fp,
+            progress=lambda label: ctx.progress(message=label, force=True),
+        )
+        p.export_fingerprint = export_fp
+        p.status = "done"
+        p.finished_at = utcnow()
+        project.last_step = 6
+        events.project_event(project_id, "production")
+        return {
+            "exports": len(exports),
+            "chapters": len(plans),
+            "sentences": total,
+            "rendered": rendered,
+            "chapters_remixed": remixed,
+        }
+
+
+@handler("preview")
+def preview(ctx: JobContext) -> dict[str, Any]:
+    vid = ctx.params["version_id"]
+    with session_scope() as db:
+        v = script_svc.get_version(db, vid)
+        bl = [b for b in script_svc.blocks(db, vid) if script_svc.spoken_text(b.text)]
+        chosen, roles, chars = [], set(), 0
+        for b in bl:
+            chosen.append(b.id)
+            roles.add(b.role_id)
+            chars += len(b.text)
+            if (len(roles) >= 2 and chars > 350) or chars > 900:
+                break
+        plans = prod.build_plan(db, v, block_ids=chosen)
+        _check_voices(db, plans)
+        project_id = v.project_id
+        p = Production(
+            project_id=project_id,
+            script_version_id=vid,
+            kind="preview",
+            status="rendering",
+            plan=prod.plan_to_json(plans),
+            job_id=ctx.job_id,
+        )
+        db.add(p)
+        db.flush()
+        pid = p.id
+    units = prod.all_units(plans)
+    for i, u in enumerate(units):
+        ctx.check()
+        ctx.progress(step="Vorschau vertonen", done=i, total=len(units) + 1)
+        with session_scope() as db:
+            prod.render_unit(db, project_id, u)
+    ctx.progress(step="Vorschau mischen", done=len(units), total=len(units) + 1, force=True)
+    out_dir = storage.project_dir(project_id) / "exports" / pid
+    with session_scope() as db:
+        merged = prod.ChapterPlan(0, "Vorschau", [b for c in plans for b in c.blocks])
+        wav = out_dir / "vorschau.wav"
+        prod.mix_chapter(db, project_id, merged, wav, loudnorm=True)
+        mp3 = out_dir / "vorschau.mp3"
+        project = db.get(Project, project_id)
+        assert project is not None
+        prod._ffmpeg(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(wav),
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "128k",
+                *prod._meta_args(project, "Vorschau", "TESTMODUS" if get_settings().test_mode else ""),
+                str(mp3),
+            ]
+        )
+        prod._register(db, pid, "preview", None, "Vorschau", mp3, "")
+        wav.unlink(missing_ok=True)
+        done_p = db.get(Production, pid)
+        assert done_p is not None
+        done_p.status = "done"
+        done_p.finished_at = utcnow()
+    return {"production_id": pid}
+
+
+@handler("rerender")
+def rerender(ctx: JobContext) -> dict[str, Any]:
+    key = ctx.params["cache_key"]
+    with session_scope() as db:
+        base = db.scalar(select(RenderClip).where(RenderClip.cache_key == key).order_by(RenderClip.variant))
+        if base is None:
+            raise UserFacingError("Satz nicht gefunden.")
+        unit = prod.SentenceUnit(key, base.text, base.voice_version_id, "", 0)
+        ctx.progress(step="Satz neu vertonen", done=0, total=1, force=True)
+        variants = db.scalars(select(RenderClip.variant).where(RenderClip.cache_key == key)).all()
+        clip = prod.render_unit(db, base.project_id, unit, variant=max(variants) + 1)
+        return {"clip_id": clip.id, "variant": clip.variant}
+
+
+# ---------------------------------------------------------------------------
+# Einrichtung: Modelle laden
+# ---------------------------------------------------------------------------
+def _download(url: str, target: Path, ctx: JobContext, label: str) -> None:
+    storage.ensure_dir(target.parent)
+    with (
+        storage.atomic_path(target) as tmp,
+        httpx.Client(follow_redirects=True, timeout=60) as c,
+        c.stream("GET", url) as r,
+    ):
+        if r.status_code >= 400:
+            raise UserFacingError(
+                f"Download fehlgeschlagen (HTTP {r.status_code}): {label}",
+                "Prüfe die Internetverbindung des Servers und versuche es erneut.",
+            )
+        total = int(r.headers.get("content-length") or 0)
+        got = 0
+        with open(tmp, "wb") as f:
+            for chunk in r.iter_bytes(1 << 20):
+                f.write(chunk)
+                got += len(chunk)
+                if total:
+                    ctx.progress(message=f"{label}: {got / 1e6:.0f} / {total / 1e6:.0f} MB")
+        if total and got != total:
+            raise UserFacingError(f"Download unvollständig: {label}", "Erneut versuchen.")
+
+
+def _safe_extract(archive: Path, dest: Path) -> None:
+    with tarfile.open(archive, "r:bz2") as tf:
+        for m in tf.getmembers():
+            target = (dest / m.name).resolve()
+            if dest.resolve() not in target.parents and target != dest.resolve():
+                raise UserFacingError("Unsicheres Archiv abgelehnt.")
+            if m.issym() or m.islnk():
+                raise UserFacingError("Archiv mit Links abgelehnt.")
+        tf.extractall(dest, filter="data")
+
+
+@handler("model_download_asr")
+def model_download_asr(ctx: JobContext) -> dict[str, Any]:
+    s = get_settings()
+    keys = set(ctx.params.get("keys") or [])
+    done = []
+    specs = [whisper_spec(s.asr_model), *SEGMENTATION.values(), *EMBEDDING.values()]
+    todo = [sp for sp in specs if sp.key in keys]
+    for i, spec in enumerate(todo):
+        ctx.check()
+        ctx.progress(step="Modelle laden", chapter=spec.label, done=i, total=len(todo), force=True)
+        if spec.hf_repo:
+            from huggingface_hub import snapshot_download
+
+            snapshot_download(spec.hf_repo, cache_dir=str(s.hf_cache_dir))
+        elif spec.url:
+            target = s.sherpa_dir / Path(spec.url).name
+            _download(spec.url, target, ctx, spec.label)
+            if target.suffixes[-2:] == [".tar", ".bz2"]:
+                _safe_extract(target, s.sherpa_dir)
+                target.unlink(missing_ok=True)
+        done.append(spec.key)
+    return {"installed": done}
+
+
+@handler("model_download_tts")
+def model_download_tts(ctx: JobContext) -> dict[str, Any]:
+    s = get_settings()
+    keys = set(ctx.params.get("keys") or [])
+    todo = [sp for sp in tts_specs() if sp.key in keys]
+    done = []
+    for i, spec in enumerate(todo):
+        ctx.check()
+        ctx.progress(step="Modelle laden", chapter=spec.label, done=i, total=len(todo), force=True)
+        if spec.key == "tts-piper":
+            voice = ctx.params.get("piper_voice") or s.piper_default_voice
+            for ext in (".onnx", ".onnx.json"):
+                _download(
+                    piper_voice_url(voice, ext), s.piper_dir / f"{voice}{ext}", ctx, f"Piper {voice}{ext}"
+                )
+        elif spec.hf_repo:
+            from huggingface_hub import snapshot_download
+
+            snapshot_download(spec.hf_repo, cache_dir=str(s.hf_cache_dir))
+        done.append(spec.key)
+    return {"installed": done}
+
+
+@handler("ollama_pull")
+def ollama_pull(ctx: JobContext) -> dict[str, Any]:
+    client = OllamaClient(model=ctx.params.get("model"))
+    ctx.progress(step=f"Ollama lädt {client.model}", done=0, total=1, force=True)
+
+    def cb(frac: float, status: str) -> None:
+        ctx.progress(done=round(frac, 3), total=1, message=status[:120])
+
+    client.pull(cb)
+    return {"model": client.model}

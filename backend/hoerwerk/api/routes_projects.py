@@ -1,0 +1,144 @@
+"""Projekte: Übersicht, Anlegen, Bearbeiten, Cover, Schrittstatus, Löschen inkl. Stimmdateien."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, UploadFile
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+
+from .. import storage
+from ..errors import UserFacingError
+from ..jobs import request_control
+from ..models import ACTIVE_JOB_STATES, Job, Project, Source, utcnow
+from ..services.steps import compute_steps
+from .deps import DB, AuthDep, get_project
+
+router = APIRouter(prefix="/api/projects", tags=["Projekte"])
+
+COVER_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+
+
+class ProjectIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=4000)
+
+
+class ProjectPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=4000)
+    meta: dict[str, Any] | None = None
+    last_step: int | None = Field(default=None, ge=1, le=6)
+
+
+def project_to_dict(db: Any, p: Project, with_steps: bool = False) -> dict[str, Any]:
+    duration = db.scalar(
+        select(func.coalesce(func.sum(Source.duration_s), 0)).where(Source.project_id == p.id)
+    )
+    n_sources = db.scalar(select(func.count()).select_from(Source).where(Source.project_id == p.id))
+    d: dict[str, Any] = {
+        "id": p.id,
+        "title": p.title,
+        "description": p.description,
+        "meta": p.meta or {},
+        "has_cover": bool(p.cover_path),
+        "last_step": p.last_step,
+        "sources": n_sources,
+        "duration_s": float(duration or 0),
+        "created_at": p.created_at.isoformat(),
+        "updated_at": p.updated_at.isoformat(),
+        "voices_adopted_at": p.voices_adopted_at.isoformat() if p.voices_adopted_at else None,
+        "speakers_confirmed_at": p.speakers_confirmed_at.isoformat() if p.speakers_confirmed_at else None,
+    }
+    if with_steps:
+        d["steps"] = compute_steps(db, p)
+    return d
+
+
+@router.get("")
+def list_projects(_: AuthDep, db: DB) -> list[dict[str, Any]]:
+    rows = db.scalars(select(Project).order_by(Project.updated_at.desc())).all()
+    out = []
+    for p in rows:
+        d = project_to_dict(db, p)
+        steps = compute_steps(db, p)
+        current = next((s for s in steps if s["status"] not in ("fertig", "freigegeben")), steps[-1])
+        d["current_step"] = {"n": current["n"], "title": current["title"], "status": current["status"]}
+        d["active_jobs"] = db.scalar(
+            select(func.count())
+            .select_from(Job)
+            .where(Job.project_id == p.id, Job.status.in_(ACTIVE_JOB_STATES))
+        )
+        out.append(d)
+    return out
+
+
+@router.post("")
+def create_project(body: ProjectIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    p = Project(title=body.title.strip(), description=body.description.strip(), meta={})
+    db.add(p)
+    db.flush()
+    storage.ensure_dir(storage.project_dir(p.id))
+    return project_to_dict(db, p, with_steps=True)
+
+
+@router.get("/{project_id}")
+def get_one(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    return project_to_dict(db, get_project(db, project_id), with_steps=True)
+
+
+@router.get("/{project_id}/steps")
+def steps(project_id: str, _: AuthDep, db: DB) -> list[dict[str, Any]]:
+    return compute_steps(db, get_project(db, project_id))
+
+
+@router.patch("/{project_id}")
+def patch(project_id: str, body: ProjectPatch, _: AuthDep, db: DB) -> dict[str, Any]:
+    p = get_project(db, project_id)
+    if body.title is not None:
+        p.title = body.title.strip()
+    if body.description is not None:
+        p.description = body.description
+    if body.meta is not None:
+        allowed = {"author", "narrator", "series", "year", "sentence_pause_ms"}
+        p.meta = {**(p.meta or {}), **{k: str(v)[:200] for k, v in body.meta.items() if k in allowed}}
+    if body.last_step is not None:
+        p.last_step = body.last_step
+    p.updated_at = utcnow()
+    return project_to_dict(db, p, with_steps=True)
+
+
+@router.post("/{project_id}/cover")
+async def upload_cover(project_id: str, file: UploadFile, _: AuthDep, db: DB) -> dict[str, Any]:
+    p = get_project(db, project_id)
+    ext = COVER_TYPES.get(file.content_type or "")
+    if not ext:
+        raise UserFacingError("Cover muss JPG, PNG oder WebP sein.")
+    data = await file.read(10 * 1024 * 1024 + 1)
+    if len(data) > 10 * 1024 * 1024:
+        raise UserFacingError("Cover ist größer als 10 MB.")
+    magic = {"jpg": b"\xff\xd8", "png": b"\x89PNG", "webp": b"RIFF"}[ext]
+    if not data.startswith(magic):
+        raise UserFacingError("Die Bilddatei ist ungültig.")
+    target = storage.project_dir(p.id) / f"cover.{ext}"
+    if p.cover_path:
+        storage.resolve(p.cover_path).unlink(missing_ok=True)
+    storage.atomic_write_bytes(target, data)
+    p.cover_path = storage.rel(target)
+    p.updated_at = utcnow()
+    return project_to_dict(db, p)
+
+
+@router.delete("/{project_id}")
+def delete_project(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    """Löscht Projekt, Originale, Analysen, Hörproben, Stimmprofile, Synthesen und Exporte."""
+    p = get_project(db, project_id)
+    for job in db.scalars(select(Job).where(Job.project_id == p.id, Job.status.in_(ACTIVE_JOB_STATES))).all():
+        request_control(db, job, "cancel")
+    pdir = storage.project_dir(p.id)
+    size = storage.dir_size(pdir)
+    db.delete(p)
+    db.flush()
+    storage.remove_tree(pdir)
+    return {"deleted": True, "bytes_freed": size}

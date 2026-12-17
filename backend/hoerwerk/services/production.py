@@ -1,0 +1,757 @@
+"""Produktion: Satzplanung, Cache-Schlüssel, Synthese mit Qualitätsprüfung, Mischung und Export.
+
+Cache: Ein Satz wird nur neu synthetisiert, wenn sich Text, Stimmversion, Modellrevision oder
+wirksame Parameter ändern. Eine geänderte Pause löst nur einen neuen Zusammenschnitt aus.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .. import audio, storage
+from ..config import get_settings
+from ..errors import UserFacingError
+from ..models import (
+    Asset,
+    Benchmark,
+    ExportFile,
+    Project,
+    RenderChoice,
+    RenderClip,
+    Role,
+    ScriptVersion,
+    VoiceProfile,
+    VoiceVersion,
+)
+from . import script as script_svc
+from . import voices as voice_svc
+
+SENTENCE_SPLIT = re.compile(r"(?<=[.!?…])[\"'»«“”)]*\s+")
+MAX_SENTENCE_CHARS = 260
+SENTENCE_GAP_MS = 220
+SYNTH_MARK = "Enthält KI-generierte synthetische Sprache (Hörwerk Studio)"
+
+
+# ---------------------------------------------------------------------------
+# Planung
+# ---------------------------------------------------------------------------
+def split_sentences(text: str) -> list[str]:
+    text = script_svc.spoken_text(text)
+    if not text:
+        return []
+    parts = [p.strip() for p in SENTENCE_SPLIT.split(text) if p.strip()]
+    out: list[str] = []
+    for p in parts:
+        while len(p) > MAX_SENTENCE_CHARS:
+            cut = max(
+                p.rfind(", ", 0, MAX_SENTENCE_CHARS),
+                p.rfind("; ", 0, MAX_SENTENCE_CHARS),
+                p.rfind(" ", 0, MAX_SENTENCE_CHARS),
+            )
+            cut = cut if cut > 40 else MAX_SENTENCE_CHARS
+            out.append(p[: cut + 1].strip())
+            p = p[cut + 1 :].strip()
+        if p:
+            out.append(p)
+    return out
+
+
+def cache_key(vv: VoiceVersion, text: str) -> str:
+    payload = {
+        "engine": vv.engine,
+        "model": vv.model_id,
+        "rev": vv.model_revision,
+        "voice_version": vv.id,
+        "ref": vv.ref_audio_sha256,
+        "ref_text": vv.ref_text,
+        "std": vv.standard_voice,
+        "params": vv.params or {},
+        "text": re.sub(r"\s+", " ", text.strip()),
+        "test": get_settings().test_mode,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+@dataclass
+class SentenceUnit:
+    key: str
+    text: str
+    voice_version_id: str
+    block_stable_id: str
+    index: int
+
+
+@dataclass
+class BlockPlan:
+    block_id: str
+    stable_id: str
+    role_id: str | None
+    sentences: list[SentenceUnit]
+    pause_ms: int
+    sfx: list[dict[str, Any]]
+    music: dict[str, Any] | None
+
+
+@dataclass
+class ChapterPlan:
+    idx: int
+    title: str
+    blocks: list[BlockPlan] = field(default_factory=list)
+
+
+def build_plan(db: Session, v: ScriptVersion, block_ids: list[str] | None = None) -> list[ChapterPlan]:
+    roles = {r.id: r for r in db.scalars(select(Role).where(Role.project_id == v.project_id))}
+    voices = {
+        p.id: p for p in db.scalars(select(VoiceProfile).where(VoiceProfile.project_id == v.project_id))
+    }
+    chapters = {c.id: c for c in script_svc.chapters(db, v.id)}
+    plans: dict[str, ChapterPlan] = {}
+    missing: list[str] = []
+    for b in script_svc.blocks(db, v.id):
+        if block_ids is not None and b.id not in block_ids:
+            continue
+        ch = chapters[b.chapter_id]
+        cp = plans.setdefault(ch.id, ChapterPlan(ch.idx, ch.title))
+        sentences = split_sentences(b.text)
+        units: list[SentenceUnit] = []
+        if sentences:
+            vid = script_svc.voice_for_block(b, roles)
+            voice = voices.get(vid or "")
+            if voice is None or voice.current_version_id is None:
+                missing.append(roles[b.role_id].name if b.role_id in roles else "Ohne Rolle")
+                continue
+            vv = db.get(VoiceVersion, voice.current_version_id)
+            assert vv is not None
+            for i, s in enumerate(sentences):
+                units.append(SentenceUnit(cache_key(vv, s), s, vv.id, b.stable_id, i))
+        cp.blocks.append(
+            BlockPlan(b.id, b.stable_id, b.role_id, units, b.pause_ms or 0, list(b.sfx or []), b.music)
+        )
+    if missing:
+        raise UserFacingError(
+            "Fehlende Stimmen für: " + ", ".join(sorted(set(missing))),
+            "Weise in Schritt 4 jeder Rolle eine bestätigte Stimme zu.",
+        )
+    return sorted(plans.values(), key=lambda c: c.idx)
+
+
+def plan_to_json(plans: list[ChapterPlan]) -> dict[str, Any]:
+    return {
+        "chapters": [
+            {
+                "idx": c.idx,
+                "title": c.title,
+                "blocks": [
+                    {
+                        "block_id": b.block_id,
+                        "stable_id": b.stable_id,
+                        "role_id": b.role_id,
+                        "pause_ms": b.pause_ms,
+                        "sfx": b.sfx,
+                        "music": b.music,
+                        "sentences": [
+                            {
+                                "key": s.key,
+                                "text": s.text,
+                                "voice_version_id": s.voice_version_id,
+                                "index": s.index,
+                            }
+                            for s in b.sentences
+                        ],
+                    }
+                    for b in c.blocks
+                ],
+            }
+            for c in plans
+        ]
+    }
+
+
+def all_units(plans: list[ChapterPlan]) -> list[SentenceUnit]:
+    return [s for c in plans for b in c.blocks for s in b.sentences]
+
+
+# ---------------------------------------------------------------------------
+# Synthese mit Qualitätsprüfung
+# ---------------------------------------------------------------------------
+def selected_clip(db: Session, key: str) -> RenderClip | None:
+    choice = db.get(RenderChoice, key)
+    q = select(RenderClip).where(RenderClip.cache_key == key, RenderClip.status != "failed")
+    if choice is not None:
+        clip = db.scalar(q.where(RenderClip.variant == choice.variant))
+        if clip:
+            return clip
+    return db.scalar(q.order_by(RenderClip.variant))
+
+
+def qc_check(samples: np.ndarray, sr: int, text: str) -> dict[str, Any]:
+    m = audio.quality_metrics(samples, sr)
+    flags: list[str] = []
+    expected = max(0.6, len(text) / 16.0)  # grobe Erwartung ~16 Zeichen/s
+    if m["rms_db"] < -45 or m["silence_ratio"] > 0.9:
+        flags.append("stumm")
+    if m["duration"] < expected * 0.35:
+        flags.append("abgeschnitten")
+    if m["duration"] > expected * 3.5 + 2:
+        flags.append("zu lang (mögliche Wiederholung)")
+    if m["clipped_ratio"] > 0.002 or m["peak_db"] >= -0.05:
+        flags.append("übersteuert")
+    if m["tail_db"] > -18:
+        flags.append("abruptes Ende")
+    return {"metrics": m, "flags": flags, "expected_s": round(expected, 2)}
+
+
+def trim_silence(samples: np.ndarray, sr: int, thr_db: float = -50, keep_ms: int = 80) -> np.ndarray:
+    if samples.size == 0:
+        return samples
+    thr = 10 ** (thr_db / 20)
+    idx = np.where(np.abs(samples) > thr)[0]
+    if idx.size == 0:
+        return samples
+    keep = int(sr * keep_ms / 1000)
+    out = samples[max(0, idx[0] - keep) : min(samples.size, idx[-1] + keep)].copy()
+    fade = min(out.size, int(sr * 0.015))
+    if fade > 1:
+        out[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
+    return out
+
+
+def render_unit(
+    db: Session, project_id: str, unit: SentenceUnit, *, variant: int | None = None, max_attempts: int = 3
+) -> RenderClip:
+    """Synthetisiert einen Satz (oder liefert den Cache-Treffer)."""
+    if variant is None:
+        hit = selected_clip(db, unit.key)
+        if hit is not None and storage.resolve(hit.path).exists():
+            return hit
+    vv = db.get(VoiceVersion, unit.voice_version_id)
+    if vv is None:
+        raise UserFacingError("Stimmversion nicht gefunden.")
+    existing = db.scalars(select(RenderClip.variant).where(RenderClip.cache_key == unit.key)).all()
+    var = variant if variant is not None else (max(existing) + 1 if existing else 0)
+    base_seed = voice_svc.version_seed(vv) + var * 7919
+    best: tuple[int, np.ndarray, int, Any, dict[str, Any], float] | None = None
+    for attempt in range(max_attempts):
+        t0 = time.monotonic()
+        res = voice_svc.synthesize(db, vv, unit.text, seed=base_seed + attempt)
+        dt = time.monotonic() - t0
+        samples = trim_silence(res.samples, res.sample_rate)
+        qc = qc_check(samples, res.sample_rate, unit.text)
+        severity = len(
+            [f for f in qc["flags"] if f in ("stumm", "abgeschnitten", "zu lang (mögliche Wiederholung)")]
+        )
+        if best is None or severity < best[0]:
+            best = (severity, samples, res.sample_rate, res, qc, dt)
+        if not qc["flags"]:
+            break
+        qc["retried"] = attempt + 1
+    assert best is not None
+    severity, samples, sr, res, qc, dt = best
+    target = storage.project_dir(project_id) / "renders" / unit.key[:2] / f"{unit.key}-{var}.wav"
+    with storage.atomic_path(target) as tmp:
+        audio.write_wav(tmp, samples, sr)
+    status = "failed" if "stumm" in qc["flags"] else ("warn" if qc["flags"] else "ok")
+    clip = RenderClip(
+        project_id=project_id,
+        cache_key=unit.key,
+        variant=var,
+        engine=vv.engine,
+        model_id=res.model_id,
+        model_revision=res.model_revision or vv.model_revision,
+        voice_version_id=vv.id,
+        text=unit.text,
+        params=res.effective_params,
+        path=storage.rel(target),
+        duration_s=samples.size / sr,
+        sample_rate=sr,
+        qc=qc,
+        status=status,
+        compute_seconds=round(dt, 3),
+        test_mode=get_settings().test_mode,
+    )
+    db.add(clip)
+    db.flush()
+    if db.get(RenderChoice, unit.key) is None and status != "failed":
+        db.add(RenderChoice(cache_key=unit.key, project_id=project_id, variant=var))
+    return clip
+
+
+# ---------------------------------------------------------------------------
+# Mischung
+# ---------------------------------------------------------------------------
+def _assets(db: Session, project_id: str) -> dict[str, Asset]:
+    return {a.id: a for a in db.scalars(select(Asset).where(Asset.project_id == project_id))}
+
+
+def chapter_fingerprint(db: Session, cp: ChapterPlan, mix_settings: dict[str, Any]) -> str:
+    parts = []
+    for b in cp.blocks:
+        clips = []
+        for s in b.sentences:
+            c = selected_clip(db, s.key)
+            clips.append(c.id if c else f"missing:{s.key}")
+        parts.append({"clips": clips, "pause": b.pause_ms, "sfx": b.sfx, "music": b.music})
+    payload = {"blocks": parts, "mix": mix_settings, "title": cp.title}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def mix_chapter(
+    db: Session, project_id: str, cp: ChapterPlan, out_wav: Path, *, loudnorm: bool = True
+) -> dict[str, Any]:
+    """Montiert Dialoge mit Pausen und legt Musik (mit Ducking) und Geräusche darunter."""
+    s = get_settings()
+    sr = s.export_sample_rate
+    pieces: list[np.ndarray] = [audio.silence(300, sr)]
+    t = 0.3
+    sfx_events: list[tuple[float, dict[str, Any]]] = []
+    music_events: list[tuple[float, dict[str, Any] | None]] = []
+    block_times: list[dict[str, Any]] = []
+    for b in cp.blocks:
+        start_t = t
+        # Musik: {"asset_id", "gain_db"} startet ein Bett, {"stop": true} beendet es, None = unverändert
+        if b.music is not None:
+            music_events.append((t, None if b.music.get("stop") else b.music))
+        for ev in b.sfx:
+            sfx_events.append((t + float(ev.get("offset_ms", 0)) / 1000, ev))
+        for i, unit in enumerate(b.sentences):
+            clip = selected_clip(db, unit.key)
+            if clip is None:
+                raise UserFacingError("Für einen Satz fehlt die Synthese.", "Produktion erneut starten.")
+            data = audio.decode(storage.resolve(clip.path), sr=sr)
+            pieces.append(data)
+            t += data.size / sr
+            if i < len(b.sentences) - 1:
+                pieces.append(audio.silence(SENTENCE_GAP_MS, sr))
+                t += SENTENCE_GAP_MS / 1000
+        block_times.append({"stable_id": b.stable_id, "start": round(start_t, 3), "end": round(t, 3)})
+        if b.pause_ms:
+            pieces.append(audio.silence(b.pause_ms, sr))
+            t += b.pause_ms / 1000
+    pieces.append(audio.silence(700, sr))
+    dialog = np.concatenate(pieces) if pieces else audio.silence(1000, sr)
+    tmpdir = storage.ensure_dir(out_wav.parent / ".tmp")
+    dialog_path = tmpdir / f"{out_wav.stem}-dialog.wav"
+    audio.write_wav(dialog_path, dialog, sr)
+    total = dialog.size / sr
+    assets = _assets(db, project_id)
+    inputs = ["-i", str(dialog_path)]
+    filters: list[str] = ["[0:a]aformat=channel_layouts=stereo,asplit=2[dlg][key]"]
+    mix_labels = ["[dlg]"]
+    n_in = 1
+    # Musik: Abschnitte von Start bis zum nächsten Musikwechsel, mit Blenden und Ducking
+    music_parts: list[str] = []
+    for i, (start, spec) in enumerate(music_events):
+        if not spec or spec.get("asset_id") not in assets:
+            continue
+        end = music_events[i + 1][0] if i + 1 < len(music_events) else total
+        dur = max(0.5, end - start)
+        a = assets[spec["asset_id"]]
+        inputs += ["-stream_loop", "-1", "-i", str(storage.resolve(a.path))]
+        gain = float(spec.get("gain_db", -14))
+        lbl = f"m{n_in}"
+        filters.append(
+            f"[{n_in}:a]aformat=channel_layouts=stereo,aresample={sr},atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
+            f"volume={gain}dB,afade=t=in:d=1.5,afade=t=out:st={max(0.0, dur - 2):.3f}:d=2,"
+            f"adelay={int(start * 1000)}|{int(start * 1000)}[{lbl}]"
+        )
+        music_parts.append(f"[{lbl}]")
+        n_in += 1
+    if music_parts:
+        if len(music_parts) > 1:
+            filters.append(f"{''.join(music_parts)}amix=inputs={len(music_parts)}:normalize=0[mus]")
+        else:
+            filters.append(f"{music_parts[0]}anull[mus]")
+        filters.append("[mus][key]sidechaincompress=threshold=0.03:ratio=8:attack=30:release=450[ducked]")
+        mix_labels.append("[ducked]")
+    else:
+        filters.append("[key]anullsink")
+    for start, ev in sfx_events:
+        sfx_asset = assets.get(ev.get("asset_id", ""))
+        if sfx_asset is None:
+            continue
+        inputs += ["-i", str(storage.resolve(sfx_asset.path))]
+        gain = float(ev.get("gain_db", -6))
+        lbl = f"s{n_in}"
+        filters.append(
+            f"[{n_in}:a]aformat=channel_layouts=stereo,aresample={sr},volume={gain}dB,"
+            f"adelay={int(start * 1000)}|{int(start * 1000)}[{lbl}]"
+        )
+        mix_labels.append(f"[{lbl}]")
+        n_in += 1
+    if len(mix_labels) > 1:
+        filters.append(f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0[mix]")
+    else:
+        filters.append("[dlg]anull[mix]")
+    final = "[mix]"
+    if loudnorm:
+        filters.append(
+            f"[mix]loudnorm=I={s.export_loudness_lufs}:TP={s.export_true_peak_db}:LRA=11,aresample={sr}[out]"
+        )
+        final = "[out]"
+    with storage.atomic_path(out_wav) as tmp:
+        cmd = [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            *inputs,
+            "-filter_complex",
+            ";".join(filters),
+            "-map",
+            final,
+            "-t",
+            f"{total:.3f}",
+            "-ar",
+            str(sr),
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            str(tmp),
+        ]
+        _ffmpeg(cmd)
+    dialog_path.unlink(missing_ok=True)
+    return {"duration": total, "blocks": block_times}
+
+
+def _ffmpeg(cmd: list[str]) -> None:
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    if res.returncode != 0:
+        tail = res.stderr.decode(errors="replace").strip().splitlines()[-3:]
+        raise UserFacingError("FFmpeg-Mischung fehlgeschlagen: " + " | ".join(tail)[:300])
+
+
+# ---------------------------------------------------------------------------
+# Export
+# ---------------------------------------------------------------------------
+def _meta_args(project: Project, title: str, extra_comment: str, track: str | None = None) -> list[str]:
+    meta = project.meta or {}
+    comment = SYNTH_MARK + (f" – {extra_comment}" if extra_comment else "")
+    args = [
+        "-metadata",
+        f"title={title}",
+        "-metadata",
+        f"album={project.title}",
+        "-metadata",
+        f"artist={meta.get('author') or 'Hörwerk Studio'}",
+        "-metadata",
+        "genre=Hörbuch",
+        "-metadata",
+        f"comment={comment}",
+        "-metadata",
+        "synthetic_speech=ja",
+    ]
+    if meta.get("narrator"):
+        args += ["-metadata", f"composer={meta['narrator']}"]
+    if track:
+        args += ["-metadata", f"track={track}"]
+    return args
+
+
+def export_all(
+    db: Session,
+    project: Project,
+    production_id: str,
+    chapter_wavs: list[tuple[int, str, Path]],
+    out_dir: Path,
+    fingerprint: str,
+    progress: Any = None,
+) -> list[ExportFile]:
+    """Erzeugt WAV-Master, MP3 je Kapitel und gesamt sowie M4B mit Kapitelmarken."""
+    s = get_settings()
+    test_note = "TESTMODUS – keine echte Sprachsynthese" if s.test_mode else ""
+    storage.ensure_dir(out_dir)
+    gap = audio.silence(1500, s.export_sample_rate)
+    exports: list[ExportFile] = []
+    for old in db.scalars(select(ExportFile).where(ExportFile.production_id == production_id)).all():
+        db.delete(old)
+    db.flush()
+    # 1) WAV-Master (verlustfrei) aus Kapiteldateien + Kapitelzeiten
+    chapters_meta: list[tuple[float, float, str]] = []
+    concat_list = out_dir / ".concat.txt"
+    gap_path = out_dir / ".gap.wav"
+    audio.write_wav(gap_path, gap, s.export_sample_rate)
+    lines = []
+    t = 0.0
+    for n, (_idx, title, wav) in enumerate(chapter_wavs):
+        d = audio.wav_duration(wav)
+        chapters_meta.append((t, t + d, title))
+        lines.append(f"file '{wav.resolve()}'")
+        t += d
+        if n < len(chapter_wavs) - 1:
+            lines.append(f"file '{gap_path.resolve()}'")
+            t += gap.size / s.export_sample_rate
+    concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    master = out_dir / "master.wav"
+    with storage.atomic_path(master) as tmp:
+        _ffmpeg(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-ac",
+                "2",
+                "-ar",
+                str(s.export_sample_rate),
+                "-c:a",
+                "pcm_s16le",
+                *_meta_args(project, project.title, test_note),
+                "-f",
+                "wav",
+                str(tmp),
+            ]
+        )
+    exports.append(_register(db, production_id, "wav_master", None, project.title, master, fingerprint))
+    if progress:
+        progress("WAV-Master")
+    # 2) MP3 je Kapitel
+    total_ch = len(chapter_wavs)
+    for n, (idx, title, wav) in enumerate(chapter_wavs, 1):
+        mp3 = out_dir / f"kapitel-{n:02d}.mp3"
+        with storage.atomic_path(mp3) as tmp:
+            _ffmpeg(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(wav),
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "128k",
+                    "-id3v2_version",
+                    "3",
+                    *_meta_args(project, title, test_note, f"{n}/{total_ch}"),
+                    "-f",
+                    "mp3",
+                    str(tmp),
+                ]
+            )
+        exports.append(_register(db, production_id, "mp3_chapter", idx, title, mp3, fingerprint))
+    if progress:
+        progress("MP3 je Kapitel")
+    # 3) MP3 gesamt
+    full = out_dir / "gesamt.mp3"
+    with storage.atomic_path(full) as tmp:
+        _ffmpeg(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(master),
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "128k",
+                "-id3v2_version",
+                "3",
+                *_meta_args(project, project.title, test_note),
+                "-f",
+                "mp3",
+                str(tmp),
+            ]
+        )
+    exports.append(_register(db, production_id, "mp3_full", None, project.title, full, fingerprint))
+    # 4) M4B mit Kapitelmarken, Metadaten und Cover
+    ffmeta = out_dir / ".chapters.txt"
+    body = [";FFMETADATA1"]
+    for start, end, title in chapters_meta:
+        safe = re.sub(r"([=;#\\\n])", r"\\\1", title)
+        body += [
+            "[CHAPTER]",
+            "TIMEBASE=1/1000",
+            f"START={int(start * 1000)}",
+            f"END={int(end * 1000)}",
+            f"title={safe}",
+        ]
+    ffmeta.write_text("\n".join(body) + "\n", encoding="utf-8")
+    m4b = out_dir / "hoerbuch.m4b"
+    cover = storage.resolve(project.cover_path) if project.cover_path else None
+    with storage.atomic_path(m4b) as tmp:
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(master), "-i", str(ffmeta)]
+        if cover and cover.exists():
+            cmd += [
+                "-i",
+                str(cover),
+                "-map",
+                "0:a",
+                "-map",
+                "2:v",
+                "-c:v",
+                "mjpeg",
+                "-disposition:v",
+                "attached_pic",
+            ]
+        else:
+            cmd += ["-map", "0:a"]
+        cmd += [
+            "-map_metadata",
+            "1",
+            "-map_chapters",
+            "1",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            *_meta_args(project, project.title, test_note),
+            "-metadata",
+            "media_type=2",
+            "-movflags",
+            "+faststart+use_metadata_tags",
+            "-f",
+            "mp4",
+            str(tmp),
+        ]
+        _ffmpeg(cmd)
+    exports.append(_register(db, production_id, "m4b", None, project.title, m4b, fingerprint))
+    for p in (concat_list, gap_path, ffmeta):
+        p.unlink(missing_ok=True)
+    verify_exports(exports, expected_chapters=len(chapter_wavs))
+    return exports
+
+
+def _register(
+    db: Session,
+    production_id: str,
+    kind: str,
+    chapter_idx: int | None,
+    title: str,
+    path: Path,
+    fingerprint: str,
+) -> ExportFile:
+    info = audio.probe(path)
+    e = ExportFile(
+        production_id=production_id,
+        kind=kind,
+        chapter_idx=chapter_idx,
+        title=title,
+        path=storage.rel(path),
+        size_bytes=path.stat().st_size,
+        duration_s=info["duration"],
+        probe={
+            "codec": info["codec"],
+            "sample_rate": info["sample_rate"],
+            "channels": info["channels"],
+            "chapters": len(info["chapters"]),
+            "tags": info["tags"],
+            "format": info["format_name"],
+        },
+        fingerprint=fingerprint,
+    )
+    db.add(e)
+    db.flush()
+    return e
+
+
+def verify_exports(exports: list[ExportFile], expected_chapters: int) -> None:
+    """Prüft alle Ausgaben mit ffprobe: Dauer, Codec, Kapitelmarken, Kennzeichnung synthetischer Sprache."""
+    problems = []
+    for e in exports:
+        if e.duration_s <= 0.5:
+            problems.append(f"{e.kind}: Dauer zu kurz")
+        tags = {k.lower(): v for k, v in (e.probe.get("tags") or {}).items()}
+        if (
+            "synthetische sprache" not in (tags.get("comment", "") + tags.get("synthetic_speech", "")).lower()
+            and tags.get("synthetic_speech") != "ja"
+        ):
+            problems.append(f"{e.kind}: Kennzeichnung synthetischer Sprache fehlt")
+        if e.kind == "m4b":
+            if e.probe.get("codec") != "aac":
+                problems.append("m4b: falscher Codec")
+            if e.probe.get("chapters") != expected_chapters:
+                problems.append(f"m4b: {e.probe.get('chapters')} statt {expected_chapters} Kapitelmarken")
+        if e.kind.startswith("mp3") and e.probe.get("codec") != "mp3":
+            problems.append(f"{e.kind}: falscher Codec")
+    if problems:
+        raise UserFacingError("Exportprüfung fehlgeschlagen: " + "; ".join(problems))
+
+
+# ---------------------------------------------------------------------------
+# Schätzung
+# ---------------------------------------------------------------------------
+def latest_benchmarks(db: Session) -> dict[str, Benchmark]:
+    out: dict[str, Benchmark] = {}
+    s = get_settings()
+    for b in db.scalars(
+        select(Benchmark).where(Benchmark.test_mode.is_(s.test_mode)).order_by(Benchmark.measured_at)
+    ).all():
+        out[b.engine] = b
+    return out
+
+
+def estimate(db: Session, plans: list[ChapterPlan]) -> dict[str, Any]:
+    bench = latest_benchmarks(db)
+    units = all_units(plans)
+    versions = (
+        {
+            v.id: v
+            for v in db.scalars(
+                select(VoiceVersion).where(VoiceVersion.id.in_({u.voice_version_id for u in units}))
+            ).all()
+        }
+        if units
+        else {}
+    )
+    audio_s = 0.0
+    compute_s = 0.0
+    unknown_engines: set[str] = set()
+    cached = 0
+    for u in units:
+        vv = versions.get(u.voice_version_id)
+        eng = vv.engine if vv else "?"
+        b = bench.get(eng)
+        cps = b.chars_per_audio_second if b else 15.0
+        dur = len(u.text) / cps
+        audio_s += dur
+        clip = selected_clip(db, u.key)
+        if clip is not None:
+            cached += 1
+            continue
+        if b:
+            compute_s += dur * b.rtf
+        else:
+            unknown_engines.add(eng)
+    pauses = sum(b.pause_ms for c in plans for b in c.blocks) / 1000
+    audio_s += pauses + SENTENCE_GAP_MS / 1000 * max(0, len(units) - 1)
+    mix_b = bench.get("mix")
+    mix_s = audio_s * mix_b.rtf if mix_b else None
+    bytes_needed = int(audio_s * (176_400 * 2 + 16_000 * 2 + 12_000) + (len(units) - cached) * 48_000 * 6)
+    return {
+        "sentences": len(units),
+        "cached": cached,
+        "audio_seconds": round(audio_s, 1),
+        "compute_seconds": round(compute_s + (mix_s or 0), 1) if not unknown_engines else None,
+        "mix_seconds": round(mix_s, 1) if mix_s is not None else None,
+        "unknown_engines": sorted(unknown_engines),
+        "bytes_needed": bytes_needed,
+        "basis": {
+            k: {"rtf": v.rtf, "measured_at": v.measured_at.isoformat(), "cpu_threads": v.cpu_threads}
+            for k, v in bench.items()
+        },
+    }

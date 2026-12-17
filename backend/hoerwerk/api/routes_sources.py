@@ -1,0 +1,407 @@
+"""Schritt 1: fortsetzbare Uploads, Quellenverwaltung, Wellenformen, Start der Transkription."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Header, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+
+from .. import audio, jobs, storage
+from ..config import get_settings
+from ..errors import Conflict, NotFound, UserFacingError
+from ..models import Segment, Source, SourceChapter, Upload, utcnow
+from ..serializers import job_to_dict
+from .deps import DB, AuthDep, get_project
+
+router = APIRouter(prefix="/api", tags=["Quellen"])
+
+RIGHTS_STATEMENT = (
+    "Ich bestätige, dass ich die Rechte an dieser ungeschützten Datei besitze oder sie für dieses private "
+    "Projekt verarbeiten darf."
+)
+
+
+def source_to_dict(db: Any, s: Source) -> dict[str, Any]:
+    chapters = db.scalars(
+        select(SourceChapter).where(SourceChapter.source_id == s.id).order_by(SourceChapter.idx)
+    ).all()
+    segs = db.scalar(select(func.count()).select_from(Segment).where(Segment.source_id == s.id))
+    return {
+        "id": s.id,
+        "project_id": s.project_id,
+        "original_filename": s.original_filename,
+        "display_name": s.display_name,
+        "ext": s.ext,
+        "sha256": s.sha256,
+        "size_bytes": s.size_bytes,
+        "format_name": s.format_name,
+        "codec": s.codec,
+        "duration_s": s.duration_s,
+        "sample_rate": s.sample_rate,
+        "channels": s.channels,
+        "bit_rate": s.bit_rate,
+        "tags": s.tags or {},
+        "sort_order": s.sort_order,
+        "use_text": s.use_text,
+        "use_voice": s.use_voice,
+        "rights_confirmed_at": s.rights_confirmed_at.isoformat() if s.rights_confirmed_at else None,
+        "duplicate_of_id": s.duplicate_of_id,
+        "status": s.status,
+        "error": s.error,
+        "transcript_status": s.transcript_status,
+        "transcript_rev": s.transcript_rev,
+        "transcript_approved_at": s.transcript_approved_at.isoformat() if s.transcript_approved_at else None,
+        "diarization_status": s.diarization_status,
+        "segments": segs,
+        "chapters": [{"idx": c.idx, "title": c.title, "start": c.start_s, "end": c.end_s} for c in chapters],
+        "has_peaks": bool(s.peaks_path),
+    }
+
+
+def get_source(db: Any, source_id: str) -> Source:
+    s = db.get(Source, source_id)
+    if s is None:
+        raise NotFound("Quelle")
+    return s
+
+
+# ---------------------------------------------------------------------------
+# Fortsetzbarer Upload (ähnlich tus: Offset-basiertes Anhängen von Teilen)
+# ---------------------------------------------------------------------------
+class UploadIn(BaseModel):
+    filename: str = Field(min_length=1, max_length=300)
+    size: int = Field(gt=0)
+
+
+def _upload_path(upload_id: str) -> Path:
+    if not upload_id.isalnum():
+        raise UserFacingError("Ungültige Upload-ID.")
+    return storage.ensure_dir(storage.uploads_dir()) / f"{upload_id}.part"
+
+
+def upload_to_dict(u: Upload) -> dict[str, Any]:
+    return {
+        "id": u.id,
+        "filename": u.filename,
+        "size": u.size_bytes,
+        "offset": u.received_bytes,
+        "status": u.status,
+        "source_id": u.source_id,
+        "chunk_size": min(get_settings().max_chunk_bytes, 8 * 1024 * 1024),
+    }
+
+
+@router.post("/projects/{project_id}/uploads")
+def create_upload(project_id: str, body: UploadIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    s = get_settings()
+    get_project(db, project_id)
+    ext = Path(body.filename).suffix.lower().lstrip(".")
+    if ext not in audio.ALLOWED_EXTENSIONS:
+        raise UserFacingError(
+            f"Dateityp .{ext or '?'} wird nicht unterstützt.",
+            "Erlaubt: MP3, M4A, M4B, WAV, FLAC, OGG (ohne Kopierschutz).",
+        )
+    if body.size > s.max_upload_bytes:
+        raise UserFacingError(
+            f"Die Datei ist größer als erlaubt ({s.max_upload_bytes / 1e9:.0f} GB).",
+            "HOERWERK_MAX_UPLOAD_BYTES anpassen oder Datei teilen.",
+        )
+    storage.require_free_space(body.size * 3)  # Original + Upload + Analysefassung
+    u = Upload(project_id=project_id, filename=Path(body.filename).name[:300], size_bytes=body.size)
+    db.add(u)
+    db.flush()
+    _upload_path(u.id).touch()
+    return upload_to_dict(u)
+
+
+@router.get("/projects/{project_id}/uploads")
+def list_uploads(project_id: str, _: AuthDep, db: DB) -> list[dict[str, Any]]:
+    rows = db.scalars(select(Upload).where(Upload.project_id == project_id, Upload.status == "open")).all()
+    return [upload_to_dict(u) for u in rows]
+
+
+@router.get("/uploads/{upload_id}")
+def get_upload(upload_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    u = db.get(Upload, upload_id)
+    if u is None:
+        raise NotFound("Upload")
+    p = _upload_path(u.id)
+    actual = p.stat().st_size if p.exists() else 0
+    if actual != u.received_bytes:
+        u.received_bytes = actual
+    return upload_to_dict(u)
+
+
+@router.patch("/uploads/{upload_id}")
+async def append_chunk(
+    upload_id: str, request: Request, _: AuthDep, db: DB, upload_offset: int = Header(alias="Upload-Offset")
+) -> dict[str, Any]:
+    s = get_settings()
+    u = db.get(Upload, upload_id)
+    if u is None or u.status != "open":
+        raise NotFound("Offener Upload")
+    path = _upload_path(u.id)
+    current = path.stat().st_size if path.exists() else 0
+    if upload_offset != current:
+        raise Conflict(f"Versatz passt nicht (Server hat {current} Bytes).", "Upload setzt automatisch fort.")
+    written = 0
+    with open(path, "ab") as f:
+        async for chunk in request.stream():
+            written += len(chunk)
+            if written > s.max_chunk_bytes or current + written > u.size_bytes:
+                f.truncate(current)
+                raise UserFacingError("Upload-Teil zu groß.")
+            f.write(chunk)
+        f.flush()
+        os.fsync(f.fileno())
+    u.received_bytes = current + written
+    u.updated_at = utcnow()
+    return upload_to_dict(u)
+
+
+@router.post("/uploads/{upload_id}/complete")
+def complete_upload(upload_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    u = db.get(Upload, upload_id)
+    if u is None:
+        raise NotFound("Upload")
+    if u.status == "complete" and u.source_id:
+        return source_to_dict(db, get_source(db, u.source_id))
+    path = _upload_path(u.id)
+    size = path.stat().st_size if path.exists() else 0
+    if size != u.size_bytes:
+        raise Conflict(f"Upload unvollständig ({size} von {u.size_bytes} Bytes).")
+    ext = Path(u.filename).suffix.lower().lstrip(".")
+    try:
+        info = audio.validate_audio_file(path, ext)
+    except UserFacingError:
+        path.unlink(missing_ok=True)
+        u.status = "aborted"
+        raise
+    sha = storage.sha256_file(path)
+    dup = db.scalar(select(Source).where(Source.project_id == u.project_id, Source.sha256 == sha))
+    order = (
+        int(db.scalar(select(func.max(Source.sort_order)).where(Source.project_id == u.project_id)) or 0) + 1
+    )
+    src = Source(
+        project_id=u.project_id,
+        original_filename=u.filename,
+        display_name=Path(u.filename).stem[:300],
+        ext=ext,
+        stored_path="",
+        sha256=sha,
+        size_bytes=size,
+        format_name=info["format_name"],
+        codec=info["codec"],
+        duration_s=info["duration"],
+        sample_rate=info["sample_rate"],
+        channels=info["channels"],
+        bit_rate=info["bit_rate"],
+        tags={k: v for k, v in info["tags"].items() if not k.startswith("hoerwerk_")},
+        sort_order=order,
+        duplicate_of_id=dup.id if dup else None,
+    )
+    db.add(src)
+    db.flush()
+    target = storage.project_dir(u.project_id) / "sources" / src.id / f"original.{ext}"
+    storage.ensure_dir(target.parent)
+    os.replace(path, target)
+    os.chmod(target, 0o440)  # Original bleibt unverändert
+    src.stored_path = storage.rel(target)
+    chapters = info["chapters"] or [{"start": 0.0, "end": info["duration"], "title": "Gesamt"}]
+    for i, c in enumerate(chapters):
+        db.add(
+            SourceChapter(
+                source_id=src.id,
+                idx=i,
+                title=c["title"][:300],
+                start_s=c["start"],
+                end_s=min(c["end"], info["duration"]) if c["end"] else info["duration"],
+            )
+        )
+    u.status = "complete"
+    u.source_id = src.id
+    db.flush()
+    jobs.create_job(db, "analyze_source", u.project_id, {"source_id": src.id}, dedupe=src.id)
+    return source_to_dict(db, src)
+
+
+@router.delete("/uploads/{upload_id}")
+def abort_upload(upload_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
+    u = db.get(Upload, upload_id)
+    if u is None:
+        raise NotFound("Upload")
+    _upload_path(u.id).unlink(missing_ok=True)
+    u.status = "aborted"
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Quellen
+# ---------------------------------------------------------------------------
+@router.get("/projects/{project_id}/sources")
+def list_sources(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    get_project(db, project_id)
+    rows = db.scalars(select(Source).where(Source.project_id == project_id).order_by(Source.sort_order)).all()
+    return {
+        "sources": [source_to_dict(db, s) for s in rows],
+        "disk": storage.disk_status(),
+        "rights_statement": RIGHTS_STATEMENT,
+    }
+
+
+class SourcePatch(BaseModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=300)
+    use_text: bool | None = None
+    use_voice: bool | None = None
+
+
+@router.patch("/sources/{source_id}")
+def patch_source(source_id: str, body: SourcePatch, _: AuthDep, db: DB) -> dict[str, Any]:
+    s = get_source(db, source_id)
+    if body.display_name is not None:
+        s.display_name = body.display_name.strip()
+    if body.use_text is not None:
+        s.use_text = body.use_text
+    if body.use_voice is not None:
+        s.use_voice = body.use_voice
+    if not s.use_text and not s.use_voice:
+        raise UserFacingError("Eine Quelle muss Text- oder Stimmquelle sein (oder beides).")
+    return source_to_dict(db, s)
+
+
+class OrderIn(BaseModel):
+    ids: list[str]
+
+
+@router.post("/projects/{project_id}/sources/order")
+def reorder(project_id: str, body: OrderIn, _: AuthDep, db: DB) -> dict[str, bool]:
+    rows = {s.id: s for s in db.scalars(select(Source).where(Source.project_id == project_id))}
+    if set(body.ids) != set(rows):
+        raise UserFacingError("Die Reihenfolge muss alle Quellen enthalten.")
+    for i, sid in enumerate(body.ids):
+        rows[sid].sort_order = i + 1
+    return {"ok": True}
+
+
+class RightsIn(BaseModel):
+    confirmed: bool
+    statement: str = ""
+
+
+@router.post("/sources/{source_id}/rights")
+def confirm_rights(source_id: str, body: RightsIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    s = get_source(db, source_id)
+    if body.confirmed:
+        if body.statement != RIGHTS_STATEMENT:
+            raise UserFacingError("Bitte bestätige den Text zu den Nutzungsrechten.")
+        s.rights_confirmed_at = utcnow()
+        s.rights_statement = body.statement
+    else:
+        s.rights_confirmed_at = None
+        s.rights_statement = None
+    return source_to_dict(db, s)
+
+
+@router.delete("/sources/{source_id}")
+def delete_source(source_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
+    s = get_source(db, source_id)
+    folder = storage.project_dir(s.project_id) / "sources" / s.id
+    db.delete(s)
+    db.flush()
+    storage.remove_tree(folder)
+    return {"ok": True}
+
+
+@router.post("/sources/{source_id}/reanalyze")
+def reanalyze(source_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    s = get_source(db, source_id)
+    s.status = "uploaded"
+    s.error = None
+    return job_to_dict(jobs.create_job(db, "analyze_source", s.project_id, {"source_id": s.id}, dedupe=s.id))
+
+
+@router.get("/sources/{source_id}/peaks")
+def peaks(source_id: str, _: AuthDep, db: DB) -> FileResponse:
+    s = get_source(db, source_id)
+    if not s.peaks_path:
+        raise NotFound("Wellenform")
+    return FileResponse(
+        storage.resolve(s.peaks_path),
+        media_type="application/json",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@router.get("/sources/{source_id}/region-peaks")
+def region_peaks(
+    source_id: str, start: float, end: float, _: AuthDep, db: DB, points: int = 600
+) -> dict[str, Any]:
+    s = get_source(db, source_id)
+    if not s.analysis_path:
+        raise NotFound("Analysefassung")
+    if end <= start or end - start > 600:
+        raise UserFacingError("Bereich ungültig (max. 10 Minuten).")
+    return audio.region_peaks(storage.resolve(s.analysis_path), start, end, max(50, min(points, 4000)))
+
+
+class TranscribeIn(BaseModel):
+    source_ids: list[str] | None = None
+    force: bool = False
+
+
+@router.post("/projects/{project_id}/transcribe")
+def start_transcription(project_id: str, body: TranscribeIn, _: AuthDep, db: DB) -> list[dict[str, Any]]:
+    get_project(db, project_id)
+    q = select(Source).where(Source.project_id == project_id)
+    if body.source_ids:
+        q = q.where(Source.id.in_(body.source_ids))
+    sources = db.scalars(q.order_by(Source.sort_order)).all()
+    if not sources:
+        raise UserFacingError("Keine Quelle vorhanden.", "Lade zuerst ein Hörbuch hoch.")
+    missing = [s.display_name for s in sources if not s.rights_confirmed_at]
+    if missing:
+        raise UserFacingError(
+            "Nutzungsrechte nicht bestätigt: " + ", ".join(missing),
+            "Bestätige die Rechte je Quelle in Schritt 1.",
+        )
+    not_ready = [s.display_name for s in sources if s.status != "ready"]
+    if not_ready:
+        raise UserFacingError("Noch nicht analysiert: " + ", ".join(not_ready), "Warte auf die Analyse.")
+    out = []
+    for s in sources:
+        if s.transcript_status in ("ready", "approved") and not body.force:
+            continue
+        edited = db.scalar(
+            select(func.count())
+            .select_from(Segment)
+            .where(Segment.source_id == s.id, Segment.edited.is_(True))
+        )
+        if edited and not body.force:
+            raise Conflict(
+                f"„{s.display_name}“ enthält bearbeitete Abschnitte.",
+                "Bestätige das Überschreiben ausdrücklich.",
+            )
+        if body.force:
+            from ..models import AsrChunk
+
+            for c in db.scalars(select(AsrChunk).where(AsrChunk.source_id == s.id)).all():
+                db.delete(c)
+        s.transcript_status = "queued"
+        out.append(
+            job_to_dict(jobs.create_job(db, "transcribe", project_id, {"source_id": s.id}, dedupe=s.id))
+        )
+    project = get_project(db, project_id)
+    project.last_step = max(project.last_step, 2)
+    return out
+
+
+def load_peaks(source: Source) -> dict[str, Any]:
+    if not source.peaks_path:
+        return {}
+    return json.loads(storage.resolve(source.peaks_path).read_text())

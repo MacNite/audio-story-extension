@@ -1,0 +1,439 @@
+"""Schritt 6: Produktionsplanung, Probesynthese, Vorschau, Produktion, Korrektur einzelner Sätze, Exporte."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from .. import jobs, storage
+from ..errors import Conflict, NotFound, UserFacingError
+from ..models import (
+    ACTIVE_JOB_STATES,
+    ExportFile,
+    Job,
+    Production,
+    RenderChoice,
+    RenderClip,
+    Role,
+    ScriptVersion,
+    VoiceProfile,
+    VoiceVersion,
+)
+from ..serializers import iso, job_to_dict
+from ..services import production as prod
+from ..services import script as ss
+from ..services import voices as voice_svc
+from ..services.steps import production_stale
+from .deps import DB, AuthDep, get_project
+
+router = APIRouter(prefix="/api", tags=["Produktion"])
+
+
+def _latest_approved(db: Any, project_id: str) -> ScriptVersion | None:
+    return db.scalar(
+        select(ScriptVersion)
+        .where(ScriptVersion.project_id == project_id, ScriptVersion.status == "approved")
+        .order_by(ScriptVersion.number.desc())
+    )
+
+
+@router.get("/projects/{project_id}/production/plan")
+def plan(project_id: str, _: AuthDep, db: DB, version_id: str | None = None) -> dict[str, Any]:
+    """Voraussetzungen, fehlende Freigaben/Stimmen, Speicherbedarf und Laufzeitschätzung."""
+    get_project(db, project_id)
+    problems: list[dict[str, str]] = []
+    v = ss.get_version(db, version_id) if version_id else _latest_approved(db, project_id)
+    draft = db.scalar(
+        select(ScriptVersion).where(ScriptVersion.project_id == project_id, ScriptVersion.status == "draft")
+    )
+    if v is None:
+        problems.append(
+            {
+                "kind": "approval",
+                "message": "Keine freigegebene Skriptversion.",
+                "hint": "Gib das Skript in Schritt 5 frei.",
+            }
+        )
+    elif v.status != "approved":
+        problems.append(
+            {
+                "kind": "approval",
+                "message": f"Version {v.number} ist nicht freigegeben.",
+                "hint": "Vollständige Produktion nur mit freigegebener Version möglich.",
+            }
+        )
+    est: dict[str, Any] | None = None
+    voices_used: list[dict[str, Any]] = []
+    target = v or draft
+    if target is not None:
+        roles = {r.id: r for r in db.scalars(select(Role).where(Role.project_id == project_id))}
+        try:
+            plans = prod.build_plan(db, target)
+            est = prod.estimate(db, plans)
+            est["chapters"] = [
+                {"idx": c.idx, "title": c.title, "sentences": sum(len(b.sentences) for b in c.blocks)}
+                for c in plans
+            ]
+            for vid in sorted({u.voice_version_id for u in prod.all_units(plans)}):
+                vv = db.get(VoiceVersion, vid)
+                if vv is None:
+                    continue
+                vp = db.get(VoiceProfile, vv.voice_id)
+                ok, reason = True, ""
+                try:
+                    voice_svc.ensure_synthesis_allowed(db, vv)
+                except UserFacingError as e:
+                    ok, reason = False, e.message
+                    problems.append(
+                        {
+                            "kind": "voice",
+                            "message": f"{vp.name if vp else 'Stimme'}: {e.message}",
+                            "hint": e.hint or "",
+                        }
+                    )
+                voices_used.append(
+                    {
+                        "voice_id": vv.voice_id,
+                        "name": vp.name if vp else "?",
+                        "engine": vv.engine,
+                        "version": vv.version,
+                        "allowed": ok,
+                        "reason": reason,
+                        "roles": [r.name for r in roles.values() if r.voice_id == vv.voice_id],
+                    }
+                )
+            if est["unknown_engines"]:
+                problems.append(
+                    {
+                        "kind": "benchmark",
+                        "message": "Laufzeit unbekannt – noch keine Probesynthese gemessen.",
+                        "hint": "Starte „Probesynthese messen“ für eine belastbare Schätzung.",
+                    }
+                )
+        except UserFacingError as e:
+            problems.append({"kind": "voice", "message": e.message, "hint": e.hint or ""})
+    disk = storage.disk_status()
+    if est and disk["free"] - est["bytes_needed"] < get_settings_min_free():
+        problems.append(
+            {
+                "kind": "storage",
+                "message": "Zu wenig freier Speicher für die Produktion.",
+                "hint": "Lösche alte Produktionen oder erweitere das Dataset.",
+            }
+        )
+    return {
+        "version": {"id": v.id, "number": v.number, "status": v.status, "title": v.title} if v else None,
+        "draft_id": draft.id if draft else None,
+        "estimate": est,
+        "voices": voices_used,
+        "disk": disk,
+        "problems": problems,
+        "ready": v is not None
+        and v.status == "approved"
+        and not [p for p in problems if p["kind"] != "benchmark"],
+    }
+
+
+def get_settings_min_free() -> int:
+    from ..config import get_settings
+
+    return get_settings().min_free_bytes
+
+
+@router.post("/projects/{project_id}/production/benchmark")
+def run_benchmark(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    get_project(db, project_id)
+    return job_to_dict(jobs.create_job(db, "benchmark", project_id, {}))
+
+
+class PreviewIn(BaseModel):
+    version_id: str
+
+
+@router.post("/projects/{project_id}/production/preview")
+def start_preview(project_id: str, body: PreviewIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    get_project(db, project_id)
+    v = ss.get_version(db, body.version_id)
+    if v.project_id != project_id:
+        raise NotFound("Skriptversion")
+    return job_to_dict(jobs.create_job(db, "preview", project_id, {"version_id": v.id}, dedupe=v.id))
+
+
+class StartIn(BaseModel):
+    version_id: str
+    confirm: bool = Field(
+        default=False, description="Bestätigung nach Anzeige von Schätzung und Speicherbedarf"
+    )
+
+
+@router.post("/projects/{project_id}/production/start")
+def start_production(project_id: str, body: StartIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    """„Hörbuch erzeugen“ – der Server prüft die Freigabe unabhängig von der Oberfläche."""
+    project = get_project(db, project_id)
+    v = ss.get_version(db, body.version_id)
+    if v.project_id != project_id:
+        raise NotFound("Skriptversion")
+    if v.status != "approved":
+        raise UserFacingError(
+            "Nur eine freigegebene Skriptversion kann produziert werden.",
+            "Gib das Skript in Schritt 5 frei.",
+            403,
+        )
+    if not body.confirm:
+        raise UserFacingError("Bitte Schätzung und Speicherbedarf bestätigen.")
+    plans = prod.build_plan(db, v)
+    for vid in {u.voice_version_id for u in prod.all_units(plans)}:
+        vv = db.get(VoiceVersion, vid)
+        if vv is None:
+            raise UserFacingError("Eine Stimmversion fehlt.")
+        voice_svc.ensure_synthesis_allowed(db, vv)
+    storage.require_free_space(prod.estimate(db, plans)["bytes_needed"])
+    # bestehende Produktion derselben Version wiederverwenden (Fortsetzen, Cache)
+    p = db.scalar(
+        select(Production)
+        .where(Production.script_version_id == v.id, Production.kind == "full")
+        .order_by(Production.created_at.desc())
+    )
+    if p is not None and p.job_id:
+        j = db.get(Job, p.job_id)
+        if j is not None and j.status in ACTIVE_JOB_STATES:
+            raise Conflict(
+                "Für diese Version läuft bereits eine Produktion.", "Fortschritt im Auftrag ansehen."
+            )
+    if p is None:
+        p = Production(
+            project_id=project_id,
+            script_version_id=v.id,
+            kind="full",
+            status="planned",
+            plan=prod.plan_to_json(plans),
+        )
+        db.add(p)
+        db.flush()
+    job = jobs.create_job(db, "production", project_id, {"production_id": p.id}, dedupe=p.id)
+    p.job_id = job.id
+    p.status = "queued"
+    project.last_step = 6
+    return {"production_id": p.id, "job": job_to_dict(job)}
+
+
+def production_summary(db: Any, p: Production) -> dict[str, Any]:
+    v = db.get(ScriptVersion, p.script_version_id)
+    job = db.get(Job, p.job_id) if p.job_id else None
+    exports = db.scalars(
+        select(ExportFile)
+        .where(ExportFile.production_id == p.id)
+        .order_by(ExportFile.kind, ExportFile.chapter_idx)
+    ).all()
+    return {
+        "id": p.id,
+        "kind": p.kind,
+        "status": p.status,
+        "created_at": iso(p.created_at),
+        "finished_at": iso(p.finished_at),
+        "version": {"id": v.id, "number": v.number, "title": v.title} if v else None,
+        "job": job_to_dict(job) if job else None,
+        "stale_reasons": production_stale(db, p) if p.kind == "full" else [],
+        "exports": [export_to_dict(e) for e in exports],
+    }
+
+
+def export_to_dict(e: ExportFile) -> dict[str, Any]:
+    return {
+        "id": e.id,
+        "kind": e.kind,
+        "chapter_idx": e.chapter_idx,
+        "title": e.title,
+        "size": e.size_bytes,
+        "duration": e.duration_s,
+        "probe": e.probe,
+        "url": f"/api/media/exports/{e.id}",
+        "download": f"/api/media/exports/{e.id}?download=1",
+    }
+
+
+@router.get("/projects/{project_id}/productions")
+def list_productions(project_id: str, _: AuthDep, db: DB) -> list[dict[str, Any]]:
+    get_project(db, project_id)
+    rows = db.scalars(
+        select(Production).where(Production.project_id == project_id).order_by(Production.created_at.desc())
+    ).all()
+    return [production_summary(db, p) for p in rows]
+
+
+def _production(db: Any, pid: str) -> Production:
+    p = db.get(Production, pid)
+    if p is None:
+        raise NotFound("Produktion")
+    return p
+
+
+@router.get("/productions/{production_id}")
+def get_production(production_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    """Details mit Kapiteln, Blöcken und Sätzen inkl. Qualitätsprüfung und Varianten."""
+    p = _production(db, production_id)
+    out = production_summary(db, p)
+    keys = {s["key"] for c in (p.plan or {}).get("chapters", []) for b in c["blocks"] for s in b["sentences"]}
+    clips: dict[str, list[RenderClip]] = {}
+    if keys:
+        for c in db.scalars(
+            select(RenderClip).where(RenderClip.cache_key.in_(keys)).order_by(RenderClip.variant)
+        ).all():
+            clips.setdefault(c.cache_key, []).append(c)
+    choices = {
+        c.cache_key: c.variant
+        for c in db.scalars(select(RenderChoice).where(RenderChoice.cache_key.in_(keys)))
+    }
+    chapters = []
+    for c in (p.plan or {}).get("chapters", []):
+        blocks = []
+        done = 0
+        total = 0
+        warn = 0
+        for b in c["blocks"]:
+            sents = []
+            for s in b["sentences"]:
+                total += 1
+                variants = clips.get(s["key"], [])
+                sel = choices.get(s["key"])
+                chosen = next((x for x in variants if x.variant == sel), None) or next(
+                    (x for x in variants if x.status != "failed"), None
+                )
+                if chosen is not None:
+                    done += 1
+                    if chosen.status == "warn":
+                        warn += 1
+                sents.append(
+                    {
+                        "key": s["key"],
+                        "text": s["text"],
+                        "index": s["index"],
+                        "selected_variant": chosen.variant if chosen else None,
+                        "variants": [
+                            {
+                                "id": x.id,
+                                "variant": x.variant,
+                                "status": x.status,
+                                "qc": x.qc,
+                                "duration": x.duration_s,
+                                "url": f"/api/media/renders/{x.id}",
+                            }
+                            for x in variants
+                        ],
+                    }
+                )
+            blocks.append(
+                {
+                    "block_id": b["block_id"],
+                    "stable_id": b["stable_id"],
+                    "role_id": b["role_id"],
+                    "sentences": sents,
+                }
+            )
+        chapters.append(
+            {
+                "idx": c["idx"],
+                "title": c["title"],
+                "blocks": blocks,
+                "done": done,
+                "total": total,
+                "warnings": warn,
+            }
+        )
+    out["chapters"] = chapters
+    return out
+
+
+class ControlIn(BaseModel):
+    action: str = Field(pattern="^(pause|resume|cancel)$")
+
+
+@router.post("/productions/{production_id}/control")
+def control(production_id: str, body: ControlIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    p = _production(db, production_id)
+    if not p.job_id:
+        raise UserFacingError("Keine laufende Produktion.")
+    job = db.get(Job, p.job_id)
+    if job is None:
+        raise NotFound("Auftrag")
+    if body.action == "resume" and job.status in ("failed", "cancelled"):
+        v = db.get(ScriptVersion, p.script_version_id)
+        if v is None or v.status != "approved":
+            raise UserFacingError("Die Version ist nicht mehr freigegeben.", None, 403)
+        job = jobs.create_job(db, "production", p.project_id, {"production_id": p.id}, dedupe=p.id)
+        p.job_id = job.id
+        p.status = "queued"
+        return job_to_dict(job)
+    return job_to_dict(jobs.request_control(db, job, body.action))
+
+
+@router.post("/productions/{production_id}/update")
+def update_production(production_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    """Nach Satzkorrektur oder Variantenwahl: nur betroffene Kapitel neu mischen und Exporte erneuern."""
+    p = _production(db, production_id)
+    v = db.get(ScriptVersion, p.script_version_id)
+    if v is None or v.status != "approved":
+        raise UserFacingError("Nur freigegebene Versionen können aktualisiert werden.", None, 403)
+    job = jobs.create_job(db, "production", p.project_id, {"production_id": p.id}, dedupe=p.id)
+    p.job_id = job.id
+    p.status = "queued"
+    return job_to_dict(job)
+
+
+@router.delete("/productions/{production_id}")
+def delete_production(production_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
+    p = _production(db, production_id)
+    if p.job_id:
+        j = db.get(Job, p.job_id)
+        if j is not None and j.status in ACTIVE_JOB_STATES:
+            raise Conflict("Produktion läuft noch.", "Erst abbrechen, dann löschen.")
+    storage.remove_tree(storage.project_dir(p.project_id) / "exports" / p.id)
+    db.delete(p)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Einzelne Sätze
+# ---------------------------------------------------------------------------
+def _clip_project(db: Any, key: str) -> str:
+    c = db.scalar(select(RenderClip).where(RenderClip.cache_key == key))
+    if c is None:
+        raise NotFound("Satz")
+    return c.project_id
+
+
+@router.post("/renders/{cache_key}/rerender")
+def rerender(cache_key: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    project_id = _clip_project(db, cache_key)
+    base = db.scalar(select(RenderClip).where(RenderClip.cache_key == cache_key))
+    assert base is not None
+    vv = db.get(VoiceVersion, base.voice_version_id)
+    if vv is None:
+        raise UserFacingError("Stimmversion existiert nicht mehr.")
+    voice_svc.ensure_synthesis_allowed(db, vv)
+    return job_to_dict(
+        jobs.create_job(db, "rerender", project_id, {"cache_key": cache_key}, dedupe=cache_key)
+    )
+
+
+class ChoiceIn(BaseModel):
+    variant: int = Field(ge=0)
+
+
+@router.put("/renders/{cache_key}/choice")
+def choose_variant(cache_key: str, body: ChoiceIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    project_id = _clip_project(db, cache_key)
+    clip = db.scalar(
+        select(RenderClip).where(RenderClip.cache_key == cache_key, RenderClip.variant == body.variant)
+    )
+    if clip is None or clip.status == "failed":
+        raise UserFacingError("Diese Variante ist nicht verfügbar.")
+    ch = db.get(RenderChoice, cache_key)
+    if ch is None:
+        db.add(RenderChoice(cache_key=cache_key, project_id=project_id, variant=body.variant))
+    else:
+        ch.variant = body.variant
+    return {"ok": True, "hint": "Nur betroffene Kapitel werden beim Aktualisieren neu gemischt."}

@@ -1,0 +1,564 @@
+"""Schritt 5: Serienbibel, Skriptversionen, Kapitel, Blöcke, Text-KI-Aufträge, Freigabe, Assets."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Form, UploadFile
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from .. import audio, jobs, storage
+from ..errors import NotFound, UserFacingError
+from ..models import Asset, Role, ScriptBlock, ScriptChapter, ScriptVersion, SeriesBible, utcnow
+from ..serializers import job_to_dict
+from ..services import script as ss
+from ..services.production import latest_benchmarks
+from ..services.steps import bible_fingerprint
+from .deps import DB, AuthDep, get_project
+
+router = APIRouter(prefix="/api", tags=["Skript"])
+
+
+# ---------------------------------------------------------------------------
+# Serienbibel
+# ---------------------------------------------------------------------------
+@router.get("/projects/{project_id}/bible")
+def get_bible(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    get_project(db, project_id)
+    b = db.scalar(select(SeriesBible).where(SeriesBible.project_id == project_id))
+    current_fp = bible_fingerprint(db, project_id)
+    if b is None:
+        return {"content": None, "version": 0, "edited": False, "stale": False}
+    return {
+        "content": b.content,
+        "version": b.version,
+        "edited": b.edited,
+        "stale": bool(b.content) and b.input_fingerprint != current_fp,
+        "updated_at": b.updated_at.isoformat(),
+    }
+
+
+class BibleIn(BaseModel):
+    content: dict[str, Any]
+
+
+@router.put("/projects/{project_id}/bible")
+def put_bible(project_id: str, body: BibleIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    from ..services.writing import Bible
+
+    get_project(db, project_id)
+    Bible.model_validate(body.content)  # strukturierte Validierung auch für manuelle Bearbeitung
+    b = db.scalar(select(SeriesBible).where(SeriesBible.project_id == project_id))
+    if b is None:
+        b = SeriesBible(project_id=project_id, input_fingerprint=bible_fingerprint(db, project_id))
+        db.add(b)
+    b.content = body.content
+    b.version = (b.version or 0) + 1
+    b.edited = True
+    b.updated_at = utcnow()
+    return {"ok": True, "version": b.version}
+
+
+@router.post("/projects/{project_id}/bible/generate")
+def generate_bible(project_id: str, _: AuthDep, db: DB, force: bool = False) -> dict[str, Any]:
+    get_project(db, project_id)
+    return job_to_dict(jobs.create_job(db, "bible", project_id, {"force": force}))
+
+
+# ---------------------------------------------------------------------------
+# Versionen
+# ---------------------------------------------------------------------------
+def version_summary(v: ScriptVersion) -> dict[str, Any]:
+    return {
+        "id": v.id,
+        "number": v.number,
+        "status": v.status,
+        "mode": v.mode,
+        "title": v.title,
+        "note": v.note,
+        "created_at": v.created_at.isoformat(),
+        "updated_at": v.updated_at.isoformat(),
+        "approved_at": v.approved_at.isoformat() if v.approved_at else None,
+        "parent_id": v.parent_id,
+    }
+
+
+def _cps_by_voice(db: Any, project_id: str) -> dict[str, float]:
+    from ..models import VoiceProfile, VoiceVersion
+
+    bench = latest_benchmarks(db)
+    out = {}
+    for vp in db.scalars(select(VoiceProfile).where(VoiceProfile.project_id == project_id)).all():
+        vv = db.get(VoiceVersion, vp.current_version_id) if vp.current_version_id else None
+        if vv and vv.engine in bench and bench[vv.engine].chars_per_audio_second:
+            out[vp.id] = bench[vv.engine].chars_per_audio_second
+    return out
+
+
+def version_detail(db: Any, v: ScriptVersion) -> dict[str, Any]:
+    chs = ss.chapters(db, v.id)
+    bl = ss.blocks(db, v.id)
+    return {
+        **version_summary(v),
+        "settings": v.settings or {},
+        "outline": v.outline or {},
+        "bible_version": v.bible_version,
+        "chapters": [
+            {"id": c.id, "idx": c.idx, "title": c.title, "summary": c.summary, "stable_id": c.stable_id}
+            for c in chs
+        ],
+        "blocks": [ss.block_to_dict(b) for b in bl],
+        "stats": ss.stats(db, v, _cps_by_voice(db, v.project_id)),
+    }
+
+
+@router.get("/projects/{project_id}/script")
+def list_versions(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    get_project(db, project_id)
+    rows = db.scalars(
+        select(ScriptVersion)
+        .where(ScriptVersion.project_id == project_id)
+        .order_by(ScriptVersion.number.desc())
+    ).all()
+    draft = next((v for v in rows if v.status == "draft"), None)
+    return {
+        "versions": [version_summary(v) for v in rows],
+        "draft_id": draft.id if draft else None,
+        "approved_ids": [v.id for v in rows if v.status == "approved"],
+    }
+
+
+class VersionIn(BaseModel):
+    mode: str = Field(pattern="^(template|import|transcript)$")
+    title: str = Field(default="Fortsetzung", max_length=200)
+    settings: dict[str, Any] = Field(default_factory=dict)
+    text: str | None = Field(default=None, max_length=2_000_000)
+
+
+TEMPLATE_KEYS = {
+    "plot",
+    "questions",
+    "audience",
+    "perspective",
+    "tone",
+    "target_minutes",
+    "chapters",
+    "roles",
+}
+
+
+def _clean_settings(d: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in d.items():
+        if k not in TEMPLATE_KEYS:
+            continue
+        if k in ("target_minutes", "chapters"):
+            try:
+                out[k] = max(1, min(600 if k == "target_minutes" else 60, int(float(v))))
+            except (TypeError, ValueError):
+                continue
+        elif k == "roles":
+            out[k] = [str(x)[:120] for x in v][:40] if isinstance(v, list) else []
+        else:
+            out[k] = str(v)[:4000]
+    return out
+
+
+@router.post("/projects/{project_id}/script/versions")
+def create_version(project_id: str, body: VersionIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    p = get_project(db, project_id)
+    v = ss.create_version(db, project_id, body.mode, _clean_settings(body.settings), body.title)
+    if body.mode == "import":
+        if not body.text:
+            raise UserFacingError("Bitte ein Manuskript einfügen oder hochladen.")
+        ss.import_manuscript(db, v, body.text)
+    elif body.mode == "transcript":
+        ss.import_transcripts(db, v)
+    else:
+        ss.ensure_narrator(db, project_id)
+    p.last_step = max(p.last_step, 5)
+    return version_detail(db, v)
+
+
+@router.get("/script-versions/{version_id}")
+def get_version(version_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    return version_detail(db, ss.get_version(db, version_id))
+
+
+class VersionPatch(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    note: str | None = Field(default=None, max_length=2000)
+    settings: dict[str, Any] | None = None
+
+
+@router.patch("/script-versions/{version_id}")
+def patch_version(version_id: str, body: VersionPatch, _: AuthDep, db: DB) -> dict[str, Any]:
+    v = ss.get_version(db, version_id)
+    if body.note is not None:
+        v.note = body.note
+    if body.title is not None or body.settings is not None:
+        ss.ensure_editable(v)
+        if body.title is not None:
+            v.title = body.title
+        if body.settings is not None:
+            v.settings = {**(v.settings or {}), **_clean_settings(body.settings)}
+    v.updated_at = utcnow()
+    return version_summary(v)
+
+
+@router.delete("/script-versions/{version_id}")
+def delete_version(version_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
+    v = ss.get_version(db, version_id)
+    ss.ensure_editable(v)
+    db.delete(v)
+    return {"ok": True}
+
+
+class ImportIn(BaseModel):
+    text: str = Field(min_length=1, max_length=2_000_000)
+
+
+@router.post("/script-versions/{version_id}/import")
+def import_text(version_id: str, body: ImportIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    v = ss.get_version(db, version_id)
+    res = ss.import_manuscript(db, v, body.text)
+    return {**res, "version": version_detail(db, v)}
+
+
+@router.post("/script-versions/{version_id}/outline")
+def gen_outline(version_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    v = ss.get_version(db, version_id)
+    ss.ensure_editable(v)
+    return job_to_dict(jobs.create_job(db, "outline", v.project_id, {"version_id": v.id}, dedupe=v.id))
+
+
+class OutlineIn(BaseModel):
+    outline: dict[str, Any]
+
+
+@router.put("/script-versions/{version_id}/outline")
+def put_outline(version_id: str, body: OutlineIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    from ..services.writing import Outline
+
+    v = ss.get_version(db, version_id)
+    ss.ensure_editable(v)
+    clean = {k: val for k, val in body.outline.items() if k != "running_summary"}
+    Outline.model_validate(clean)
+    v.outline = {**clean, "running_summary": (v.outline or {}).get("running_summary", {})}
+    return {"ok": True}
+
+
+@router.post("/script-versions/{version_id}/scenes")
+def gen_scenes(version_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    v = ss.get_version(db, version_id)
+    ss.ensure_editable(v)
+    return job_to_dict(jobs.create_job(db, "scenes", v.project_id, {"version_id": v.id}, dedupe=v.id))
+
+
+class RewriteIn(BaseModel):
+    instruction: str = Field(default="", max_length=1000)
+
+
+@router.post("/script-versions/{version_id}/scenes/{scene_id}/rewrite")
+def rewrite(version_id: str, scene_id: str, body: RewriteIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    v = ss.get_version(db, version_id)
+    ss.ensure_editable(v)
+    return job_to_dict(
+        jobs.create_job(
+            db,
+            "rewrite_scene",
+            v.project_id,
+            {"version_id": v.id, "scene_id": scene_id, "instruction": body.instruction},
+            dedupe=f"{v.id}:{scene_id}",
+        )
+    )
+
+
+@router.post("/script-versions/{version_id}/approve")
+def approve(version_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    v = ss.approve(db, ss.get_version(db, version_id))
+    return version_summary(v)
+
+
+@router.post("/script-versions/{version_id}/fork")
+def fork(version_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    src = ss.get_version(db, version_id)
+    return version_detail(db, ss.fork(db, src))
+
+
+@router.post("/script-versions/{version_id}/restore")
+def restore(version_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    """Stellt eine ältere Version als neuen Entwurf wieder her (freigegebene bleiben erhalten)."""
+    src = ss.get_version(db, version_id)
+    draft = db.scalar(
+        select(ScriptVersion).where(
+            ScriptVersion.project_id == src.project_id, ScriptVersion.status == "draft"
+        )
+    )
+    if draft is not None:
+        draft.status = "archived"
+        draft.note = (draft.note + " (archiviert bei Wiederherstellung)").strip()
+        db.flush()
+    return version_detail(db, ss.fork(db, src, note=f"Wiederhergestellt aus Version {src.number}"))
+
+
+@router.get("/script-versions/{a_id}/diff/{b_id}")
+def diff(a_id: str, b_id: str, _: AuthDep, db: DB) -> list[dict[str, Any]]:
+    return ss.diff(db, ss.get_version(db, a_id), ss.get_version(db, b_id))
+
+
+# ---------------------------------------------------------------------------
+# Kapitel und Blöcke
+# ---------------------------------------------------------------------------
+class ChapterIn(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    summary: str = Field(default="", max_length=2000)
+
+
+@router.post("/script-versions/{version_id}/chapters")
+def add_chapter(version_id: str, body: ChapterIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    v = ss.get_version(db, version_id)
+    ss.ensure_editable(v)
+    c = ss.add_chapter(db, v, body.title, body.summary)
+    return {"id": c.id, "idx": c.idx, "title": c.title, "summary": c.summary}
+
+
+def _chapter(db: Any, cid: str) -> tuple[ScriptChapter, ScriptVersion]:
+    c = db.get(ScriptChapter, cid)
+    if c is None:
+        raise NotFound("Kapitel")
+    v = ss.get_version(db, c.version_id)
+    ss.ensure_editable(v)
+    return c, v
+
+
+@router.patch("/script-chapters/{chapter_id}")
+def patch_chapter(chapter_id: str, body: ChapterIn, _: AuthDep, db: DB) -> dict[str, bool]:
+    c, _v = _chapter(db, chapter_id)
+    c.title, c.summary = body.title, body.summary
+    return {"ok": True}
+
+
+@router.delete("/script-chapters/{chapter_id}")
+def delete_chapter(chapter_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
+    c, v = _chapter(db, chapter_id)
+    db.delete(c)
+    db.flush()
+    for i, ch in enumerate(ss.chapters(db, v.id)):
+        ch.idx = i
+    return {"ok": True}
+
+
+class BlockIn(BaseModel):
+    chapter_id: str
+    after_block_id: str | None = None
+    role_id: str | None = None
+    voice_id: str | None = None
+    text: str = Field(default="", max_length=5000)
+    direction: str = Field(default="", max_length=1000)
+    pause_ms: int = Field(default=400, ge=0, le=20000)
+
+
+class BlockPatch(BaseModel):
+    role_id: str | None = None
+    voice_id: str | None = None
+    clear_voice: bool = False
+    text: str | None = Field(default=None, max_length=5000)
+    direction: str | None = Field(default=None, max_length=1000)
+    pause_ms: int | None = Field(default=None, ge=0, le=20000)
+    sfx: list[dict[str, Any]] | None = None
+    music: dict[str, Any] | None = None
+    clear_music: bool = False
+
+
+def _block(db: Any, bid: str) -> tuple[ScriptBlock, ScriptVersion]:
+    b = db.get(ScriptBlock, bid)
+    if b is None:
+        raise NotFound("Textblock")
+    v = ss.get_version(db, b.version_id)
+    ss.ensure_editable(v)
+    return b, v
+
+
+def _validate_media(
+    db: Any, project_id: str, sfx: list[dict[str, Any]] | None, music: dict[str, Any] | None
+) -> None:
+    ids = {a.id for a in db.scalars(select(Asset).where(Asset.project_id == project_id))}
+    for ev in sfx or []:
+        if ev.get("asset_id") not in ids:
+            raise UserFacingError("Geräusch nicht gefunden.")
+    if music and not music.get("stop") and music.get("asset_id") not in ids:
+        raise UserFacingError("Musik nicht gefunden.")
+
+
+@router.post("/script-versions/{version_id}/blocks")
+def add_block(version_id: str, body: BlockIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    v = ss.get_version(db, version_id)
+    ss.ensure_editable(v)
+    ch = db.get(ScriptChapter, body.chapter_id)
+    if ch is None or ch.version_id != v.id:
+        raise NotFound("Kapitel")
+    pos = None
+    if body.after_block_id:
+        after = db.get(ScriptBlock, body.after_block_id)
+        if after is not None and after.chapter_id == ch.id:
+            pos = after.position + 5
+    b = ss.add_block(
+        db,
+        v,
+        ch,
+        role_id=body.role_id,
+        text=ss.spoken_text(body.text) if body.text else "",
+        direction=body.direction,
+        pause_ms=body.pause_ms,
+        position=pos,
+        voice_id=body.voice_id,
+    )
+    ss.renumber(db, ch.id)
+    return ss.block_to_dict(b)
+
+
+@router.patch("/blocks/{block_id}")
+def patch_block(block_id: str, body: BlockPatch, _: AuthDep, db: DB) -> dict[str, Any]:
+    b, v = _block(db, block_id)
+    data = body.model_dump(exclude_unset=True)
+    _validate_media(db, v.project_id, data.get("sfx"), data.get("music"))
+    if data.get("role_id"):
+        if db.get(Role, data["role_id"]) is None:
+            raise UserFacingError("Rolle nicht gefunden.")
+        b.role_id = data["role_id"]
+    if data.get("clear_voice"):
+        b.voice_id = None
+    elif data.get("voice_id"):
+        b.voice_id = data["voice_id"]
+    for k in ("text", "direction", "pause_ms", "sfx", "music"):
+        if k in data and data[k] is not None:
+            setattr(b, k, data[k])
+    if data.get("clear_music"):
+        b.music = None
+    if any(k in data for k in ("text", "direction", "role_id", "voice_id")):
+        b.manual = True  # manuelle Korrekturen sind vor Neuschreiben geschützt
+    v.updated_at = utcnow()
+    return ss.block_to_dict(b)
+
+
+@router.delete("/blocks/{block_id}")
+def delete_block(block_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
+    b, _v = _block(db, block_id)
+    db.delete(b)
+    return {"ok": True}
+
+
+class MoveIn(BaseModel):
+    block_id: str
+    chapter_id: str
+    index: int = Field(ge=0)
+
+
+@router.post("/script-versions/{version_id}/blocks/move")
+def move_block(version_id: str, body: MoveIn, _: AuthDep, db: DB) -> dict[str, bool]:
+    b, v = _block(db, body.block_id)
+    if v.id != version_id:
+        raise UserFacingError("Block gehört nicht zu dieser Version.")
+    target = db.get(ScriptChapter, body.chapter_id)
+    if target is None or target.version_id != v.id:
+        raise NotFound("Kapitel")
+    old_chapter = b.chapter_id
+    siblings = [
+        x
+        for x in db.scalars(
+            select(ScriptBlock).where(ScriptBlock.chapter_id == target.id).order_by(ScriptBlock.position)
+        ).all()
+        if x.id != b.id
+    ]
+    siblings.insert(min(body.index, len(siblings)), b)
+    b.chapter_id = target.id
+    for i, x in enumerate(siblings):
+        x.position = (i + 1) * 10
+    if old_chapter != target.id:
+        db.flush()
+        ss.renumber(db, old_chapter)
+    return {"ok": True}
+
+
+@router.post("/blocks/{block_id}/preview")
+def preview_block(block_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    b = db.get(ScriptBlock, block_id)
+    if b is None:
+        raise NotFound("Textblock")
+    v = ss.get_version(db, b.version_id)
+    return job_to_dict(jobs.create_job(db, "block_preview", v.project_id, {"block_id": b.id}, dedupe=b.id))
+
+
+# ---------------------------------------------------------------------------
+# Musik und Geräusche (eigene oder lizenzierte Dateien)
+# ---------------------------------------------------------------------------
+def asset_to_dict(a: Asset) -> dict[str, Any]:
+    return {
+        "id": a.id,
+        "kind": a.kind,
+        "name": a.name,
+        "duration": a.duration_s,
+        "license_note": a.license_note,
+    }
+
+
+@router.get("/projects/{project_id}/assets")
+def list_assets(project_id: str, _: AuthDep, db: DB) -> list[dict[str, Any]]:
+    return [asset_to_dict(a) for a in db.scalars(select(Asset).where(Asset.project_id == project_id))]
+
+
+@router.post("/projects/{project_id}/assets")
+async def upload_asset(
+    project_id: str,
+    file: UploadFile,
+    _: AuthDep,
+    db: DB,
+    kind: str = Form(...),
+    license_note: str = Form(...),
+) -> dict[str, Any]:
+    get_project(db, project_id)
+    if kind not in ("music", "sfx"):
+        raise UserFacingError("Art muss Musik oder Geräusch sein.")
+    if len(license_note.strip()) < 3:
+        raise UserFacingError("Bitte Herkunft/Lizenz angeben (z. B. „eigene Aufnahme“).")
+    ext = Path(file.filename or "").suffix.lower().lstrip(".")
+    if ext not in audio.ALLOWED_EXTENSIONS:
+        raise UserFacingError("Nur MP3, M4A, WAV, FLAC oder OGG.")
+    a = Asset(
+        project_id=project_id,
+        kind=kind,
+        name=Path(file.filename or "asset").stem[:200],
+        path="",
+        license_note=license_note.strip()[:500],
+    )
+    db.add(a)
+    db.flush()
+    target = storage.project_dir(project_id) / "assets" / f"{a.id}.{ext}"
+    storage.ensure_dir(target.parent)
+    size = 0
+    with storage.atomic_path(target) as tmp:
+        with open(tmp, "wb") as f:
+            while chunk := await file.read(1 << 20):
+                size += len(chunk)
+                if size > 300 * 1024 * 1024:
+                    raise UserFacingError("Datei größer als 300 MB.")
+                f.write(chunk)
+        info = audio.validate_audio_file(tmp, ext)
+    a.path = storage.rel(target)
+    a.duration_s = info["duration"]
+    return asset_to_dict(a)
+
+
+@router.delete("/assets/{asset_id}")
+def delete_asset(asset_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
+    a = db.get(Asset, asset_id)
+    if a is None:
+        raise NotFound("Datei")
+    storage.resolve(a.path).unlink(missing_ok=True)
+    db.delete(a)
+    os.sync()
+    return {"ok": True}

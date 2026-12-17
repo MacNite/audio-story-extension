@@ -1,0 +1,156 @@
+"""Auslieferung von Audiodateien mit HTTP-Range (Player springt ohne Volldownload).
+
+Es werden ausschließlich Dateien ausgeliefert, deren Pfad in der Datenbank steht und
+die innerhalb des Datenverzeichnisses liegen. Freie Pfadangaben aus dem Browser gibt es nicht.
+"""
+
+from __future__ import annotations
+
+import mimetypes
+import re
+from pathlib import Path
+
+from fastapi import APIRouter
+from fastapi.responses import FileResponse
+
+from .. import storage
+from ..errors import NotFound
+from ..models import (
+    Asset,
+    ExportFile,
+    Job,
+    Production,
+    RenderClip,
+    Source,
+    SpeakerClip,
+    VoiceDesignCandidate,
+    VoiceVersion,
+)
+from .deps import DB, AuthDep, get_project
+
+router = APIRouter(prefix="/api/media", tags=["Medien"])
+
+MEDIA_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".m4b": "audio/mp4",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".json": "application/json",
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+SAFE_NAME = re.compile(r"[^A-Za-z0-9ÄÖÜäöüß._ -]+")
+
+
+def _send(rel: str | None, download_name: str | None = None) -> FileResponse:
+    if not rel:
+        raise NotFound("Datei")
+    path = storage.resolve(rel)
+    if not path.is_file():
+        raise NotFound("Datei")
+    mt = (
+        MEDIA_TYPES.get(path.suffix.lower())
+        or mimetypes.guess_type(path.name)[0]
+        or "application/octet-stream"
+    )
+    headers = {"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"}
+    if download_name:
+        safe = SAFE_NAME.sub("_", download_name).strip() or "download"
+        return FileResponse(path, media_type=mt, filename=safe, headers=headers)
+    return FileResponse(path, media_type=mt, headers=headers, content_disposition_type="inline")
+
+
+@router.get("/sources/{source_id}/original")
+def source_original(source_id: str, _: AuthDep, db: DB, download: bool = False) -> FileResponse:
+    s = db.get(Source, source_id)
+    if s is None:
+        raise NotFound("Quelle")
+    return _send(s.stored_path, s.original_filename if download else None)
+
+
+@router.get("/sources/{source_id}/analysis")
+def source_analysis(source_id: str, _: AuthDep, db: DB) -> FileResponse:
+    s = db.get(Source, source_id)
+    if s is None:
+        raise NotFound("Quelle")
+    return _send(s.analysis_path)
+
+
+@router.get("/clips/{clip_id}")
+def clip(clip_id: str, _: AuthDep, db: DB, download: bool = False) -> FileResponse:
+    c = db.get(SpeakerClip, clip_id)
+    if c is None:
+        raise NotFound("Hörprobe")
+    return _send(c.path, f"hoerprobe-{c.id[:8]}.wav" if download else None)
+
+
+@router.get("/candidates/{candidate_id}")
+def candidate(candidate_id: str, _: AuthDep, db: DB) -> FileResponse:
+    c = db.get(VoiceDesignCandidate, candidate_id)
+    if c is None:
+        raise NotFound("Stimmvariante")
+    return _send(c.path)
+
+
+@router.get("/voice-versions/{version_id}/reference")
+def version_reference(version_id: str, _: AuthDep, db: DB) -> FileResponse:
+    v = db.get(VoiceVersion, version_id)
+    if v is None:
+        raise NotFound("Stimmversion")
+    return _send(v.ref_audio_path)
+
+
+@router.get("/renders/{clip_id}")
+def render(clip_id: str, _: AuthDep, db: DB) -> FileResponse:
+    c = db.get(RenderClip, clip_id)
+    if c is None:
+        raise NotFound("Satzaufnahme")
+    return _send(c.path)
+
+
+@router.get("/exports/{export_id}")
+def export(export_id: str, _: AuthDep, db: DB, download: bool = False) -> FileResponse:
+    e = db.get(ExportFile, export_id)
+    if e is None:
+        raise NotFound("Export")
+    name = None
+    if download:
+        p = db.get(Production, e.production_id)
+        proj = get_project(db, p.project_id) if p else None
+        base = (proj.title if proj else "hoerbuch")[:80]
+        suffix = Path(e.path).suffix
+        name = f"{base} - {e.title}{suffix}" if e.chapter_idx is not None else f"{base}{suffix}"
+    return _send(e.path, name)
+
+
+@router.get("/assets/{asset_id}")
+def asset(asset_id: str, _: AuthDep, db: DB) -> FileResponse:
+    a = db.get(Asset, asset_id)
+    if a is None:
+        raise NotFound("Datei")
+    return _send(a.path)
+
+
+@router.get("/projects/{project_id}/cover")
+def cover(project_id: str, _: AuthDep, db: DB) -> FileResponse:
+    p = get_project(db, project_id)
+    return _send(p.cover_path)
+
+
+@router.get("/jobs/{job_id}/result")
+def job_result(job_id: str, _: AuthDep, db: DB) -> FileResponse:
+    """Ergebnisaudio eines Auftrags (Testsatz, Blockvorschau) – nur innerhalb des Projektordners."""
+    j = db.get(Job, job_id)
+    if j is None or not j.project_id or j.kind not in ("voice_test", "block_preview"):
+        raise NotFound("Ergebnis")
+    rel = (j.result or {}).get("path")
+    if not rel:
+        raise NotFound("Ergebnis")
+    path = storage.resolve(rel)
+    if storage.project_dir(j.project_id).resolve() not in path.resolve().parents:
+        raise NotFound("Ergebnis")
+    return _send(rel)

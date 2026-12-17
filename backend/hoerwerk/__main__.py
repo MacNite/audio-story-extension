@@ -1,0 +1,179 @@
+"""Kommandozeile: `python -m hoerwerk <befehl>`.
+
+migrate          Datenbank auf den neuesten Stand bringen (mit Sperre gegen parallele Läufe)
+serve            Migrationen ausführen und API starten
+worker           Celery-Worker der Rolle aus HOERWERK_ROLE starten (worker | worker-asr | worker-tts)
+healthcheck      Für Docker-Healthchecks der jeweiligen Rolle
+reset-password   Passwort eines Kontos setzen (neues Passwort über Standardeingabe)
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+QUEUES = {"worker": "default,llm", "worker-asr": "asr", "worker-tts": "tts"}
+
+
+def _wait_for_db(timeout: float = 120) -> None:
+    from sqlalchemy import text
+
+    from .db import get_engine
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with get_engine().connect() as c:
+                c.execute(text("SELECT 1"))
+            return
+        except Exception as exc:
+            if time.monotonic() > deadline:
+                print(f"Datenbank nicht erreichbar: {type(exc).__name__}", file=sys.stderr)
+                raise SystemExit(2) from exc
+            time.sleep(2)
+
+
+def migrate() -> None:
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+
+    from .db import get_engine
+
+    _wait_for_db()
+    here = Path(__file__).resolve().parent
+    cfg = Config()
+    cfg.set_main_option("script_location", str(here / "migrations"))
+    engine = get_engine()
+    with engine.connect() as conn:
+        # Beratende Sperre: mehrere Container starten gleichzeitig, nur einer migriert.
+        conn.execute(text("SELECT pg_advisory_lock(424242)"))
+        try:
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, "head")
+        finally:
+            conn.execute(text("SELECT pg_advisory_unlock(424242)"))
+            conn.commit()
+    print("Datenbank ist aktuell.")
+
+
+def serve() -> None:
+    import uvicorn
+
+    from .config import get_settings
+
+    s = get_settings()
+    s.validate_secrets()
+    migrate()
+    uvicorn.run(
+        "hoerwerk.api.app:app",
+        host=os.environ.get("HOERWERK_BIND", "0.0.0.0"),  # noqa: S104 – nur im internen Docker-Netz erreichbar
+        port=int(os.environ.get("HOERWERK_PORT", "8000")),
+        proxy_headers=True,
+        forwarded_allow_ips=os.environ.get("HOERWERK_FORWARDED_ALLOW_IPS", "*"),
+        log_level=s.log_level.lower(),
+        access_log=False,  # Zugriffslogs enthalten Projekt-IDs und Suchbegriffe
+        timeout_keep_alive=30,
+    )
+
+
+def worker() -> None:
+    from .config import get_settings
+
+    s = get_settings()
+    s.validate_secrets()
+    role = os.environ.get("HOERWERK_ROLE", s.role)
+    if role not in QUEUES:
+        print(f"Unbekannte Worker-Rolle: {role}", file=sys.stderr)
+        raise SystemExit(2)
+    _wait_for_db()
+    from .worker.celery_app import celery_app
+
+    celery_app.worker_main(
+        [
+            "worker",
+            "--pool=solo",
+            "--concurrency=1",
+            "-Q",
+            QUEUES[role],
+            "-n",
+            f"{role}@%h",
+            "--loglevel",
+            s.log_level.upper(),
+            "--without-gossip",
+            "--without-mingle",
+        ]
+    )
+
+
+def healthcheck() -> None:
+    role = os.environ.get("HOERWERK_ROLE", "api")
+    try:
+        if role == "api":
+            port = os.environ.get("HOERWERK_PORT", "8000")
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as r:
+                ok = r.status == 200 and json.loads(r.read()).get("status") == "ok"
+        else:
+            from .redis_client import get_redis
+
+            raw = get_redis().get(f"hoerwerk:worker:{role}")
+            ok = bool(raw) and time.time() - float(json.loads(str(raw)).get("ts", 0)) < 120
+    except Exception:
+        ok = False
+    raise SystemExit(0 if ok else 1)
+
+
+def reset_password(username: str) -> None:
+    from sqlalchemy import delete, select
+
+    from .db import session_scope
+    from .models import AuthSession, User
+    from .security import hash_password
+
+    pw = sys.stdin.readline().strip() if not sys.stdin.isatty() else getpass.getpass("Neues Passwort: ")
+    if len(pw) < 10:
+        print("Passwort muss mindestens 10 Zeichen haben.", file=sys.stderr)
+        raise SystemExit(2)
+    with session_scope() as db:
+        u = db.scalar(select(User).where(User.username == username))
+        if u is None:
+            u = User(username=username, password_hash=hash_password(pw))
+            db.add(u)
+        else:
+            u.password_hash = hash_password(pw)
+            db.execute(delete(AuthSession).where(AuthSession.user_id == u.id))
+    print("Passwort gesetzt; bestehende Sitzungen wurden beendet.")
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(
+        prog="hoerwerk", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("migrate")
+    sub.add_parser("serve")
+    sub.add_parser("worker")
+    sub.add_parser("healthcheck")
+    rp = sub.add_parser("reset-password")
+    rp.add_argument("--user", default="admin")
+    args = ap.parse_args(argv)
+    if args.cmd == "migrate":
+        migrate()
+    elif args.cmd == "serve":
+        serve()
+    elif args.cmd == "worker":
+        worker()
+    elif args.cmd == "healthcheck":
+        healthcheck()
+    elif args.cmd == "reset-password":
+        reset_password(args.user)
+
+
+if __name__ == "__main__":
+    main()

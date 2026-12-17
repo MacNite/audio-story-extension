@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from ..config import get_settings
+from ..models import User, utcnow
+from ..security import (
+    CSRF_COOKIE,
+    SESSION_COOKIE,
+    create_session,
+    destroy_session,
+    hash_password,
+    login_allowed,
+    lookup_session,
+    register_failed_login,
+    reset_login,
+    verify_password,
+)
+from .deps import DB, AuthDep
+
+router = APIRouter(prefix="/api/auth", tags=["Anmeldung"])
+
+
+class LoginIn(BaseModel):
+    username: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=1, max_length=200)
+
+
+class PasswordIn(BaseModel):
+    current: str
+    new: str = Field(min_length=10, max_length=200)
+
+
+def _client_key(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    return (fwd.split(",")[0].strip() or (request.client.host if request.client else "unbekannt"))[:64]
+
+
+def _set_cookies(resp: Response, token: str, csrf: str) -> None:
+    s = get_settings()
+    max_age = s.session_hours * 3600
+    resp.set_cookie(
+        SESSION_COOKIE,
+        token,
+        httponly=True,
+        samesite="strict",
+        secure=s.cookie_secure,
+        max_age=max_age,
+        path="/",
+    )
+    resp.set_cookie(
+        CSRF_COOKIE,
+        csrf,
+        httponly=False,
+        samesite="strict",
+        secure=s.cookie_secure,
+        max_age=max_age,
+        path="/",
+    )
+
+
+@router.post("/login")
+def login(body: LoginIn, request: Request, response: Response, db: DB) -> dict[str, object]:
+    key = _client_key(request)
+    if not login_allowed(key):
+        raise HTTPException(429, {"message": "Zu viele Fehlversuche. Bitte 15 Minuten warten."})
+    user = db.scalar(select(User).where(User.username == body.username))
+    if user is None or not verify_password(user.password_hash, body.password):
+        register_failed_login(key)
+        raise HTTPException(401, {"message": "Benutzername oder Passwort falsch."})
+    reset_login(key)
+    token, sess = create_session(db, user)
+    _set_cookies(response, token, sess.csrf_token)
+    return {"username": user.username, "csrf_token": sess.csrf_token}
+
+
+@router.post("/logout")
+def logout(request: Request, response: Response, db: DB) -> dict[str, bool]:
+    destroy_session(db, request.cookies.get(SESSION_COOKIE))
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    response.delete_cookie(CSRF_COOKIE, path="/")
+    return {"ok": True}
+
+
+@router.get("/me")
+def me(request: Request, db: DB) -> dict[str, object]:
+    found = lookup_session(db, request.cookies.get(SESSION_COOKIE))
+    if found is None:
+        raise HTTPException(401, {"message": "Bitte anmelden."})
+    user, sess = found
+    return {"username": user.username, "csrf_token": sess.csrf_token}
+
+
+@router.post("/password")
+def change_password(body: PasswordIn, auth: AuthDep, db: DB) -> dict[str, bool]:
+    if not verify_password(auth.user.password_hash, body.current):
+        raise HTTPException(400, {"message": "Das aktuelle Passwort ist falsch."})
+    auth.user.password_hash = hash_password(body.new)
+    auth.user.password_changed_at = utcnow()
+    return {"ok": True}

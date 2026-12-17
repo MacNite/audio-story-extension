@@ -1,0 +1,132 @@
+"""Integrationstests gegen echte PostgreSQL- und Redis-Instanzen (Aufträge laufen im Prozess)."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+
+if not os.environ.get("HOERWERK_TEST_DATABASE_URL"):
+    pytest.skip(
+        "HOERWERK_TEST_DATABASE_URL nicht gesetzt – Integrationstests übersprungen", allow_module_level=True
+    )
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@pytest.fixture(scope="session")
+def fresh_db() -> Iterator[None]:
+    """Leere Datenbank, Migrationen wie in Produktion (`python -m hoerwerk migrate`)."""
+    from sqlalchemy import text
+
+    from hoerwerk.db import get_engine
+    from hoerwerk.redis_client import get_redis
+
+    with get_engine().begin() as c:
+        c.execute(text("DROP SCHEMA public CASCADE"))
+        c.execute(text("CREATE SCHEMA public"))
+    get_redis().flushdb()
+    from hoerwerk.__main__ import migrate
+
+    migrate()
+    yield
+
+
+@pytest.fixture(scope="session")
+def inline_jobs(fresh_db: None) -> Iterator[list[str]]:
+    """Aufträge synchron im Testprozess ausführen."""
+    from hoerwerk import jobs
+    from hoerwerk.worker import tasks  # noqa: F401 – registriert Handler
+
+    dispatched: list[str] = []
+
+    def run(job_id: str, queue: str) -> None:
+        dispatched.append(job_id)
+        jobs.run_job(job_id)
+
+    jobs.set_dispatcher(run)
+    yield dispatched
+
+
+@pytest.fixture(scope="session")
+def app(inline_jobs: list[str]) -> Any:
+    from hoerwerk.api.app import create_app
+    from hoerwerk.db import session_scope
+    from hoerwerk.security import bootstrap_admin
+
+    with session_scope() as db:
+        bootstrap_admin(db)
+    return create_app(run_startup=False)
+
+
+@pytest.fixture()
+def client(app: Any) -> Iterator[Any]:
+    from fastapi.testclient import TestClient
+
+    from hoerwerk.redis_client import get_redis
+
+    for k in get_redis().scan_iter("hoerwerk:login:*"):
+        get_redis().delete(k)
+    with TestClient(app, base_url="http://testserver") as c:
+        yield c
+
+
+def login(c: Any, password: str | None = None) -> str:
+    r = c.post(
+        "/api/auth/login",
+        json={"username": "admin", "password": password or os.environ["HOERWERK_ADMIN_PASSWORD"]},
+    )
+    assert r.status_code == 200, r.text
+    return str(c.cookies.get("hoerwerk_csrf"))
+
+
+@pytest.fixture()
+def authed(client: Any) -> tuple[Any, dict[str, str]]:
+    token = login(client)
+    return client, {"X-CSRF-Token": token}
+
+
+@pytest.fixture(scope="session")
+def fake_ollama() -> Iterator[str]:
+    port = _free_port()
+    os.environ["FAKE_OLLAMA_PORT"] = str(port)
+    spec = importlib.util.spec_from_file_location("fake_ollama", ROOT / "scripts" / "fake_ollama.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fake_ollama"] = mod
+    spec.loader.exec_module(mod)
+    from http.server import ThreadingHTTPServer
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), mod.Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{port}"
+    srv.shutdown()
+
+
+@pytest.fixture(scope="session")
+def test_audio(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    if shutil.which("espeak-ng") is None:
+        pytest.skip("espeak-ng fehlt – Testaudio kann nicht erzeugt werden")
+    d = tmp_path_factory.mktemp("audio")
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "make_test_audio.py"), str(d)],
+        check=True,
+        capture_output=True,
+    )
+    return d
