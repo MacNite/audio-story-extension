@@ -65,7 +65,19 @@ Dabei gefundene und behobene Fehler, die nur im Container-Betrieb auftraten:
 
 ### In GitHub Actions
 
-Siehe Abschnitt „CI-Läufe“ unten; dort steht der zuletzt geprüfte Stand mit Link.
+Lauf [50142996846](https://github.com/MacNite/audio-story-extension/actions/runs/50142996846) für
+`7150106`: alle Jobs bestanden.
+
+* **Prüfen:** Ruff, Mypy, Pytest mit PostgreSQL/Redis, Alembic, Frontend (ESLint, TypeScript, Vitest,
+  Build), Compose-Varianten und TrueNAS-YAML, shellcheck.
+* **Bauen + Testen:** vier Images gebaut, Importprüfung schreibgeschützt, Test-Stack gestartet, API-
+  Gesamtablauf inkl. Worker-Neustart, Abnahme-Trockenlauf, interne Ollama-Variante, Playwright (Desktop +
+  Mobil), Sicherung/Wiederherstellung.
+* **Veröffentlichen:** `ghcr.io/macnite/audio-story-extension-{web,api,worker-asr,worker-tts}` mit den
+  Tags `latest` und `sha-7150106`.
+
+Weitere Läufe stehen im Abschnitt „CI-Läufe“ unten; spätere reine Doku-Commits erscheinen nur unter
+*Actions*.
 
 ## Offen
 
@@ -85,12 +97,17 @@ Siehe Abschnitt „CI-Läufe“ unten; dort steht der zuletzt geprüfte Stand mi
 
 ### Entscheidungen für den Repository-Eigentümer
 
-* **Standardzweig `main` fehlt.** Bisher existiert nur dieser Arbeitszweig. Der Veröffentlichungs-Job
-  (GHCR) läuft nur auf dem Standardzweig und für Tags `v*`. Solange es `main` nicht gibt, werden keine
-  Images veröffentlicht und die TrueNAS-YAML-Dateien verweisen auf noch nicht vorhandene Images.
-* **Sichtbarkeit der GHCR-Pakete:** neue Pakete sind zunächst privat. Für TrueNAS entweder öffentlich
-  schalten (Entscheidung des Eigentümers) oder auf dem NAS mit einem Token `read:packages` anmelden
-  (siehe [truenas.md](truenas.md)).
+* **Standardzweig:** Vorgesehen ist `main`, der existiert aber nicht. GitHub hat den ersten gepushten
+  Zweig `claude/sleepy-franklin-s6t0y6` automatisch zum Standardzweig gemacht; deshalb läuft der
+  Veröffentlichungs-Job (nur Standardzweig und Tags `v*`) auf diesem Zweig. Empfehlung: auf GitHub
+  unter *Branches* aus diesem Zweig `main` anlegen und unter *Settings → General → Default branch* als
+  Standard setzen. Danach veröffentlicht nur noch `main` (und Tags `v*`).
+* **Versions-Tags** (`0.1.0`, `0.1`) entstehen erst mit einem Git-Tag `v0.1.0`; bisher gibt es nur
+  `latest` und `sha-<commit>`.
+* **Sichtbarkeit der GHCR-Pakete:** Die vier Pakete sind ohne Anmeldung abrufbar (geprüft: Manifest-Abruf
+  ohne Zugangsdaten → HTTP 200); die Sichtbarkeit wurde nicht verändert, sie stammt aus den
+  GitHub-Voreinstellungen für das öffentliche Repository. Wer die Pakete privat stellt, braucht auf dem
+  NAS eine Anmeldung mit einem Token `read:packages` (siehe [truenas.md](truenas.md)).
 * **Lizenz** des Projekts ist noch nicht festgelegt.
 
 ### Bekannte Einschränkungen
@@ -107,3 +124,4 @@ Siehe Abschnitt „CI-Läufe“ unten; dort steht der zuletzt geprüfte Stand mi
 | `8043dcf` | [50112360341](https://github.com/MacNite/audio-story-extension/actions/runs/50112360341) | fehlgeschlagen – Frontend noch nicht eingecheckt, Ruff-Format in `gen_truenas.py` |
 | `9f75bfc` | [50117251590](https://github.com/MacNite/audio-story-extension/actions/runs/50117251590) | fehlgeschlagen – shellcheck SC2015 in `restore.sh`, Extra `tts` fehlte für das TTS-Image |
 | `ddcf01b` | [50137073466](https://github.com/MacNite/audio-story-extension/actions/runs/50137073466) | „Prüfen“ bestanden; „Bauen + Testen“: alle vier Images gebaut, Importprüfung scheiterte an numba im schreibgeschützten Container |
+| `7150106` | [50142996846](https://github.com/MacNite/audio-story-extension/actions/runs/50142996846) | **bestanden** – Prüfen, Bauen + Testen, Veröffentlichen (GHCR: `latest`, `sha-7150106`) |
