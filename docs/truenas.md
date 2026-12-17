@@ -1,0 +1,205 @@
+# Hörwerk Studio auf TrueNAS SCALE (nur CPU)
+
+Diese Anleitung installiert Hörwerk Studio als eigene App aus einer YAML-Datei mit fertigen Images aus
+der GitHub Container Registry. Es wird kein Git-Checkout, kein Dockerfile und kein Build auf dem NAS
+benötigt. Vorausgesetzt wird TrueNAS SCALE mit Docker-basierten Apps (24.10 „Electric Eel“ oder neuer).
+
+| Datei | Wann |
+|---|---|
+| [`deploy/truenas/hoerwerk-intern-ollama.yaml`](../deploy/truenas/hoerwerk-intern-ollama.yaml) | Ollama läuft mit im Stack (einfachste Variante) |
+| [`deploy/truenas/hoerwerk-extern-ollama.yaml`](../deploy/truenas/hoerwerk-extern-ollama.yaml) | Ollama läuft schon woanders im LAN (anderer Rechner oder eigene App) |
+
+Beide Dateien werden aus [`scripts/gen_truenas.py`](../scripts/gen_truenas.py) erzeugt und in CI auf
+Gültigkeit geprüft.
+
+> **Wichtig zur Rechenleistung:** Alles läuft auf der CPU. Transkription, Stimmdesign und vor allem die
+> Sprachsynthese mit Qwen3-TTS sind auf CPUs langsam. Hörwerk misst die tatsächliche Geschwindigkeit
+> Ihres Servers mit einer Probesynthese und zeigt erst danach eine Laufzeitschätzung. Dieses Dokument
+> nennt bewusst keine erfundenen Zeiten; messen Sie mit dem [Abnahmetest](abnahme.md).
+
+---
+
+## 1. Voraussetzungen prüfen
+
+* **RAM:** Für den vollen Funktionsumfang (Qwen3-TTS 1.7B VoiceDesign + Ollama mit `qwen3:4b`) sollten
+  mindestens 16 GB frei für Apps verfügbar sein, besser 32 GB. Es läuft immer nur **ein**
+  rechenintensiver Auftrag gleichzeitig (Ollama eingeschlossen), damit sich die Modelle den Speicher
+  nicht gegenseitig wegnehmen. Die Speichergrenzen je Container stehen in der YAML (`deploy.resources`)
+  und lassen sich anpassen.
+* **CPU:** x86-64 (linux/amd64). Mehr Kerne verkürzen Transkription und Synthese. Die Zahl der Threads
+  je Auftrag steuert `HOERWERK_CPU_THREADS` (Standard 4).
+* **Speicherplatz:** Modelle ca. 8–10 GB (Whisper small, sherpa-onnx, Qwen3-TTS 0.6B + 1.7B, Piper,
+  Ollama `qwen3:4b`), dazu Ihre Hörbücher und Arbeitsdateien (Analyse-WAVs, Hörproben, Renderings,
+  Exporte) – grob das Drei- bis Vierfache der Hörbuchgröße.
+* **Internet:** Nur für das Herunterladen der Images und – einmalig – der Modelle. Danach arbeitet die
+  Anwendung offline. Es gibt keine Telemetrie.
+
+## 2. Datasets anlegen
+
+Unter **Datasets** im gewünschten Pool ein Eltern-Dataset `hoerwerk` und darunter je ein Kind-Dataset
+anlegen (Dataset-Preset „Apps“ bzw. „Generic“):
+
+| Dataset | Inhalt | Container-Pfad |
+|---|---|---|
+| `hoerwerk/media` | Hörbücher, Transkripte, Stimmen, Renderings, Exporte | `/data` |
+| `hoerwerk/models` | Whisper-, sherpa-onnx-, Qwen3-TTS- und Piper-Modelle | `/models` |
+| `hoerwerk/postgres` | Datenbank | `/var/lib/postgresql/data` |
+| `hoerwerk/redis` | Auftragswarteschlange (Valkey) | `/data` (im Redis-Container) |
+| `hoerwerk/ollama` | Ollama-Sprachmodelle (nur bei interner Ollama-Variante) | `/ollama` |
+
+### Berechtigungen
+
+Alle Container laufen als unprivilegierter Benutzer **`apps` (UID 568, Gruppe 568)** – nie als root,
+ohne zusätzliche Capabilities, mit schreibgeschütztem Root-Dateisystem.
+Deshalb müssen die Datasets diesem Benutzer gehören:
+
+1. Dataset `hoerwerk` → **Edit Permissions** (bzw. *Berechtigungen bearbeiten*).
+2. Eigentümer **User: apps**, **Group: apps** setzen, „Apply User/Group“ aktivieren,
+   **„Apply permissions recursively“** (auf alle Kind-Datasets anwenden) aktivieren.
+3. Rechte: Eigentümer Lesen/Schreiben/Ausführen, Gruppe Lesen/Ausführen, Andere: keine (`750`).
+
+Alternativ in der TrueNAS-Shell (Pool-Namen ersetzen):
+
+```sh
+sudo chown -R 568:568 /mnt/DEIN_POOL/hoerwerk
+sudo chmod 750 /mnt/DEIN_POOL/hoerwerk /mnt/DEIN_POOL/hoerwerk/*
+```
+
+> Die Daten enthalten Hörbücher, Transkripte und Stimmdaten. Geben Sie diese Datasets **nicht** per
+> SMB/NFS für andere frei, außer bewusst für Sicherungen.
+
+## 3. YAML anpassen
+
+YAML-Datei öffnen (aus dem Repository herunterladen oder im Browser kopieren) und **alle Platzhalter**
+ersetzen. Die Anwendung startet nicht, solange `BITTE_AENDERN…` gesetzt ist.
+
+| Platzhalter | Ersetzen durch | Hinweis |
+|---|---|---|
+| `/mnt/DEIN_POOL/hoerwerk` | Pfad Ihres Datasets, z. B. `/mnt/tank/hoerwerk` | mehrfach vorhanden – „Alle ersetzen“ |
+| `LAN-IP-ERSETZEN` | LAN-Adresse des NAS, z. B. `192.168.1.10` | Web nur in diesem Netz erreichbar |
+| `BITTE_AENDERN_SCHLUESSEL_MIN_32_ZEICHEN` | Zufallswert (64 Hex-Zeichen) | Sitzungsschlüssel |
+| `BITTE_AENDERN_DATENBANKPASSWORT` | Zufallswert | steht nur einmal in der Datei (Anker) |
+| `BITTE_AENDERN_ADMINPASSWORT` | Ihr Anmeldepasswort (mind. 10 Zeichen) | Benutzername `admin`; gilt nur für den ersten Start |
+| `OLLAMA-HOST-ERSETZEN` (nur externe Variante) | Adresse des Ollama-Rechners | z. B. `192.168.1.20` |
+
+Zufallswerte erzeugen Sie in der TrueNAS-Shell mit `openssl rand -hex 32` (Schlüssel) bzw.
+`openssl rand -hex 24` (Passwörter). Verwenden Sie **keine** Passwörter, die Sie anderswo nutzen.
+
+Optional anpassen:
+
+* `HOERWERK_CPU_THREADS` – Threads je Auftrag (z. B. Anzahl physischer Kerne minus 2).
+* `HOERWERK_LLM_MODEL` – Ollama-Modell (`qwen3:4b` Standard; `qwen3:8b` besser, braucht mehr RAM).
+* `HOERWERK_ASR_MODEL` – Whisper-Größe (`small` Standard; `base` schneller, `medium` genauer, langsamer).
+* `memory`-Grenzen der Worker, falls der NAS weniger oder mehr RAM hat.
+* Port `8080` links vom Doppelpunkt, falls bereits belegt.
+* Image-Tag `latest` → feste Version (`sha-<commit>` oder `1.2.3`), siehe Abschnitt 8.
+
+## 4. App installieren
+
+1. **Apps → Discover Apps → ⋮ (Menü) → Install via YAML** (je nach Version auch unter
+   *Custom App → Install via YAML*).
+2. Name: `hoerwerk`. YAML einfügen. **Save/Install**.
+3. TrueNAS lädt die Images und startet die Container. Der Status wechselt nach einigen Minuten auf
+   *Running*. Die API führt beim Start automatisch die Datenbank-Migrationen aus.
+
+### Wenn die Images nicht geladen werden können
+
+Fehlermeldungen wie `denied` oder `unauthorized` beim Pull bedeuten, dass die Pakete in der GitHub
+Container Registry (noch) nicht öffentlich sind oder noch nicht veröffentlicht wurden. Prüfen Sie im
+Repository unter **Packages**, ob `audio-story-extension-web`, `-api`, `-worker-asr` und `-worker-tts`
+existieren. Dann entweder
+
+* die Pakete in den Paketeinstellungen auf *Public* stellen (Ihre Entscheidung), oder
+* auf dem NAS mit einem GitHub-Token (nur Recht `read:packages`) anmelden:
+  `sudo docker login ghcr.io -u <github-benutzer>` und das Token als Passwort eingeben.
+
+## 5. Erster Aufruf und Modelle laden
+
+1. Im Browser `http://<LAN-IP>:8080` öffnen und mit `admin` und Ihrem Passwort anmelden.
+2. Die Oberfläche öffnet die **Einrichtung**. Sie zeigt für jedes Modell Zweck, Quelle, Lizenz,
+   ungefähre Größe und Status sowie den Zustand von Workern und Ollama.
+3. **Herunterladen** für die Pflichtmodelle wählen (Whisper, Sprecher-Segmentierung, Sprecher-Embeddings,
+   Qwen3-TTS Base) und optional Qwen3-TTS VoiceDesign und Piper. Die Downloads laufen als Aufträge mit
+   Fortschritt in die Caches unter `hoerwerk/models`.
+4. **Ollama-Modell laden** (interne Variante) – lädt `qwen3:4b` in `hoerwerk/ollama`.
+   Bei der externen Variante muss das Modell auf dem Ollama-Rechner vorhanden sein
+   (`ollama pull qwen3:4b`) und Ollama im LAN erreichbar sein (`OLLAMA_HOST=0.0.0.0:11434` dort).
+5. Sobald alle Voraussetzungen grün sind, ist die Anwendung einsatzbereit. Danach ist kein Internet
+   mehr nötig.
+
+**Erster Funktionstest:** ein kurzes eigenes Hörbuchstück hochladen, Transkription starten, dann die
+Probesynthese in Schritt 6 – sie liefert die Geschwindigkeit Ihres Servers. Für belastbare Messwerte
+den [Abnahmetest](abnahme.md) ausführen.
+
+## 6. Zugriff im LAN
+
+* Erreichbar ist nur die Weboberfläche auf `LAN-IP:8080`. Datenbank, Valkey, API und Ollama haben keine
+  veröffentlichten Ports und hängen in einem internen Docker-Netz ohne Internetzugang
+  (Datenbank, Valkey) bzw. nur mit ausgehendem Zugang (Worker, Ollama – für Modell-Downloads).
+* Die Anmeldung ist immer aktiv. Fehlversuche werden gebremst.
+* Für Zugriff von außerhalb des LANs **keine Portweiterleitung** im Router einrichten. Verwenden Sie
+  ein VPN (z. B. WireGuard/Tailscale) oder einen HTTPS-Reverse-Proxy. Bei HTTPS davor
+  `HOERWERK_COOKIE_SECURE: "true"` setzen.
+
+## 7. Diagnose
+
+| Symptom | Prüfen |
+|---|---|
+| App startet nicht, API „unhealthy“ | Logs der API: Platzhalter noch gesetzt? Datenbankpasswort an beiden Stellen gleich (Anker in der YAML)? |
+| `Permission denied` in Logs | Eigentümer der Datasets 568:568 (Abschnitt 2) |
+| Einrichtung: „Worker antwortet nicht“ | Container `worker-asr`/`worker-tts` laufen? Logs prüfen, oft Speichergrenze zu klein (OOM) |
+| Ollama nicht erreichbar | Interne Variante: Container `ollama` läuft? Externe Variante: Adresse, Firewall, `OLLAMA_HOST=0.0.0.0` |
+| Aufträge bleiben „wartet“ | Es läuft bereits ein rechenintensiver Auftrag – das ist Absicht (nur einer gleichzeitig) |
+| Auftrag nach Neustart „fortgesetzt“ | Normal: Aufträge setzen nach Absturz/Neustart an Checkpoints fort, max. 3 Versuche |
+| Container wird beendet (Exit 137) | Speichergrenze überschritten – `memory` erhöhen oder kleineres Modell wählen |
+
+Logs und Status in der TrueNAS-Shell (Container heißen `ix-hoerwerk-<dienst>-1`; prüfen mit
+`sudo docker ps`):
+
+```sh
+sudo docker ps --filter name=hoerwerk
+sudo docker logs --tail 200 ix-hoerwerk-api-1
+sudo docker logs --tail 200 ix-hoerwerk-worker-tts-1
+sudo docker stats --no-stream
+```
+
+Die Logs enthalten keine Transkripte, Texte oder Audiodaten, nur Auftragsarten, IDs und Fehlertypen.
+Passwort vergessen (das Passwort aus der YAML gilt nur für den allerersten Start):
+
+```sh
+sudo docker exec -it ix-hoerwerk-api-1 python -m hoerwerk reset-password --user admin
+# neues Passwort (mind. 10 Zeichen) wird verdeckt abgefragt; bestehende Sitzungen werden beendet
+```
+
+## 8. Updates und Rollback
+
+Die Images werden von GitHub Actions bei jedem grünen Stand auf dem Standardzweig mit drei Arten von
+Tags veröffentlicht: `latest`, `sha-<kurzer-commit>` und bei Releases `1.2.3` / `1.2`.
+Alle vier Images eines Stands tragen jeweils dieselben Tags – verwenden Sie immer **einen** Tag für alle.
+
+* **Update mit `latest`:** App → **Update** (bzw. *Pull images* / *Redeploy*). Migrationen laufen beim
+  Start automatisch.
+* **Empfohlen: feste Version.** In der YAML `:latest` an allen vier Stellen durch z. B. `:sha-1a2b3c4`
+  oder `:1.2.3` ersetzen (App → **Edit**). Mit `python3 scripts/gen_truenas.py --tag 1.2.3` erzeugen Sie
+  die Dateien mit festem Tag neu.
+* **Vor jedem Update sichern** (Abschnitt 9) – Migrationen können nicht immer rückwärts laufen.
+* **Rollback:** App → Edit → vorherigen Tag eintragen → Save. Wenn das Update die Datenbank migriert
+  hat, zusätzlich die Sicherung von vor dem Update einspielen.
+
+## 9. Sicherung und Wiederherstellung
+
+Siehe [backup.md](backup.md). Kurzfassung:
+
+* **ZFS-Snapshots** des Datasets `hoerwerk` (rekursiv) – am besten bei gestoppter App oder in einer
+  ruhigen Phase ohne laufende Aufträge. Periodic Snapshot Task unter *Data Protection*.
+* **Logische Sicherung** mit `scripts/backup.sh` (Datenbank-Dump + Medien), auf TrueNAS mit
+  `HOERWERK_PROJECT=ix-hoerwerk`.
+* Die Modelle (`hoerwerk/models`, `hoerwerk/ollama`) müssen nicht gesichert werden; sie lassen sich
+  über die Einrichtung neu laden.
+
+## 10. Deinstallation und Löschen von Daten
+
+* Einzelne Projekte löscht man in der Oberfläche; dabei werden Quellen, Transkripte, Hörproben,
+  Stimmversionen, Renderings und Exporte des Projekts von der Platte entfernt.
+* App entfernen: Apps → hoerwerk → Delete. Die Datasets bleiben bestehen und müssen bei Bedarf separat
+  gelöscht werden (inklusive Snapshots).

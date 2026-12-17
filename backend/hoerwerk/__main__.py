@@ -5,6 +5,7 @@ serve            Migrationen ausführen und API starten
 worker           Celery-Worker der Rolle aus HOERWERK_ROLE starten (worker | worker-asr | worker-tts)
 healthcheck      Für Docker-Healthchecks der jeweiligen Rolle
 reset-password   Passwort eines Kontos setzen (neues Passwort über Standardeingabe)
+acceptance       Abnahmetest mit echten CPU-Modellen (Laufzeit, RTF, Speicher), siehe docs/abnahme.md
 """
 
 from __future__ import annotations
@@ -162,6 +163,9 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("healthcheck")
     rp = sub.add_parser("reset-password")
     rp.add_argument("--user", default="admin")
+    from .acceptance import add_arguments
+
+    add_arguments(sub.add_parser("acceptance", help="Echtmodell-Abnahmetest"))
     args = ap.parse_args(argv)
     if args.cmd == "migrate":
         migrate()
@@ -173,6 +177,10 @@ def main(argv: list[str] | None = None) -> None:
         healthcheck()
     elif args.cmd == "reset-password":
         reset_password(args.user)
+    elif args.cmd == "acceptance":
+        from .acceptance import run
+
+        raise SystemExit(run(args))
 
 
 if __name__ == "__main__":

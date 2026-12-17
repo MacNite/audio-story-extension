@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import resource
 import socket
 import threading
 import time
@@ -46,6 +47,14 @@ def run_job_task(job_id: str) -> None:
     jobs.run_job(job_id)
 
 
+def _current_rss_mb() -> int | None:
+    try:
+        pages = int(open("/proc/self/statm").read().split()[1])  # noqa: SIM115
+    except (OSError, ValueError, IndexError):
+        return None
+    return round(pages * os.sysconf("SC_PAGE_SIZE") / 1024 / 1024)
+
+
 def _capabilities() -> dict[str, object]:
     role = os.environ.get("HOERWERK_ROLE", settings.role)
     info: dict[str, object] = {
@@ -54,6 +63,9 @@ def _capabilities() -> dict[str, object]:
         "test_mode": settings.test_mode,
         "cpu_threads": settings.cpu_threads,
         "ts": time.time(),
+        # Speicherbedarf dieses Workers (Linux: ru_maxrss in KiB) – für Abnahme- und Grenzwertmessungen.
+        "rss_mb": _current_rss_mb(),
+        "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024),
     }
     if role == "worker-tts":
         from ..engines import capabilities

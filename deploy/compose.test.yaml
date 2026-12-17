@@ -1,0 +1,21 @@
+# Ergänzung für automatisierte Tests (CI): deterministischer Test-Ollama im internen Netz.
+# Nutzung: HOERWERK_TEST_MODE=true HOERWERK_OLLAMA_URL=http://fake-ollama:11434 COMPOSE_PROFILES= \
+#          docker compose -f compose.yaml -f deploy/compose.test.yaml up -d --no-build
+services:
+  fake-ollama:
+    image: ${HOERWERK_REGISTRY:-hoerwerk}/audio-story-extension-api:${HOERWERK_TAG:-local}
+    command: ["python", "/scripts/fake_ollama.py"]
+    environment:
+      FAKE_OLLAMA_PORT: "11434"
+    user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./scripts:/scripts:ro
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:11434/api/version',timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

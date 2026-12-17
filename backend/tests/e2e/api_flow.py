@@ -147,10 +147,31 @@ def ffprobe(path: Path) -> dict[str, Any]:
     return json.loads(out.stdout)
 
 
+def check_sse(api: Api) -> None:
+    """Live-Ereignisse kommen ungepuffert an (z. B. durch den Reverse-Proxy): ``hello`` binnen Sekunden."""
+    t0 = time.monotonic()
+    seen = False
+    with api.c.stream("GET", "/api/events", timeout=httpx.Timeout(15.0)) as r:
+        ok(
+            "SSE: Content-Type text/event-stream",
+            r.headers.get("content-type", "").startswith("text/event-stream"),
+        )
+        for line in r.iter_lines():
+            if line.startswith("event: hello"):
+                seen = True
+                break
+            if time.monotonic() - t0 > 10:
+                break
+    ok("SSE: erstes Ereignis ungepuffert empfangen", seen and time.monotonic() - t0 < 10)
+
+
 def main() -> None:
     if not PASSWORD:
         sys.exit("E2E_PASSWORD setzen")
-    run(Api())
+    api = Api()
+    run(api)
+    if os.environ.get("E2E_CHECK_SSE"):
+        check_sse(api)
 
 
 def run(api: Api) -> None:

@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PLACEHOLDER_MARKERS = ("BITTE_AENDERN", "CHANGE_ME", "changeme", "ERSETZEN")
@@ -39,6 +39,8 @@ class Settings(BaseSettings):
 
     # --- Datenbank / Queue ---
     database_url: str = "postgresql+psycopg://hoerwerk:hoerwerk@postgres:5432/hoerwerk"
+    # Optional getrennt (z. B. TrueNAS-YAML): wird in database_url eingesetzt
+    database_password: str = ""
     redis_url: str = "redis://redis:6379/0"
 
     # --- Web / Sicherheit ---
@@ -94,6 +96,15 @@ class Settings(BaseSettings):
     export_true_peak_db: float = -3.0
     export_sample_rate: int = 44100
 
+    @model_validator(mode="after")
+    def _inject_db_password(self) -> Settings:
+        if self.database_password:
+            from sqlalchemy.engine import make_url
+
+            url = make_url(self.database_url).set(password=self.database_password)
+            self.database_url = url.render_as_string(hide_password=False)
+        return self
+
     @field_validator("trusted_origins", mode="before")
     @classmethod
     def _split_origins(cls, v: object) -> object:
@@ -127,7 +138,7 @@ class Settings(BaseSettings):
                 "HOERWERK_ADMIN_PASSWORD fehlt, ist kürzer als 10 Zeichen oder ein Platzhalter. "
                 "Lege ein eigenes Passwort fest (z. B. `openssl rand -base64 18`)."
             )
-        if _is_placeholder(self.database_url):
+        if _is_placeholder(self.database_url) or _is_placeholder(self.database_password):
             problems.append(
                 "Das Datenbankpasswort in HOERWERK_DATABASE_URL/POSTGRES_PASSWORD ist noch ein Platzhalter."
             )

@@ -1,0 +1,265 @@
+# Hörwerk Studio – lokaler Betrieb und Entwicklung (Docker Compose v2, linux/amd64, nur CPU)
+#
+#   cp .env.example .env && scripts/init-env.sh      # Geheimnisse erzeugen
+#   docker compose up -d --build                     # baut lokal und startet
+#
+# Ollama intern:  COMPOSE_PROFILES=ollama-intern und HOERWERK_OLLAMA_URL=http://ollama:11434 (Standard)
+# Ollama extern:  COMPOSE_PROFILES leer lassen und HOERWERK_OLLAMA_URL=http://<host>:11434 setzen
+#
+# Nach außen ist nur die Weboberfläche erreichbar (Standard: 127.0.0.1:8080).
+# Datenbank, Redis/Valkey, API und Ollama haben KEINE veröffentlichten Ports.
+# Für TrueNAS SCALE gibt es eigene YAML-Dateien mit fertigen Images: deploy/truenas/
+
+name: hoerwerk
+
+x-hoerwerk-env: &hoerwerk-env
+  HOERWERK_SECRET_KEY: ${HOERWERK_SECRET_KEY:?HOERWERK_SECRET_KEY in .env setzen (scripts/init-env.sh)}
+  HOERWERK_DATABASE_URL: postgresql+psycopg://hoerwerk:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD in .env setzen}@postgres:5432/hoerwerk
+  HOERWERK_REDIS_URL: redis://redis:6379/0
+  HOERWERK_OLLAMA_URL: ${HOERWERK_OLLAMA_URL:-http://ollama:11434}
+  HOERWERK_LLM_MODEL: ${HOERWERK_LLM_MODEL:-qwen3:4b}
+  HOERWERK_CPU_THREADS: ${HOERWERK_CPU_THREADS:-4}
+  HOERWERK_MAX_HEAVY_JOBS: "1"
+  HOERWERK_TEST_MODE: ${HOERWERK_TEST_MODE:-false}
+  HOERWERK_LOG_LEVEL: ${HOERWERK_LOG_LEVEL:-INFO}
+  HOERWERK_JOB_STALE_SECONDS: ${HOERWERK_JOB_STALE_SECONDS:-180}
+  HOERWERK_TEST_TTS_DELAY: ${HOERWERK_TEST_TTS_DELAY:-0}
+  HOME: /tmp
+  NUMBA_CACHE_DIR: /tmp/numba
+  MPLCONFIGDIR: /tmp/matplotlib
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  init: true
+  restart: unless-stopped
+  tmpfs:
+    - /tmp:size=2g,mode=1777
+
+x-backend-volumes: &backend-volumes
+  - hoerwerk-data:/data
+  - hoerwerk-models:/models
+
+x-depends: &backend-depends
+  init-perms:
+    condition: service_completed_successfully
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+
+services:
+  # Einmalig: Eigentümer der Volumes auf den App-Benutzer setzen (nur oberste Ebene, kein -R)
+  init-perms:
+    image: busybox:1.37-musl
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    command:
+      - sh
+      - -c
+      - |
+        for d in /v/data /v/models /v/postgres /v/redis /v/ollama; do
+          [ "$$(stat -c %u:%g $$d)" = "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}" ] || chown ${HOERWERK_UID:-568}:${HOERWERK_GID:-568} $$d
+        done
+    volumes:
+      - hoerwerk-data:/v/data
+      - hoerwerk-models:/v/models
+      - hoerwerk-postgres:/v/postgres
+      - hoerwerk-redis:/v/redis
+      - hoerwerk-ollama:/v/ollama
+    network_mode: none
+    restart: "no"
+
+  web:
+    image: ${HOERWERK_REGISTRY:-hoerwerk}/audio-story-extension-web:${HOERWERK_TAG:-local}
+    build:
+      context: .
+      dockerfile: deploy/docker/web.Dockerfile
+    <<: *hardening
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    ports:
+      - "${HOERWERK_HTTP_BIND:-127.0.0.1}:${HOERWERK_HTTP_PORT:-8080}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [internal, edge]
+    deploy:
+      resources:
+        limits: {cpus: "1", memory: 256m}
+
+  api:
+    image: ${HOERWERK_REGISTRY:-hoerwerk}/audio-story-extension-api:${HOERWERK_TAG:-local}
+    build:
+      context: backend
+      target: api
+    <<: *hardening
+    user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
+    environment:
+      <<: *hoerwerk-env
+      HOERWERK_ROLE: api
+      HOERWERK_ADMIN_USER: ${HOERWERK_ADMIN_USER:-admin}
+      HOERWERK_ADMIN_PASSWORD: ${HOERWERK_ADMIN_PASSWORD:?HOERWERK_ADMIN_PASSWORD in .env setzen}
+      HOERWERK_COOKIE_SECURE: ${HOERWERK_COOKIE_SECURE:-false}
+      HOERWERK_FORWARDED_ALLOW_IPS: "*"
+    volumes: *backend-volumes
+    depends_on: *backend-depends
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits: {cpus: "2", memory: 1g}
+
+  # Leichte Aufträge (Analyse, Ollama-Aufrufe) – gleiches Image wie die API
+  worker:
+    image: ${HOERWERK_REGISTRY:-hoerwerk}/audio-story-extension-api:${HOERWERK_TAG:-local}
+    <<: *hardening
+    user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
+    command: ["python", "-m", "hoerwerk", "worker"]
+    environment:
+      <<: *hoerwerk-env
+      HOERWERK_ROLE: worker
+    volumes: *backend-volumes
+    depends_on:
+      <<: *backend-depends
+      api:
+        condition: service_healthy
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits: {cpus: "${HOERWERK_CPU_THREADS:-4}", memory: 2g}
+
+  worker-asr:
+    image: ${HOERWERK_REGISTRY:-hoerwerk}/audio-story-extension-worker-asr:${HOERWERK_TAG:-local}
+    build:
+      context: backend
+      target: worker-asr
+    <<: *hardening
+    user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
+    environment:
+      <<: *hoerwerk-env
+      HOERWERK_ROLE: worker-asr
+      HOERWERK_ASR_MODEL: ${HOERWERK_ASR_MODEL:-small}
+    volumes: *backend-volumes
+    depends_on:
+      <<: *backend-depends
+      api:
+        condition: service_healthy
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits: {cpus: "${HOERWERK_CPU_THREADS:-4}", memory: "${HOERWERK_ASR_MEM_LIMIT:-6g}"}
+
+  worker-tts:
+    image: ${HOERWERK_REGISTRY:-hoerwerk}/audio-story-extension-worker-tts:${HOERWERK_TAG:-local}
+    build:
+      context: backend
+      target: worker-tts
+    <<: *hardening
+    user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
+    environment:
+      <<: *hoerwerk-env
+      HOERWERK_ROLE: worker-tts
+    volumes: *backend-volumes
+    depends_on:
+      <<: *backend-depends
+      api:
+        condition: service_healthy
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits: {cpus: "${HOERWERK_CPU_THREADS:-4}", memory: "${HOERWERK_TTS_MEM_LIMIT:-12g}"}
+
+  postgres:
+    image: postgres:17-bookworm
+    <<: *hardening
+    user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+      - /var/run/postgresql:size=16m,mode=1777
+    environment:
+      POSTGRES_USER: hoerwerk
+      POSTGRES_DB: hoerwerk
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD in .env setzen}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - hoerwerk-postgres:/var/lib/postgresql/data
+    depends_on:
+      init-perms:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hoerwerk -d hoerwerk"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [internal]
+    deploy:
+      resources:
+        limits: {cpus: "1", memory: 1g}
+
+  redis:
+    image: valkey/valkey:9.2-alpine
+    <<: *hardening
+    user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
+    command: ["valkey-server", "--appendonly", "yes", "--dir", "/data", "--save", "", "--maxmemory", "256mb",
+              "--maxmemory-policy", "noeviction"]
+    volumes:
+      - hoerwerk-redis:/data
+    depends_on:
+      init-perms:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [internal]
+    deploy:
+      resources:
+        limits: {cpus: "1", memory: 384m}
+
+  # Interne Ollama-Instanz (optional, Profil „ollama-intern“). Kein veröffentlichter Port.
+  ollama:
+    image: ollama/ollama:0.40.23
+    profiles: ["ollama-intern"]
+    <<: *hardening
+    user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
+    environment:
+      HOME: /ollama
+      OLLAMA_MODELS: /ollama/models
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_KEEP_ALIVE: ${HOERWERK_LLM_KEEP_ALIVE:-10m}
+    volumes:
+      - hoerwerk-ollama:/ollama
+    depends_on:
+      init-perms:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits: {cpus: "${HOERWERK_CPU_THREADS:-4}", memory: "${HOERWERK_OLLAMA_MEM_LIMIT:-10g}"}
+
+networks:
+  # Datenbank und Redis hängen nur hier: kein Internet, keine Ports
+  internal:
+    internal: true
+  # Ausgehend für Modell-Downloads, externe Ollama-Instanz und den veröffentlichten Web-Port
+  edge: {}
+  egress: {}
+
+volumes:
+  hoerwerk-data:
+  hoerwerk-models:
+  hoerwerk-postgres:
+  hoerwerk-redis:
+  hoerwerk-ollama:

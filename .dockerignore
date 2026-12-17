@@ -1,24 +1,20 @@
-# Nur Quellcode in den Build-Kontext. Keine Daten, Modelle, Geheimnisse.
+# Root-Kontext wird nur für das Web-Image genutzt (deploy/docker/web.Dockerfile)
 .git
 .github
-.env
-.env.*
-!.env.example
+**/.env
+**/.env.*
 **/node_modules
-**/.venv
-**/__pycache__
-**/.mypy_cache
-**/.ruff_cache
-**/.pytest_cache
 frontend/dist
 frontend/test-results
 frontend/playwright-report
+backend
+.dev-data*
+testdata
 data
-runtime
 models
 backups
-test-artifacts
-diagnostics
+deploy/truenas
+docs
 **/*.mp3
 **/*.m4a
 **/*.m4b
@@ -27,7 +23,5 @@ diagnostics
 **/*.ogg
 **/*.onnx
 **/*.safetensors
-**/*.gguf
+**/*.rdb
 **/*.log
-docs
-deploy

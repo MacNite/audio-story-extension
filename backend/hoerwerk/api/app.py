@@ -71,7 +71,7 @@ def create_app(*, run_startup: bool = True) -> FastAPI:
         version=__version__,
         description="REST-API für Hörwerk Studio. Alle Endpunkte außer Anmeldung und Healthcheck erfordern "
         "eine Sitzung; schreibende Anfragen zusätzlich den CSRF-Header `X-CSRF-Token`.",
-        docs_url="/api/docs",
+        docs_url=None,  # Swagger-UI lädt Skripte von einem CDN – bewusst aus; Schema unter /api/openapi.json
         openapi_url="/api/openapi.json",
         redoc_url=None,
         lifespan=lifespan if run_startup else None,
