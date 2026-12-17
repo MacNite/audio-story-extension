@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from ..config import get_settings
-from ..models import User, utcnow
+from ..models import AuthSession, User, utcnow
 from ..security import (
     CSRF_COOKIE,
     SESSION_COOKIE,
@@ -34,8 +34,14 @@ class PasswordIn(BaseModel):
 
 
 def _client_key(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "")
-    return (fwd.split(",")[0].strip() or (request.client.host if request.client else "unbekannt"))[:64]
+    """Clientadresse für die Login-Bremse.
+
+    Die API ist nur über das eigene nginx erreichbar; es hängt die gesehene Adresse an
+    ``X-Forwarded-For`` an. Nur dieser letzte Eintrag ist vertrauenswürdig – frühere Einträge kann
+    der Browser selbst mitschicken und so die Bremse umgehen.
+    """
+    fwd = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+    return (fwd[-1] if fwd else (request.client.host if request.client else "unbekannt"))[:64]
 
 
 def _set_cookies(resp: Response, token: str, csrf: str) -> None:
@@ -94,9 +100,14 @@ def me(request: Request, db: DB) -> dict[str, object]:
 
 
 @router.post("/password")
-def change_password(body: PasswordIn, auth: AuthDep, db: DB) -> dict[str, bool]:
+def change_password(body: PasswordIn, response: Response, auth: AuthDep, db: DB) -> dict[str, object]:
+    """Ändert das Passwort, beendet alle Sitzungen des Kontos und stellt die aktuelle neu aus."""
     if not verify_password(auth.user.password_hash, body.current):
         raise HTTPException(400, {"message": "Das aktuelle Passwort ist falsch."})
     auth.user.password_hash = hash_password(body.new)
     auth.user.password_changed_at = utcnow()
-    return {"ok": True}
+    # Andere Geräte verlieren den Zugang sofort; dieses Gerät bekommt eine frische Sitzung
+    db.execute(delete(AuthSession).where(AuthSession.user_id == auth.user.id))
+    token, sess = create_session(db, auth.user)
+    _set_cookies(response, token, sess.csrf_token)
+    return {"ok": True, "csrf_token": sess.csrf_token, "other_sessions_ended": True}

@@ -3,7 +3,7 @@ import type { CatalogModel, ProductionPlan, ScriptBlock, ScriptVersionDetail } f
 import { missingRequired } from '../setup/setupLogic'
 import { findSegmentAt, usageOf, usageToFlags } from './common'
 import { describeEstimate } from './production/productionLogic'
-import { approvalBlockers } from './script/scriptLogic'
+import { approvalBlockers, isScriptSaveKey, saveApprovalBlocker } from './script/scriptLogic'
 
 const block = (over: Partial<ScriptBlock> = {}): ScriptBlock => ({
   id: 'b',
@@ -53,20 +53,67 @@ describe('Freigabesperre des Skripts', () => {
   })
 
   it('nennt fehlende Besetzung, Klammer-Regie und leere Blöcke', () => {
-    const out = approvalBlockers(
-      version([block({ has_bracket_direction: true }), block({ text: '  ' }), block({ text: ' ' })], { r1: 3 }),
-      roles,
+    const v = version(
+      [
+        block({ has_bracket_direction: true }),
+        block({ text: '  ', pause_ms: 0 }),
+        block({ text: ' ', pause_ms: 0 }),
+        block({ text: '', pause_ms: 0, sfx: [{ asset_id: 'a' } as never] }),
+      ],
+      { Lena: 3 },
     )
-    expect(out).toEqual([
+    v.stats.missing_casting_roles = [{ role_id: 'r1', name: 'Lena (alt)', blocks: 3 }]
+    expect(approvalBlockers(v, roles)).toEqual([
       'Ohne Stimme: Lena (3 Blöcke)',
-      '1 Block enthält Regie in Klammern im gesprochenen Text – bitte ins Regiefeld verschieben.',
-      '2 Blöcke ohne gesprochenen Text.',
+      '1 Block enthält Regie in Klammern im gesprochenen Text – bitte in die Regie-Notiz verschieben.',
+      '2 Blöcke ohne Inhalt.',
     ])
   })
 
+  it('zeigt fehlende Besetzung älterer Server unter dem Rollennamen', () => {
+    // missing_casting ist nach Rollenname geschlüsselt, nicht nach Rollen-ID
+    expect(approvalBlockers(version([block()], { Lena: 2 }), new Map())).toEqual(['Ohne Stimme: Lena (2 Blöcke)'])
+  })
+
+  it('erlaubt reine Pausen- und Geräuschblöcke', () => {
+    expect(approvalBlockers(version([block(), block({ text: '', pause_ms: 800 })]), roles)).toEqual([])
+  })
+
   it('sperrt leere Fassungen und ignoriert freigegebene', () => {
-    expect(approvalBlockers(version([]), roles)).toContain('Die Fassung enthält noch keinen Text.')
+    expect(approvalBlockers(version([]), roles)).toContain('Die Fassung enthält noch keinen gesprochenen Text.')
+    expect(approvalBlockers(version([block({ text: '', pause_ms: 500 })]), roles)).toContain(
+      'Die Fassung enthält noch keinen gesprochenen Text.',
+    )
     expect(approvalBlockers({ ...version([]), status: 'approved' }, roles)).toEqual([])
+  })
+})
+
+describe('Freigabe und Speicherstand', () => {
+  const clean = { errors: {}, running: 0, queued: 0 }
+
+  it('gibt frei, wenn alles gespeichert ist', () => {
+    expect(saveApprovalBlocker(clean)).toBeNull()
+  })
+
+  it('sperrt die Freigabe, solange eine Skript-Speicherung fehlgeschlagen ist', () => {
+    const b = saveApprovalBlocker({ ...clean, errors: { 'block:b1:text': { message: 'Server nicht erreichbar.', hint: null } } })
+    expect(b?.kind).toBe('failed')
+    expect(b?.message).toBe('Ungespeicherte Änderungen – bitte Fehler beheben.')
+    expect(b?.hint).toContain('1 Änderung konnte nicht gespeichert werden (Server nicht erreichbar.)')
+    // Fehler haben Vorrang vor laufenden Speicherungen
+    expect(saveApprovalBlocker({ errors: { 'move:b2': { message: 'x', hint: null } }, running: 2, queued: 1 })?.kind).toBe('failed')
+  })
+
+  it('meldet laufende oder wartende Speicherungen', () => {
+    expect(saveApprovalBlocker({ ...clean, running: 1 })).toMatchObject({ kind: 'pending', message: 'Ungespeicherte Änderungen – bitte warten.' })
+    expect(saveApprovalBlocker({ ...clean, queued: 1 })?.kind).toBe('pending')
+  })
+
+  it('ignoriert Speicherfehler anderer Schritte', () => {
+    expect(isScriptSaveKey('block:b1:direction')).toBe(true)
+    expect(isScriptSaveKey('version-title:v1')).toBe(true)
+    expect(isScriptSaveKey('segment:s1')).toBe(false)
+    expect(saveApprovalBlocker({ ...clean, errors: { 'segment:s1': { message: 'x', hint: null } } })).toBeNull()
   })
 })
 

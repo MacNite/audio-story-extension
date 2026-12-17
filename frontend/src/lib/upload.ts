@@ -1,5 +1,6 @@
 import { ApiError, errorMessage } from '../api/client'
 import type { Source, UploadInfo } from '../api/types'
+import { crc32OfSlice } from './crc32'
 
 /**
  * Fortsetzbare Uploads (Offset-basiert, ähnlich tus).
@@ -288,7 +289,11 @@ export class UploadManager {
             return
           }
           if (info.status !== 'open') info = null
-          else this.update(key, { resumed: item.uploadId == null || item.resumed })
+          else if (!(await matchesReceived(item.file, info))) {
+            // Gleicher Name und gleiche Größe, aber anderer Inhalt: nicht zusammensetzen, neu beginnen
+            void this.transport.abort(info.id).catch(() => undefined)
+            info = null
+          } else this.update(key, { resumed: item.uploadId == null || item.resumed })
         } catch (err) {
           if (err instanceof ApiError && err.status === 404) info = null
           else throw err
@@ -417,6 +422,18 @@ export class UploadManager {
 }
 
 /** Fortschritt einer Datei in Prozent. */
+/**
+ * Passt die lokal gewählte Datei zu den bereits empfangenen Bytes? Vergleicht CRC-32 über Anfang und Ende
+ * des empfangenen Bereichs. Ohne Prüfwerte des Servers (ältere Version) wird wie bisher fortgesetzt.
+ */
+export async function matchesReceived(file: Blob, info: UploadInfo): Promise<boolean> {
+  const n = info.probe_bytes ?? 0
+  if (!n || !info.offset || info.head_crc32 == null || info.tail_crc32 == null) return true
+  if (file.size < info.offset) return false
+  const [head, tail] = await Promise.all([crc32OfSlice(file, 0, n), crc32OfSlice(file, info.offset - n, info.offset)])
+  return head === info.head_crc32 && tail === info.tail_crc32
+}
+
 export function uploadPercent(item: Pick<UploadItem, 'sent' | 'size'>): number {
   return item.size > 0 ? Math.min(100, (item.sent / item.size) * 100) : 0
 }

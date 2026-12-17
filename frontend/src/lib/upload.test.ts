@@ -129,6 +129,30 @@ describe('UploadManager', () => {
     expect(new TextDecoder().decode(new Uint8Array(server.uploads.get(info.id)!.data))).toBe('ABCDEFGH')
   })
 
+  it('setzt nicht fort, wenn die gewählte Datei andere Bytes enthält', async () => {
+    const server = new FakeServer()
+    const store = new MemoryStore()
+    const f = file('d.mp3', 'ABCDEFGH')
+    const info = await server.create('p1', f.name, f.size)
+    await server.sendChunk(info.id, 0, new Blob(['WXYZ']), () => {})
+    // Server meldet Prüfwerte der empfangenen Bytes „WXYZ“
+    const realGet = server.get.bind(server)
+    server.get = async (id: string) => {
+      const u = await realGet(id)
+      if (id !== info.id) return u
+      const { crc32 } = await import('./crc32')
+      const sum = crc32(new TextEncoder().encode('WXYZ'))
+      return { ...u, probe_bytes: 4, head_crc32: sum, tail_crc32: sum }
+    }
+    store.setItem(uploadStoreKey('p1', f), JSON.stringify({ uploadId: info.id, name: f.name, size: f.size, lastModified: 1, savedAt: 0 }))
+    const m = new UploadManager('p1', server, store, { sleep: async () => {}, chunkSize: 4 })
+    m.add([f])
+    const items = await waitFor(m, (it) => it[0]?.state === 'done')
+    expect(items[0].resumed).toBe(false)
+    expect(server.uploads.has(info.id)).toBe(false) // alter Upload verworfen
+    expect(new TextDecoder().decode(new Uint8Array(server.uploads.get('u2')!.data))).toBe('ABCDEFGH')
+  })
+
   it('meldet dauerhafte Fehler verständlich', async () => {
     const server = new FakeServer()
     server.failNext = 99

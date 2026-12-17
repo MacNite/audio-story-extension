@@ -8,6 +8,7 @@ und ein Embedding-Modell aus den `speaker-recongition-models` (Standard: NeMo Ti
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any
 
 import numpy as np
@@ -19,6 +20,19 @@ from .catalog import EMBEDDING, SEGMENTATION
 
 _lock = threading.Lock()
 _cache: dict[str, Any] = {}
+_last_used = 0.0
+
+
+def _touch() -> None:
+    global _last_used
+    _last_used = time.monotonic()
+
+
+def unload_if_idle() -> None:
+    s = get_settings()
+    with _lock:
+        if _cache and time.monotonic() - _last_used > s.model_idle_unload_seconds:
+            _cache.clear()
 
 
 def _paths() -> tuple[str, str]:
@@ -72,6 +86,7 @@ class SherpaDiarizer:
                         "Modelle in der Einrichtung erneut herunterladen.",
                     )
                 _cache[key] = so.OfflineSpeakerDiarization(config)
+            _touch()
             return _cache[key]
 
     def _extractor(self) -> Any:
@@ -85,6 +100,7 @@ class SherpaDiarizer:
                 if not cfg.validate():
                     raise EngineUnavailable("Embedding-Modell ungültig.", "Modell erneut herunterladen.")
                 _cache[key] = so.SpeakerEmbeddingExtractor(cfg)
+            _touch()
             return _cache[key]
 
     def diarize(self, samples: np.ndarray, *, progress: ProgressCb | None = None) -> list[Turn]:

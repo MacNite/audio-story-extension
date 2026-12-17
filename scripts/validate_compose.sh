@@ -37,4 +37,17 @@ done
 echo "• TrueNAS-Dateien aktuell"
 python3 scripts/gen_truenas.py --out "$tmp/gen" >/dev/null
 for f in deploy/truenas/*.yaml; do diff -q "$f" "$tmp/gen/$(basename "$f")"; done
+echo "• Fester Tag erreicht alle fünf Verweise auf die Anwendungsimages"
+python3 scripts/gen_truenas.py --tag 9.9.9-pruefung --out "$tmp/tag" >/dev/null
+for f in "$tmp"/tag/*.yaml; do
+  n=$(grep -cE "image: ghcr.io/macnite/audio-story-extension-[a-z-]+:9\.9\.9-pruefung$" "$f" || true)
+  [ "$n" = "5" ] || { echo "Fehler: $n statt 5 Anwendungsimages mit festem Tag in $(basename "$f")" >&2; exit 1; }
+  if grep -qE "audio-story-extension-[a-z-]+:latest" "$f"; then
+    echo "Fehler: latest trotz festem Tag in $(basename "$f")" >&2; exit 1
+  fi
+done
+echo "• Interne Ollama ohne Cloud-Funktionen"
+grep -q 'OLLAMA_NO_CLOUD: "1"' compose.yaml || { echo "Fehler: OLLAMA_NO_CLOUD fehlt in compose.yaml" >&2; exit 1; }
+grep -q 'OLLAMA_NO_CLOUD: "1"' deploy/truenas/hoerwerk-intern-ollama.yaml \
+  || { echo "Fehler: OLLAMA_NO_CLOUD fehlt in der TrueNAS-Vorlage" >&2; exit 1; }
 echo "Alle Compose-Varianten gültig."

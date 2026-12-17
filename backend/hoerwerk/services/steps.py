@@ -54,7 +54,10 @@ def bible_fingerprint(db: Session, project_id: str) -> str:
     sources = db.scalars(
         select(Source)
         .where(
-            Source.project_id == project_id, Source.use_text.is_(True), Source.transcript_status == "approved"
+            Source.project_id == project_id,
+            Source.use_text.is_(True),
+            Source.transcript_status == "approved",
+            Source.rights_confirmed_at.is_not(None),
         )
         .order_by(Source.sort_order)
     ).all()

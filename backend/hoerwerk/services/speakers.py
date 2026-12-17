@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from .. import audio, storage
 from ..config import get_settings
 from ..errors import UserFacingError
 from ..models import DiarizationTurn, Role, Segment, Source, Speaker, SpeakerClip, SpeakerMatch
+from .purpose import source_allows
 from .transcript import SENTENCE_END
 
 VOICE_COLORS = [
@@ -48,15 +50,60 @@ def cosine(a: list[float] | np.ndarray, b: list[float] | np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 # Wörter → Sprecher (zeitliche Überlappung)
 # ---------------------------------------------------------------------------
+class TurnIndex:
+    """Sortierte Sprecherabschnitte mit Suchindex.
+
+    Statt für jedes Wort alle Abschnitte vom Anfang an zu durchsuchen (Wortzahl × Abschnittszahl), wird
+    per Binärsuche nur der relevante Bereich betrachtet.
+    """
+
+    def __init__(self, turns: list[tuple[float, float, str]]) -> None:
+        self.turns = sorted(turns)
+        self.starts = [t[0] for t in self.turns]
+        # laufendes Maximum der Endzeiten (nicht fallend) – erlaubt Binärsuche trotz Überlappungen
+        self.max_end: list[float] = []
+        m = float("-inf")
+        for _, te, _ in self.turns:
+            m = max(m, te)
+            self.max_end.append(m)
+
+    def overlaps(self, ws: float, we: float) -> dict[str, float]:
+        out: dict[str, float] = defaultdict(float)
+        lo = bisect.bisect_right(self.max_end, ws)
+        hi = bisect.bisect_left(self.starts, we)
+        for ts, te, spk in self.turns[lo:hi]:
+            if te > ws and ts < we:
+                out[spk] += min(we, te) - max(ws, ts)
+        return out
+
+    def nearest(self, ws: float, we: float) -> tuple[float, str] | None:
+        """Nächster Abschnitt zu einem Wort ohne Überlappung (Abstand, Sprecher)."""
+        if not self.turns:
+            return None
+        best: tuple[float, str] | None = None
+        hi = bisect.bisect_left(self.starts, we)
+        # folgender Abschnitt (beginnt nach dem Wort)
+        if hi < len(self.turns):
+            ts, _te, spk = self.turns[hi]
+            best = (abs(ts - we), spk)
+        # vorherige Abschnitte: der mit dem spätesten Ende vor dem Wort
+        lo = bisect.bisect_right(self.max_end, ws)
+        k = lo - 1
+        if k >= 0:
+            # das laufende Maximum stammt von einem Abschnitt bis Index k
+            target = self.max_end[k]
+            for j in range(k, -1, -1):
+                ts, te, spk = self.turns[j]
+                if te == target:
+                    d = abs(te - ws)
+                    if best is None or d < best[0]:
+                        best = (d, spk)
+                    break
+        return best
+
+
 def _overlaps(ws: float, we: float, turns: list[tuple[float, float, str]]) -> dict[str, float]:
-    out: dict[str, float] = defaultdict(float)
-    for ts, te, spk in turns:
-        if te <= ws:
-            continue
-        if ts >= we:
-            break
-        out[spk] += min(we, te) - max(ws, ts)
-    return out
+    return TurnIndex(turns).overlaps(ws, we)
 
 
 def assign_words(segments: list[Segment], turns: list[tuple[float, float, str]]) -> list[dict[str, Any]]:
@@ -65,18 +112,18 @@ def assign_words(segments: list[Segment], turns: list[tuple[float, float, str]])
     Ergebnis je Segment: Liste von Läufen (gleicher Sprecher) mit Kennzeichen für Überlappung
     und Uneindeutigkeit. Manuell zugewiesene Segmente bleiben unverändert.
     """
-    turns = sorted(turns)
+    index = TurnIndex(turns)
     results = []
     for seg in segments:
         words = seg.words or [{"w": seg.text, "s": seg.start_s, "e": seg.end_s}]
         labels: list[tuple[str | None, bool, bool]] = []
         for w in words:
             ws, we = float(w["s"]), max(float(w["e"]), float(w["s"]) + 0.01)
-            ov = _overlaps(ws, we, turns)
+            ov = index.overlaps(ws, we)
             dur = we - ws
             if not ov:
                 # nächster Sprecherabschnitt innerhalb 1 s → zugeordnet, aber uneindeutig
-                near = min(((min(abs(ts - we), abs(te - ws)), spk) for ts, te, spk in turns), default=None)
+                near = index.nearest(ws, we)
                 labels.append((near[1] if near and near[0] < 1.0 else None, False, True))
                 continue
             ranked = sorted(ov.items(), key=lambda kv: -kv[1])
@@ -231,8 +278,8 @@ def select_clips(
     candidates: list[tuple[float, dict[str, Any], dict[str, float], list[str], Source]] = []
     for source_id, items in by_source.items():
         src = db.get(Source, source_id)
-        if src is None or not src.analysis_path:
-            continue
+        if src is None or not src.analysis_path or not source_allows(src, "voice"):
+            continue  # Hörproben nur aus Stimmquellen mit bestätigten Rechten
         analysis = storage.resolve(src.analysis_path)
         for win in _candidate_windows(items):
             samples, sr = audio.read_wav(analysis, win["start"], win["end"])
@@ -244,7 +291,11 @@ def select_clips(
     for c in candidates:
         if len(chosen) >= max_clips:
             break
-        if any(not (c[1]["end"] <= o[1]["start"] or c[1]["start"] >= o[1]["end"]) for o in chosen):
+        # Überlappung nur innerhalb derselben Datei: Sekunde 30 in Buch A und B ist kein Konflikt
+        if any(
+            c[4].id == o[4].id and not (c[1]["end"] <= o[1]["start"] or c[1]["start"] >= o[1]["end"])
+            for o in chosen
+        ):
             continue
         if c[0] < 0.2 and len(chosen) >= 1:  # lieber weniger, dafür brauchbare Vorschläge
             continue
@@ -429,7 +480,15 @@ def merge_speakers(db: Session, target: Speaker, others: list[Speaker]) -> Speak
     return target
 
 
+SPLIT_WARNING = "Nach Aufteilung des Sprechers zugeordnet – Stimme und Text prüfen"
+
+
 def split_speaker(db: Session, speaker: Speaker, segment_ids: list[str], name: str | None) -> Speaker:
+    """Trennt Passagen ab und ordnet die zugehörigen Zeitabschnitte und Hörproben mit um.
+
+    Der Merkmalsvektor des neuen Sprechers ist unbekannt (bis zur nächsten Analyse leer), damit beide
+    Stimmen nicht weiter wie derselbe Sprecher verglichen werden. Betroffene Hörproben werden markiert.
+    """
     segs = db.scalars(
         select(Segment).where(Segment.id.in_(segment_ids), Segment.speaker_id == speaker.id)
     ).all()
@@ -438,23 +497,97 @@ def split_speaker(db: Session, speaker: Speaker, segment_ids: list[str], name: s
     count = len(db.scalars(select(Speaker.id).where(Speaker.project_id == speaker.project_id)).all())
     new = Speaker(
         project_id=speaker.project_id,
-        source_id=speaker.source_id,
+        source_id=segs[0].source_id,
         label=f"S{count + 1}",
         name=name or f"Sprecher {count + 1}",
         color=color_for(count),
         manual=True,
-        embedding=list(speaker.embedding or []),
+        embedding=[],
     )
     db.add(new)
     db.flush()
     moved = 0.0
+    ranges: dict[str, list[tuple[float, float]]] = defaultdict(list)
     for s in segs:
         s.speaker_id = new.id
         s.speaker_manual = True
         moved += s.end_s - s.start_s
+        ranges[s.source_id].append((s.start_s, s.end_s))
+
+    def inside(source_id: str, a: float, b: float) -> bool:
+        mid = (a + b) / 2
+        return any(x - 0.05 <= mid <= y + 0.05 for x, y in ranges.get(source_id, []))
+
+    def touches(source_id: str, a: float, b: float) -> bool:
+        return any(b > x and a < y for x, y in ranges.get(source_id, []))
+
+    for t in db.scalars(select(DiarizationTurn).where(DiarizationTurn.speaker_id == speaker.id)).all():
+        if inside(t.source_id, t.start_s, t.end_s):
+            t.speaker_id = new.id
+    for clip in db.scalars(select(SpeakerClip).where(SpeakerClip.speaker_id == speaker.id)).all():
+        if not touches(clip.source_id, clip.start_s, clip.end_s):
+            continue
+        if inside(clip.source_id, clip.start_s, clip.end_s):
+            clip.speaker_id = new.id
+        if SPLIT_WARNING not in (clip.warnings or []):
+            clip.warnings = [*(clip.warnings or []), SPLIT_WARNING]
     new.speech_seconds = round(moved, 2)
     speaker.speech_seconds = max(0.0, speaker.speech_seconds - moved)
     return new
+
+
+def reset_source_diarization(db: Session, src: Source) -> dict[str, int]:
+    """Entfernt die Erkennungsergebnisse genau einer Quelle vor einer erneuten Sprecheranalyse.
+
+    Projektweite Sprecher bleiben erhalten, solange sie außerhalb dieser Quelle verwendet werden
+    (zusammengeführte Segmente/Hörproben anderer Bücher, Rollen, Berechtigungen, Zusammenführungen).
+    Manuelle Zuordnungen auf solche Sprecher bleiben bestehen.
+    """
+    from ..models import VoiceConsent
+
+    old_ids = {x.id for x in db.scalars(select(Speaker).where(Speaker.source_id == src.id)).all()}
+    for clip in db.scalars(
+        select(SpeakerClip).where(SpeakerClip.source_id == src.id, SpeakerClip.manual.is_(False))
+    ).all():
+        if clip.favorite:
+            continue
+        storage.resolve(clip.path).unlink(missing_ok=True) if clip.path else None
+        db.delete(clip)
+    db.execute(delete(DiarizationTurn).where(DiarizationTurn.source_id == src.id))
+    db.flush()
+    keep: set[str] = set()
+    if old_ids:
+        used_elsewhere = set(
+            db.scalars(
+                select(Segment.speaker_id).where(Segment.speaker_id.in_(old_ids), Segment.source_id != src.id)
+            ).all()
+        )
+        used_elsewhere |= set(
+            db.scalars(select(SpeakerClip.speaker_id).where(SpeakerClip.speaker_id.in_(old_ids))).all()
+        )
+        used_elsewhere |= set(
+            db.scalars(select(Speaker.merged_into_id).where(Speaker.merged_into_id.in_(old_ids))).all()
+        )
+        used_elsewhere |= set(
+            db.scalars(select(VoiceConsent.speaker_id).where(VoiceConsent.speaker_id.in_(old_ids))).all()
+        )
+        for role in db.scalars(select(Role).where(Role.project_id == src.project_id)).all():
+            used_elsewhere |= set(role.speaker_ids or []) & old_ids
+        keep = {x for x in used_elsewhere if x}
+    for seg in db.scalars(select(Segment).where(Segment.source_id == src.id)).all():
+        if seg.speaker_manual and seg.speaker_id in keep:
+            continue  # manuelle Zuordnung zu einem weiterhin gültigen Sprecher bleibt
+        seg.speaker_id, seg.speaker_manual = None, False
+        seg.speaker_overlap, seg.speaker_ambiguous = False, False
+    removed = old_ids - keep
+    if removed:
+        db.execute(
+            delete(SpeakerMatch).where(
+                SpeakerMatch.speaker_a_id.in_(removed) | SpeakerMatch.speaker_b_id.in_(removed)
+            )
+        )
+        db.execute(delete(Speaker).where(Speaker.id.in_(removed)))
+    return {"removed": len(removed), "kept": len(keep)}
 
 
 def speaker_stats(db: Session, speaker_ids: list[str]) -> dict[str, dict[str, Any]]:

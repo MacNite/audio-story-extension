@@ -22,6 +22,7 @@ import { stepPath } from '../../project/steps'
 import { ToolPortal } from '../../project/ToolSlot'
 import { ConsentPanel } from './ConsentPanel'
 import { VoiceEditor } from './VoiceEditor'
+import { DELETE_LIMITS, describeDeletion, REFERENCE_DELETE_SCOPE } from './voiceLogic'
 
 const KIND_LABEL: Record<VoiceKind, string> = {
   design: 'Beschriebene Stimme',
@@ -305,12 +306,14 @@ function RoleVoiceCard({
         danger
         onConfirm={async () => {
           if (!voice) return
-          await voiceApi.remove(voice.id)
+          const r = await voiceApi.remove(voice.id)
           invalidate()
-          toast.info('Stimme gelöscht')
+          toast.info('Stimme gelöscht', describeDeletion(r))
         }}
       >
-        <p>Alle Versionen, Varianten, Referenzdaten und mit dieser Stimme erzeugten Sätze werden gelöscht. Rollen verlieren die Zuordnung.</p>
+        <p>Alle Versionen und Varianten dieser Stimme werden gelöscht. Rollen verlieren die Zuordnung.</p>
+        <p className="mt-2">{REFERENCE_DELETE_SCOPE}</p>
+        <p className="mt-2 text-sm text-muted">{DELETE_LIMITS}</p>
       </ConfirmDialog>
     </article>
   )

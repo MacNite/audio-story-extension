@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from fastapi import APIRouter, UploadFile
@@ -9,9 +10,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from .. import storage
-from ..errors import UserFacingError
+from ..config import get_settings
+from ..errors import Conflict, UserFacingError
 from ..jobs import request_control
-from ..models import ACTIVE_JOB_STATES, Job, Project, Source, utcnow
+from ..models import ACTIVE_JOB_STATES, Job, Project, Source, Upload, utcnow
 from ..services.steps import compute_steps
 from .deps import DB, AuthDep, get_project
 
@@ -134,11 +136,29 @@ async def upload_cover(project_id: str, file: UploadFile, _: AuthDep, db: DB) ->
 def delete_project(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
     """Löscht Projekt, Originale, Analysen, Hörproben, Stimmprofile, Synthesen und Exporte."""
     p = get_project(db, project_id)
+    # Erst löschen, wenn kein Worker mehr für das Projekt rechnet – sonst könnten Dateien nach dem Löschen
+    # zurückkehren. Wartende Aufträge werden sofort beendet, laufende erhalten die Abbruchanforderung.
+    cutoff = utcnow() - timedelta(seconds=get_settings().job_stale_seconds)
+    busy = 0
     for job in db.scalars(select(Job).where(Job.project_id == p.id, Job.status.in_(ACTIVE_JOB_STATES))).all():
         request_control(db, job, "cancel")
+        db.refresh(job)
+        if job.status in ACTIVE_JOB_STATES and job.heartbeat_at is not None and job.heartbeat_at > cutoff:
+            busy += 1
+    if busy:
+        db.commit()  # Abbruchanforderungen bestätigen
+        raise Conflict(
+            f"{busy} laufende Aufträge werden gerade beendet.",
+            "In einigen Sekunden erneut löschen – gelöscht wird erst, wenn kein Auftrag mehr rechnet.",
+        )
     pdir = storage.project_dir(p.id)
     size = storage.dir_size(pdir)
+    upload_ids = list(db.scalars(select(Upload.id).where(Upload.project_id == p.id)).all())
     db.delete(p)
-    db.flush()
+    db.commit()
     storage.remove_tree(pdir)
+    # Teildateien offener Uploads liegen außerhalb des Projektordners
+    for uid in upload_ids:
+        if uid.isalnum():
+            (storage.uploads_dir() / f"{uid}.part").unlink(missing_ok=True)
     return {"deleted": True, "bytes_freed": size}

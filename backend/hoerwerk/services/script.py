@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any
 
@@ -35,8 +37,12 @@ def word_count(text: str) -> int:
     return len(re.findall(r"\w+", spoken_text(text)))
 
 
-def get_version(db: Session, version_id: str) -> ScriptVersion:
-    v = db.get(ScriptVersion, version_id)
+def get_version(db: Session, version_id: str, lock: bool = False) -> ScriptVersion:
+    """Lädt eine Fassung; ``lock`` sperrt die Zeile bis zum Commit (Freigabe vs. späte Schreibvorgänge)."""
+    if lock:
+        v = db.get(ScriptVersion, version_id, with_for_update=True, populate_existing=True)
+    else:
+        v = db.get(ScriptVersion, version_id)
     if v is None:
         raise NotFound("Skriptversion")
     return v
@@ -145,11 +151,147 @@ def add_block(
 
 
 def renumber(db: Session, chapter_id: str) -> None:
-    rows = db.scalars(
-        select(ScriptBlock).where(ScriptBlock.chapter_id == chapter_id).order_by(ScriptBlock.position)
-    ).all()
+    set_order(ordered_blocks(db, chapter_id))
+
+
+def ordered_blocks(db: Session, chapter_id: str) -> list[ScriptBlock]:
+    return list(
+        db.scalars(
+            select(ScriptBlock)
+            .where(ScriptBlock.chapter_id == chapter_id)
+            .order_by(ScriptBlock.position, ScriptBlock.id)
+        ).all()
+    )
+
+
+def set_order(rows: list[ScriptBlock]) -> None:
+    """Schreibt die gewünschte Reihenfolge fest (statt sie über Zwischenpositionen zu erraten)."""
     for i, b in enumerate(rows):
         b.position = (i + 1) * 10
+
+
+def replace_scene(
+    db: Session, chapter_id: str, scene_id: str, new_rows: list[ScriptBlock]
+) -> list[ScriptBlock]:
+    """Ersetzt eine Szene als zusammenhängenden Abschnitt und liefert die neue Kapitelreihenfolge.
+
+    Die Neufassung steht dort, wo die Szene bisher begann. Manuell geschützte Blöcke der Szene bleiben
+    erhalten und behalten ihre relative Lage innerhalb der Szene (proportional zur neuen Länge).
+    Nicht geschützte alte Blöcke sind im Ergebnis nicht enthalten – der Aufrufer löscht sie.
+    """
+    rows = ordered_blocks(db, chapter_id)  # vor dem Hinzufügen der neuen Blöcke abfragen
+    for r in new_rows:
+        db.add(r)
+    old_scene = [b for b in rows if b.scene_id == scene_id]
+    first = next((i for i, b in enumerate(rows) if b.scene_id == scene_id), len(rows))
+    n_old = max(1, len(old_scene))
+    # Zielindex je geschütztem Block innerhalb der Neufassung (relative Lage bleibt erhalten)
+    pinned = [(round(rel / n_old * len(new_rows)), b) for rel, b in enumerate(old_scene) if b.manual]
+    merged: list[ScriptBlock] = []
+    k = 0
+    for j, nb in enumerate(new_rows):
+        while k < len(pinned) and pinned[k][0] <= j:
+            merged.append(pinned[k][1])
+            k += 1
+        merged.append(nb)
+    merged += [b for _, b in pinned[k:]]
+    before = [b for b in rows[:first] if b.scene_id != scene_id]
+    after = [b for b in rows[first:] if b.scene_id != scene_id]
+    return before + merged + after
+
+
+def scene_signature(bl: list[ScriptBlock]) -> str:
+    """Fingerabdruck einer Szene, um Bearbeitungen während einer Neufassung zu erkennen."""
+    data = [
+        (
+            b.id,
+            b.chapter_id,
+            b.position,
+            b.text,
+            b.direction,
+            b.role_id,
+            b.voice_id,
+            b.pause_ms,
+            b.sfx,
+            b.music,
+            b.manual,
+        )
+        for b in sorted(bl, key=lambda x: (x.chapter_id, x.position, x.id))
+    ]
+    return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def fixed_block_for_prompt(b: ScriptBlock, roles: dict[str, str]) -> dict[str, Any]:
+    return {
+        "role": roles.get(b.role_id or "", ""),
+        "text": b.text,
+        "direction": b.direction,
+        "pause_ms": b.pause_ms,
+        "ton": bool(b.sfx or b.music),
+    }
+
+
+def scene_order(outline: dict[str, Any]) -> list[str]:
+    return [sc["id"] for ch in outline.get("chapters", []) for sc in ch.get("scenes", [])]
+
+
+def summary_before(outline: dict[str, Any], scene_id: str, limit: int = 2500) -> str:
+    """Vorgeschichte für eine Szene: Zusammenfassungen aller Szenen davor (in Planreihenfolge).
+
+    Wird bei jeder Verwendung neu gebildet – eine Neufassung von Szene 2 wirkt sich daher sofort auf die
+    Vorgeschichte von Szene 3 aus und Szene 2 sieht nie ihre eigene (verworfene) Zusammenfassung.
+    """
+    order = scene_order(outline)
+    if scene_id not in order:
+        return ""
+    idx = order.index(scene_id)
+    per_scene = outline.get("scene_summaries")
+    if per_scene is None:
+        # Altbestand: fortgeschriebene Zusammenfassung NACH der vorherigen Szene
+        legacy = outline.get("running_summary") or {}
+        return str(legacy.get(order[idx - 1], "")) if idx > 0 else ""
+    parts = [str(per_scene[sid]) for sid in order[:idx] if per_scene.get(sid)]
+    return " ".join(parts).strip()[-limit:]
+
+
+def store_scene_summary(v: ScriptVersion, scene_id: str, summary: str) -> None:
+    outline = dict(v.outline or {})
+    per_scene = dict(outline.get("scene_summaries") or {})
+    per_scene[scene_id] = summary
+    outline["scene_summaries"] = per_scene
+    v.outline = outline
+
+
+def dedupe_scene_ids(outline: dict[str, Any], used: set[str]) -> int:
+    """Benennt Szenenkennungen um, die schon für vorhandenen Text stehen (sonst würden sie übersprungen)."""
+    seen = set(used)
+    renamed = 0
+    for ch in outline.get("chapters", []):
+        for sc in ch.get("scenes", []):
+            sid = str(sc.get("id") or "s")
+            if sid in seen:
+                k = 2
+                while f"{sid[:34]}-n{k}" in seen:
+                    k += 1
+                sc["id"] = f"{sid[:34]}-n{k}"
+                renamed += 1
+            seen.add(sc["id"])
+    return renamed
+
+
+SERVER_OUTLINE_KEYS = ("running_summary", "scene_summaries", "chapter_ids", "removed_blocks")
+
+
+def note_removed_block(v: ScriptVersion, b: ScriptBlock) -> None:
+    """Merkt sich bewusst gelöschten Modelltext, damit eine Neufassung ihn nicht wieder einfügt."""
+    if not b.scene_id or not (b.text or "").strip() or b.origin != "llm":
+        return
+    outline = dict(v.outline or {})
+    removed = dict(outline.get("removed_blocks") or {})
+    items = [*removed.get(b.scene_id, []), b.text[:400]][-10:]
+    removed[b.scene_id] = items
+    outline["removed_blocks"] = removed
+    v.outline = outline
 
 
 def fork(db: Session, source: ScriptVersion, note: str = "") -> ScriptVersion:
@@ -321,6 +463,7 @@ def import_transcripts(db: Session, v: ScriptVersion) -> dict[str, int]:
             Source.project_id == v.project_id,
             Source.use_text.is_(True),
             Source.transcript_status == "approved",
+            Source.rights_confirmed_at.is_not(None),
         )
         .order_by(Source.sort_order)
     ).all()
@@ -388,6 +531,7 @@ def stats(db: Session, v: ScriptVersion, cps_by_voice: dict[str, float] | None =
     words = 0
     seconds = 0.0
     missing: dict[str, int] = {}
+    missing_roles: dict[str, dict[str, Any]] = {}
     per_chapter: dict[str, dict[str, Any]] = {}
     for b in blocks(db, v.id):
         wc = word_count(b.text)
@@ -405,10 +549,14 @@ def stats(db: Session, v: ScriptVersion, cps_by_voice: dict[str, float] | None =
         if txt and (vid is None or vid not in voices or voices[vid].current_version_id is None):
             key = roles[b.role_id].name if b.role_id in roles else "Ohne Rolle"
             missing[key] = missing.get(key, 0) + 1
+            rid = b.role_id if b.role_id in roles else ""
+            entry = missing_roles.setdefault(rid, {"role_id": rid or None, "name": key, "blocks": 0})
+            entry["blocks"] += 1
     return {
         "words": words,
         "seconds": round(seconds, 1),
         "missing_casting": missing,
+        "missing_casting_roles": list(missing_roles.values()),
         "per_chapter": per_chapter,
         "estimate_basis": "gemessen" if cps_by_voice else "150 Wörter/Minute",
     }
@@ -435,46 +583,170 @@ def block_to_dict(b: ScriptBlock) -> dict[str, Any]:
     }
 
 
+def _lis_keep(seq: list[int]) -> set[int]:
+    """Indizes einer längsten aufsteigenden Teilfolge – alles andere gilt als umsortiert."""
+    import bisect
+
+    tails: list[int] = []
+    tails_idx: list[int] = []
+    prev = [-1] * len(seq)
+    for i, x in enumerate(seq):
+        k = bisect.bisect_left(tails, x)
+        if k == len(tails):
+            tails.append(x)
+            tails_idx.append(i)
+        else:
+            tails[k] = x
+            tails_idx[k] = i
+        prev[i] = tails_idx[k - 1] if k > 0 else -1
+    keep: set[int] = set()
+    j = tails_idx[-1] if tails_idx else -1
+    while j >= 0:
+        keep.add(j)
+        j = prev[j]
+    return keep
+
+
 def diff(db: Session, a: ScriptVersion, b: ScriptVersion) -> list[dict[str, Any]]:
-    ba = {x.stable_id: x for x in blocks(db, a.id)}
-    bb = {x.stable_id: x for x in blocks(db, b.id)}
-    out = []
+    """Vergleich zweier Fassungen über stabile IDs.
+
+    Neben Textfeldern werden Kapitelwechsel („chapter“), geänderte Reihenfolge („order“) sowie
+    hinzugefügte, entfernte, umbenannte und verschobene Kapitel gemeldet.
+    """
+    cha = {c.id: c for c in chapters(db, a.id)}
+    chb = {c.id: c for c in chapters(db, b.id)}
+    ca_by_sid = {c.stable_id: c for c in cha.values()}
+    cb_by_sid = {c.stable_id: c for c in chb.values()}
+    out: list[dict[str, Any]] = []
+    # Kapitel
+    common_ch = [sid for sid in sorted(cb_by_sid, key=lambda s: cb_by_sid[s].idx) if sid in ca_by_sid]
+    ch_keep = _lis_keep([ca_by_sid[sid].idx for sid in common_ch])
+    for i, sid in enumerate(common_ch):
+        ca, cb = ca_by_sid[sid], cb_by_sid[sid]
+        fields = []
+        if ca.title != cb.title:
+            fields.append("title")
+        if i not in ch_keep:
+            fields.append("order")
+        if fields:
+            out.append(
+                {
+                    "kind": "chapter",
+                    "stable_id": sid,
+                    "change": "changed",
+                    "fields": fields,
+                    "old_title": ca.title,
+                    "new_title": cb.title,
+                }
+            )
+    for sid, cb in cb_by_sid.items():
+        if sid not in ca_by_sid:
+            out.append({"kind": "chapter", "stable_id": sid, "change": "added", "new_title": cb.title})
+    for sid, ca in ca_by_sid.items():
+        if sid not in cb_by_sid:
+            out.append({"kind": "chapter", "stable_id": sid, "change": "removed", "old_title": ca.title})
+    # Blöcke
+    la, lb = blocks(db, a.id), blocks(db, b.id)
+    ba = {x.stable_id: x for x in la}
+    bb = {x.stable_id: x for x in lb}
+    rank_a = {x.stable_id: i for i, x in enumerate(la)}
+    common = [x.stable_id for x in lb if x.stable_id in ba]
+    order_keep = _lis_keep([rank_a[sid] for sid in common])
+    reordered = {sid for i, sid in enumerate(common) if i not in order_keep}
     for sid, xb in bb.items():
         xa = ba.get(sid)
         if xa is None:
-            out.append({"stable_id": sid, "change": "added", "new": block_to_dict(xb)})
+            out.append({"kind": "block", "stable_id": sid, "change": "added", "new": block_to_dict(xb)})
             continue
         fields = [
             f
             for f in ("text", "direction", "role_id", "voice_id", "pause_ms", "sfx", "music")
             if getattr(xa, f) != getattr(xb, f)
         ]
+        ch_a, ch_b = cha.get(xa.chapter_id), chb.get(xb.chapter_id)
+        if (ch_a.stable_id if ch_a else None) != (ch_b.stable_id if ch_b else None):
+            fields.append("chapter")
+        elif sid in reordered:
+            fields.append("order")
         if fields:
             out.append(
                 {
+                    "kind": "block",
                     "stable_id": sid,
                     "change": "changed",
                     "fields": fields,
                     "old": block_to_dict(xa),
                     "new": block_to_dict(xb),
+                    "old_chapter": ch_a.title if ch_a else "",
+                    "new_chapter": ch_b.title if ch_b else "",
                 }
             )
     for sid, xa in ba.items():
         if sid not in bb:
-            out.append({"stable_id": sid, "change": "removed", "old": block_to_dict(xa)})
+            out.append({"kind": "block", "stable_id": sid, "change": "removed", "old": block_to_dict(xa)})
+    return out
+
+
+def approval_problems(db: Session, v: ScriptVersion) -> list[dict[str, Any]]:
+    """Gründe gegen eine Freigabe – dieselbe Liste nutzt die Oberfläche (eine Quelle der Wahrheit).
+
+    Jeder Eintrag: ``reason`` (no_text|empty_block|bracket_direction|missing_casting), ``message`` und je
+    nach Grund ``block_id``, ``role_id``, ``role_name`` und ``blocks`` (Anzahl).
+    """
+    bl = blocks(db, v.id)
+    out: list[dict[str, Any]] = []
+    if not any(spoken_text(b.text) for b in bl):
+        out.append({"reason": "no_text", "message": "Die Fassung enthält noch keinen gesprochenen Text."})
+    for b in bl:
+        if BRACKET_RE.search(b.text or ""):
+            out.append(
+                {
+                    "reason": "bracket_direction",
+                    "block_id": b.id,
+                    "message": "Regie in Klammern im gesprochenen Text – bitte ins Regiefeld verschieben.",
+                }
+            )
+        elif not spoken_text(b.text) and not (b.sfx or b.music or b.pause_ms):
+            out.append(
+                {"reason": "empty_block", "block_id": b.id, "message": "Block ohne gesprochenen Text."}
+            )
+    for m in stats(db, v)["missing_casting_roles"]:
+        out.append(
+            {
+                "reason": "missing_casting",
+                "role_id": m["role_id"],
+                "role_name": m["name"],
+                "blocks": m["blocks"],
+                "message": f"Ohne bestätigte Stimme: {m['name']} ({m['blocks']})",
+            }
+        )
     return out
 
 
 def approve(db: Session, v: ScriptVersion) -> ScriptVersion:
+    v = get_version(db, v.id, lock=True)  # serialisiert mit späten Schreibvorgängen der Text-KI
     ensure_editable(v)
-    st = stats(db, v)
-    bl = blocks(db, v.id)
-    if not any(spoken_text(b.text) for b in bl):
-        raise UserFacingError("Das Skript enthält keinen gesprochenen Text.")
-    if st["missing_casting"]:
-        names = ", ".join(f"{k} ({n})" for k, n in st["missing_casting"].items())
+    problems = approval_problems(db, v)
+    if problems:
+        counts: dict[str, int] = {}
+        for p in problems:
+            counts[p["reason"]] = counts.get(p["reason"], 0) + 1
+        parts = []
+        if "no_text" in counts:
+            parts.append("kein gesprochener Text")
+        if counts.get("empty_block"):
+            parts.append(f"{counts['empty_block']} leere Blöcke")
+        if counts.get("bracket_direction"):
+            parts.append(f"{counts['bracket_direction']} Blöcke mit Klammerregie")
+        missing = [p for p in problems if p["reason"] == "missing_casting"]
+        if missing:
+            parts.append(
+                "fehlende Besetzung: " + ", ".join(f"{p['role_name']} ({p['blocks']})" for p in missing)
+            )
         raise UserFacingError(
-            f"Fehlende Besetzung: {names}.", "Weise in Schritt 4 jeder Rolle eine bestätigte Stimme zu."
+            "Freigabe nicht möglich: " + "; ".join(parts) + ".",
+            "Behebe die markierten Punkte im Skript und weise in Schritt 4 jeder Rolle eine "
+            "bestätigte Stimme zu.",
         )
     v.status = "approved"
     v.approved_at = utcnow()

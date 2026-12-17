@@ -1,5 +1,6 @@
 import { useMutation } from '@tanstack/react-query'
 import { useState } from 'react'
+import { rememberCsrf } from '../../api/client'
 import { authApi } from '../../api/endpoints'
 import { Button } from '../../components/ui/Button'
 import { Dialog } from '../../components/ui/Dialog'
@@ -14,8 +15,10 @@ export function ChangePasswordDialog({ open, onOpenChange }: { open: boolean; on
   const toast = useToast()
   const m = useMutation({
     mutationFn: () => authApi.changePassword(current, next),
-    onSuccess: () => {
-      toast.success('Passwort geändert')
+    onSuccess: (res) => {
+      // Die Sitzung wurde neu ausgestellt: neue CSRF-Kennung übernehmen
+      rememberCsrf(res.csrf_token)
+      toast.success('Passwort geändert', 'Alle anderen Geräte wurden abgemeldet.')
       setCurrent('')
       setNext('')
       setRepeat('')
@@ -42,6 +45,7 @@ export function ChangePasswordDialog({ open, onOpenChange }: { open: boolean; on
       }
     >
       <div className="space-y-3">
+        <p className="text-sm text-muted">Nach dem Speichern werden alle anderen angemeldeten Geräte abgemeldet. Dieses Gerät bleibt angemeldet.</p>
         <Field label="Aktuelles Passwort">
           {({ id }) => <Input id={id} type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />}
         </Field>

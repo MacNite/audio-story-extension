@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from .. import audio, jobs, storage
-from ..errors import NotFound, UserFacingError
+from ..errors import Conflict, NotFound, UserFacingError
 from ..models import Asset, Role, ScriptBlock, ScriptChapter, ScriptVersion, SeriesBible, utcnow
 from ..serializers import job_to_dict
 from ..services import script as ss
@@ -112,6 +112,8 @@ def version_detail(db: Any, v: ScriptVersion) -> dict[str, Any]:
         ],
         "blocks": [ss.block_to_dict(b) for b in bl],
         "stats": ss.stats(db, v, _cps_by_voice(db, v.project_id)),
+        # dieselbe Prüfung wie bei der Freigabe – die Oberfläche zeigt genau diese Liste
+        "approval_problems": ss.approval_problems(db, v) if v.status == "draft" else [],
     }
 
 
@@ -243,11 +245,17 @@ class OutlineIn(BaseModel):
 def put_outline(version_id: str, body: OutlineIn, _: AuthDep, db: DB) -> dict[str, Any]:
     from ..services.writing import Outline
 
-    v = ss.get_version(db, version_id)
+    v = ss.get_version(db, version_id, lock=True)
     ss.ensure_editable(v)
-    clean = {k: val for k, val in body.outline.items() if k != "running_summary"}
-    Outline.model_validate(clean)
-    v.outline = {**clean, "running_summary": (v.outline or {}).get("running_summary", {})}
+    # serverseitig geführte Schlüssel (Zusammenfassungen, Kapitelzuordnung) nicht vom Client übernehmen
+    clean = {k: val for k, val in body.outline.items() if k not in ss.SERVER_OUTLINE_KEYS}
+    parsed = Outline.model_validate(clean)
+    ids = [sc.id for ch in parsed.chapters for sc in ch.scenes]
+    if len(ids) != len(set(ids)):
+        raise UserFacingError("Jede Szene braucht eine eindeutige Kennung.", "Doppelte Szenen-ID umbenennen.")
+    keep = {k: (v.outline or {}).get(k) for k in ss.SERVER_OUTLINE_KEYS if k in (v.outline or {})}
+    v.outline = {**clean, **keep}
+    v.updated_at = utcnow()
     return {"ok": True}
 
 
@@ -330,7 +338,7 @@ def _chapter(db: Any, cid: str) -> tuple[ScriptChapter, ScriptVersion]:
     c = db.get(ScriptChapter, cid)
     if c is None:
         raise NotFound("Kapitel")
-    v = ss.get_version(db, c.version_id)
+    v = ss.get_version(db, c.version_id, lock=True)
     ss.ensure_editable(v)
     return c, v
 
@@ -378,9 +386,36 @@ def _block(db: Any, bid: str) -> tuple[ScriptBlock, ScriptVersion]:
     b = db.get(ScriptBlock, bid)
     if b is None:
         raise NotFound("Textblock")
-    v = ss.get_version(db, b.version_id)
+    v = ss.get_version(db, b.version_id, lock=True)  # Bearbeitung und Freigabe nacheinander
     ss.ensure_editable(v)
     return b, v
+
+
+def _check_refs(db: Any, project_id: str, role_id: str | None, voice_id: str | None) -> None:
+    """Rollen und Stimmen müssen zum Projekt der Fassung gehören."""
+    from ..models import VoiceProfile
+
+    if role_id:
+        r = db.get(Role, role_id)
+        if r is None or r.project_id != project_id:
+            raise UserFacingError("Rolle nicht gefunden.")
+    if voice_id:
+        vp = db.get(VoiceProfile, voice_id)
+        if vp is None or vp.project_id != project_id:
+            raise UserFacingError("Stimme nicht gefunden.")
+
+
+EDITORIAL_FIELDS = (
+    "text",
+    "direction",
+    "role_id",
+    "voice_id",
+    "clear_voice",
+    "pause_ms",
+    "sfx",
+    "music",
+    "clear_music",
+)
 
 
 def _validate_media(
@@ -396,11 +431,12 @@ def _validate_media(
 
 @router.post("/script-versions/{version_id}/blocks")
 def add_block(version_id: str, body: BlockIn, _: AuthDep, db: DB) -> dict[str, Any]:
-    v = ss.get_version(db, version_id)
+    v = ss.get_version(db, version_id, lock=True)
     ss.ensure_editable(v)
     ch = db.get(ScriptChapter, body.chapter_id)
     if ch is None or ch.version_id != v.id:
         raise NotFound("Kapitel")
+    _check_refs(db, v.project_id, body.role_id, body.voice_id)
     pos = None
     if body.after_block_id:
         after = db.get(ScriptBlock, body.after_block_id)
@@ -426,9 +462,8 @@ def patch_block(block_id: str, body: BlockPatch, _: AuthDep, db: DB) -> dict[str
     b, v = _block(db, block_id)
     data = body.model_dump(exclude_unset=True)
     _validate_media(db, v.project_id, data.get("sfx"), data.get("music"))
+    _check_refs(db, v.project_id, data.get("role_id"), data.get("voice_id"))
     if data.get("role_id"):
-        if db.get(Role, data["role_id"]) is None:
-            raise UserFacingError("Rolle nicht gefunden.")
         b.role_id = data["role_id"]
     if data.get("clear_voice"):
         b.voice_id = None
@@ -439,16 +474,20 @@ def patch_block(block_id: str, body: BlockPatch, _: AuthDep, db: DB) -> dict[str
             setattr(b, k, data[k])
     if data.get("clear_music"):
         b.music = None
-    if any(k in data for k in ("text", "direction", "role_id", "voice_id")):
-        b.manual = True  # manuelle Korrekturen sind vor Neuschreiben geschützt
+    if any(data.get(k) not in (None, False) for k in EDITORIAL_FIELDS):
+        # jede redaktionelle Entscheidung (auch Pause, Ton, Musik, entfernte Stimme) ist vor dem
+        # Neuschreiben der Szene geschützt
+        b.manual = True
     v.updated_at = utcnow()
     return ss.block_to_dict(b)
 
 
 @router.delete("/blocks/{block_id}")
 def delete_block(block_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
-    b, _v = _block(db, block_id)
+    b, v = _block(db, block_id)
+    ss.note_removed_block(v, b)  # bewusst entfernter Modelltext kommt beim Neuschreiben nicht wieder
     db.delete(b)
+    v.updated_at = utcnow()
     return {"ok": True}
 
 
@@ -476,6 +515,7 @@ def move_block(version_id: str, body: MoveIn, _: AuthDep, db: DB) -> dict[str, b
     ]
     siblings.insert(min(body.index, len(siblings)), b)
     b.chapter_id = target.id
+    b.manual = True  # verschobene Blöcke bleiben beim Neuschreiben an ihrer Stelle
     for i, x in enumerate(siblings):
         x.position = (i + 1) * 10
     if old_chapter != target.id:
@@ -558,6 +598,22 @@ def delete_asset(asset_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
     a = db.get(Asset, asset_id)
     if a is None:
         raise NotFound("Datei")
+    # Verwendete Töne nicht still verschwinden lassen: erst ersetzen oder bewusst aus den Blöcken entfernen
+    used: dict[int, int] = {}
+    for b, number in db.execute(
+        select(ScriptBlock, ScriptVersion.number)
+        .join(ScriptVersion, ScriptVersion.id == ScriptBlock.version_id)
+        .where(ScriptVersion.project_id == a.project_id)
+    ).all():
+        if (b.music or {}).get("asset_id") == a.id or any(ev.get("asset_id") == a.id for ev in b.sfx or []):
+            used[number] = used.get(number, 0) + 1
+    if used:
+        where = ", ".join(f"Version {n} ({k} Blöcke)" for n, k in sorted(used.items()))
+        raise Conflict(
+            f"„{a.name}“ wird noch verwendet: {where}.",
+            "Entferne oder ersetze den Ton zuerst in den Blöcken. Freigegebene Versionen behalten ihn; "
+            "lösche dafür zuerst die betroffenen Fassungen oder behalte die Datei.",
+        )
     storage.resolve(a.path).unlink(missing_ok=True)
     db.delete(a)
     os.sync()

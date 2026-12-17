@@ -141,6 +141,10 @@ export interface UploadInfo {
   status: 'open' | 'complete' | 'aborted'
   source_id: string | null
   chunk_size: number
+  /** Nur beim Abruf eines offenen Uploads: CRC-32 über Anfang/Ende der empfangenen Bytes (je probe_bytes) */
+  probe_bytes?: number
+  head_crc32?: number
+  tail_crc32?: number
 }
 
 export interface Peaks {
@@ -469,10 +473,28 @@ export interface ScriptBlock {
   has_bracket_direction: boolean
 }
 
+export interface MissingCastingRole {
+  role_id: string | null
+  name: string
+  blocks: number
+}
+
+export interface ApprovalProblem {
+  reason: 'no_text' | 'empty_block' | 'bracket_direction' | 'missing_casting' | string
+  message: string
+  block_id?: string
+  role_id?: string | null
+  role_name?: string
+  blocks?: number
+}
+
 export interface ScriptStats {
   words: number
   seconds: number
+  /** Rollenname → Anzahl Blöcke ohne bestätigte Stimme */
   missing_casting: Record<string, number>
+  /** Dieselbe Angabe je Rolle mit ID (neuere Server) */
+  missing_casting_roles?: MissingCastingRole[]
   per_chapter: Record<string, { words: number; seconds: number; blocks: number }>
   estimate_basis: string
 }
@@ -484,6 +506,8 @@ export interface ScriptVersionDetail extends ScriptVersionSummary {
   chapters: ScriptChapter[]
   blocks: ScriptBlock[]
   stats: ScriptStats
+  /** Gründe gegen eine Freigabe laut Server (Stand der letzten Abfrage) */
+  approval_problems?: ApprovalProblem[]
 }
 
 export interface TemplateSettings {
@@ -498,11 +522,17 @@ export interface TemplateSettings {
 }
 
 export interface DiffEntry {
+  /** `chapter`: Kapitel hinzugefügt/entfernt/umbenannt/verschoben; fehlt bei älteren Servern (= Block) */
+  kind?: 'block' | 'chapter'
   stable_id: string
   change: 'added' | 'changed' | 'removed'
   fields?: string[]
   old?: ScriptBlock
   new?: ScriptBlock
+  old_title?: string
+  new_title?: string
+  old_chapter?: string
+  new_chapter?: string
 }
 
 export interface Asset {
@@ -684,7 +714,7 @@ export interface SetupOverview {
     options: { model: string; label: string; approx_bytes: number }[]
   }
   tts_engines: TtsEngine[]
-  piper_voices: { id: string; label: string }[]
+  piper_voices: { id: string; label: string; installed?: boolean }[]
   prerequisites: { what: string; fix: string }[]
   ready: boolean
 }
@@ -699,4 +729,13 @@ export interface LiveEvent<T = unknown> {
   type: string
   project_id: string | null
   data: T
+}
+
+/** Ergebnis beim Löschen von Referenzdaten bzw. einer Stimme */
+export interface ReferenceDeleteResult {
+  files_deleted: number
+  renders_deleted: number
+  /** Produktionen, deren fertige Exporte diese Stimme noch enthalten (werden nicht automatisch gelöscht) */
+  productions_affected?: { production_id: string; kind: string; exports: number }[]
+  backup_note?: string
 }

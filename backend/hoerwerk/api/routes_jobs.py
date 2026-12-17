@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from .. import jobs
-from ..errors import NotFound
+from ..errors import Conflict, NotFound
 from ..events import STREAM
 from ..models import ACTIVE_JOB_STATES, Job
 from ..redis_client import get_async_redis
@@ -65,8 +65,40 @@ def retry_job(job_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
         raise NotFound("Auftrag")
     if j.status in ACTIVE_JOB_STATES:
         return job_to_dict(j)
+    if j.status not in ("failed", "cancelled"):
+        # Ein erfolgreicher Auftrag wird nicht „wiederholt“: z. B. würde eine erneute Transkription
+        # Korrekturen und die Freigabe ersetzen. Neu berechnen nur bewusst über den jeweiligen Schritt.
+        raise Conflict(
+            "Nur fehlgeschlagene oder abgebrochene Aufträge können wiederholt werden.",
+            "Starte den Schritt bei Bedarf bewusst neu (z. B. „Neu transkribieren“).",
+        )
+    if j.kind == "preview" and not (j.params or {}).get("production_id"):
+        raise Conflict(
+            "Diese Vorschau kann nicht wiederholt werden.", "Starte im Schritt 6 eine neue Vorschau."
+        )
+    if j.kind in ("production", "preview"):
+        # Auftrag und Produktionsdatensatz gemeinsam verknüpfen (Art bleibt erhalten)
+        from ..models import Production
+
+        p = db.get(Production, (j.params or {}).get("production_id"))
+        if p is None:
+            raise NotFound("Produktion")
+
+        def link(job: Job) -> None:
+            p.job_id = job.id
+            p.status = "queued"
+
+        new = jobs.create_job(
+            db,
+            j.kind,
+            j.project_id,
+            jobs.user_params(j),
+            dedupe=j.dedupe_key.split(":", 2)[2] or None,
+            on_created=link,
+        )
+        return job_to_dict(new)
     new = jobs.create_job(
-        db, j.kind, j.project_id, dict(j.params or {}), dedupe=j.dedupe_key.split(":", 2)[2] or None
+        db, j.kind, j.project_id, jobs.user_params(j), dedupe=j.dedupe_key.split(":", 2)[2] or None
     )
     return job_to_dict(new)
 

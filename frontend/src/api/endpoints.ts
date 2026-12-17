@@ -1,5 +1,6 @@
 import { api, postForm, request } from './client'
 import type {
+  ReferenceDeleteResult,
   Asset,
   Bible,
   BibleContent,
@@ -51,7 +52,7 @@ export const authApi = {
     api.post<Me>('/api/auth/login', { username, password }, { skipAuthRedirect: true }),
   logout: () => api.post<{ ok: boolean }>('/api/auth/logout', {}, { skipAuthRedirect: true }),
   changePassword: (current: string, next: string) =>
-    api.post<{ ok: boolean }>('/api/auth/password', { current, new: next }),
+    api.post<{ ok: boolean; csrf_token: string; other_sessions_ended?: boolean }>('/api/auth/password', { current, new: next }),
 }
 
 export const systemApi = {
@@ -184,7 +185,7 @@ export const voiceApi = {
   create: (pid: string, body: { name: string; kind: 'design' | 'standard' | 'reference'; role_id?: string | null }) =>
     api.post<Voice>(`/api/projects/${enc(pid)}/voices`, body),
   patch: (id: string, name: string) => api.patch<Voice>(`/api/voices/${enc(id)}`, { name }),
-  remove: (id: string) => api.delete<{ ok: boolean }>(`/api/voices/${enc(id)}`),
+  remove: (id: string) => api.delete<{ ok: boolean } & ReferenceDeleteResult>(`/api/voices/${enc(id)}`),
   design: (id: string, body: { instruct: string; text: string; count: number; params?: Record<string, number> }) =>
     api.post<Job>(`/api/voices/${enc(id)}/design`, body),
   selectCandidate: (voiceId: string, candidateId: string) =>
@@ -193,7 +194,7 @@ export const voiceApi = {
     api.post<Consent>(`/api/voices/${enc(id)}/consent`, body),
   revoke: (id: string) => api.post<{ revoked: number; voice: Voice }>(`/api/voices/${enc(id)}/consent/revoke`, {}),
   deleteReference: (id: string) =>
-    api.post<{ files_deleted: number; renders_deleted: number }>(`/api/voices/${enc(id)}/reference/delete`, {}),
+    api.post<ReferenceDeleteResult>(`/api/voices/${enc(id)}/reference/delete`, {}),
   createVersion: (
     id: string,
     body: { clip_id?: string; standard_voice?: string; ref_text?: string; params?: Record<string, number>; from_version_id?: string },

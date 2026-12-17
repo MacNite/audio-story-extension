@@ -36,3 +36,7 @@ class JobPaused(Exception):
 
 class JobCancelled(Exception):
     pass
+
+
+class JobSuperseded(Exception):
+    """Der Versuch ist nicht mehr der aktuelle (Sperre verloren, neu eingeplant oder beendet)."""

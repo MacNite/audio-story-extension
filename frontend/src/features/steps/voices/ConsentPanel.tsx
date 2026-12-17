@@ -12,6 +12,7 @@ import { ErrorBox, Notice } from '../../../components/ui/ErrorBox'
 import { Checkbox, Field, Input, Select } from '../../../components/ui/Field'
 import { useToast } from '../../../components/ui/Toast'
 import { formatDateTime } from '../../../lib/format'
+import { DELETE_LIMITS, describeDeletion, REFERENCE_DELETE_SCOPE } from './voiceLogic'
 
 /** Dialog zur Berechtigung: exakter Text vom Server, Umfang, ausdrückliche Bestätigung oder Ablehnung. */
 export function ConsentDialog({
@@ -39,14 +40,13 @@ export function ConsentDialog({
   const [scope, setScope] = useState(`Privates Hörspielprojekt „${projectTitle}“, nicht öffentlich`)
   const [speakerId, setSpeakerId] = useState(speakers[0]?.id ?? '')
   const [agree, setAgree] = useState(false)
-  const speaker = speakers.find((s) => s.id === speakerId)
   const give = useMutation({
     mutationFn: () =>
       voiceApi.consent(voice.id, {
         statement,
         scope: scope.trim(),
         speaker_id: speakerId || null,
-        source_ids: speaker ? [speaker.source_id] : [],
+        // Quellen leitet der Server aus dem Sprecher ab (alle Quellen, in denen diese Person vorkommt)
       }),
     onSuccess: () => {
       setAgree(false)
@@ -278,10 +278,11 @@ export function ConsentPanel({
         onConfirm={async () => {
           const r = await voiceApi.deleteReference(voice.id)
           refresh()
-          toast.success('Referenzdaten gelöscht', `${r.files_deleted} Dateien, ${r.renders_deleted} Synthesen entfernt.`)
+          toast.success('Referenzdaten gelöscht', describeDeletion(r))
         }}
       >
-        <p>Gelöscht werden das Referenzaudio aller Versionen dieser Stimme und alle damit erzeugten Sätze. Die Originalquellen bleiben erhalten.</p>
+        <p>{REFERENCE_DELETE_SCOPE}</p>
+        <p className="mt-2 text-sm text-muted">{DELETE_LIMITS}</p>
       </ConfirmDialog>
     </section>
   )

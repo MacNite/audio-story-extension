@@ -13,6 +13,7 @@ from ..errors import NotFound, UserFacingError
 from ..models import Role, Segment, Source, Speaker, SpeakerClip, SpeakerMatch, VoiceProfile, utcnow
 from ..serializers import job_to_dict
 from ..services import speakers as spk
+from ..services.purpose import require_source
 from .deps import DB, AuthDep, get_project
 from .routes_sources import get_source
 
@@ -163,6 +164,8 @@ class MergeIn(BaseModel):
 def merge(body: MergeIn, _: AuthDep, db: DB) -> dict[str, bool]:
     target = get_speaker(db, body.target_id)
     others = [get_speaker(db, i) for i in body.other_ids]
+    if any(o.project_id != target.project_id for o in others):
+        raise UserFacingError("Sprecher verschiedener Projekte können nicht zusammengeführt werden.")
     spk.merge_speakers(db, target, others)
     return {"ok": True}
 
@@ -194,6 +197,9 @@ class ClipIn(BaseModel):
 def add_clip(speaker_id: str, body: ClipIn, _: AuthDep, db: DB) -> dict[str, Any]:
     s = get_speaker(db, speaker_id)
     src = get_source(db, body.source_id)
+    if src.project_id != s.project_id:
+        raise UserFacingError("Die Quelle gehört nicht zum Projekt dieses Sprechers.")
+    require_source(src, "voice")  # Hörproben nur aus Stimmquellen mit bestätigten Rechten
     text = body.ref_text
     if not text:
         segs = db.scalars(
@@ -291,9 +297,22 @@ class RolePatch(BaseModel):
     voice_id: str | None = None
 
 
+def _check_speakers(db: Any, project_id: str, speaker_ids: list[str] | None) -> None:
+    """Rollen dürfen nur Sprecher desselben Projekts verknüpfen (gesamte Auswahl vor dem Schreiben)."""
+    ids = set(speaker_ids or [])
+    if not ids:
+        return
+    found = set(
+        db.scalars(select(Speaker.id).where(Speaker.id.in_(ids), Speaker.project_id == project_id)).all()
+    )
+    if found != ids:
+        raise UserFacingError("Mindestens ein Sprecher gehört nicht zu diesem Projekt.")
+
+
 @router.post("/projects/{project_id}/roles")
 def create_role(project_id: str, body: RoleIn, _: AuthDep, db: DB) -> dict[str, Any]:
     get_project(db, project_id)
+    _check_speakers(db, project_id, body.speaker_ids)
     n = len(db.scalars(select(Role.id).where(Role.project_id == project_id)).all())
     r = Role(
         project_id=project_id,
@@ -315,6 +334,8 @@ def patch_role(role_id: str, body: RolePatch, _: AuthDep, db: DB) -> dict[str, A
     if r is None:
         raise NotFound("Rolle")
     data = body.model_dump(exclude_unset=True)
+    if data.get("speaker_ids"):
+        _check_speakers(db, r.project_id, data["speaker_ids"])
     if "name" in data:
         r.name = spk.clean_name(data["name"])
     for k in ("kind", "description", "speaker_ids", "confirmed", "color"):

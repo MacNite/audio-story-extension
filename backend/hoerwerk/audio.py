@@ -181,20 +181,26 @@ def read_wav(path: Path, start: float | None = None, end: float | None = None) -
     return data, sr
 
 
+def pcm16(samples: np.ndarray) -> bytes:
+    return (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+
 def write_wav(path: Path, samples: np.ndarray, sr: int) -> None:
-    pcm = np.clip(samples, -1.0, 1.0)
-    pcm16 = (pcm * 32767.0).astype("<i2")
     path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(sr)
-        w.writeframes(pcm16.tobytes())
+        w.writeframes(pcm16(samples))
 
 
 def wav_duration(path: Path) -> float:
-    with wave.open(str(path), "rb") as w:
-        return w.getnframes() / float(w.getframerate())
+    try:
+        with wave.open(str(path), "rb") as w:
+            return w.getnframes() / float(w.getframerate())
+    except (wave.Error, EOFError):
+        # RF64 (große Dateien) kann das wave-Modul nicht lesen
+        return float(probe(path)["duration"])
 
 
 def make_analysis(src: Path, dst: Path) -> None:
@@ -350,3 +356,57 @@ def resample(samples: np.ndarray, sr_in: int, sr_out: int) -> np.ndarray:
     x_old = np.linspace(0, 1, samples.size, endpoint=False)
     x_new = np.linspace(0, 1, n_out, endpoint=False)
     return np.interp(x_new, x_old, samples).astype(np.float32)
+
+
+EDGE_MIN_SECONDS = 2.0
+
+
+def normalize_chapters(
+    chapters: list[dict[str, Any]], duration: float, insert_edges: bool = True
+) -> list[dict[str, Any]]:
+    """Macht Kapitelmarken lückenlos und überlappungsfrei über die gemessene Laufzeit.
+
+    * begrenzt auf ``[0, duration]``, sortiert nach Beginn, fehlende Enden = nächster Beginn
+    * Überlappungen: das spätere Kapitel beginnt erst am Ende des vorherigen (keine Doppelverarbeitung)
+    * Lücken zwischen Kapiteln gehören zum vorherigen Kapitel (nichts fällt heraus)
+    * Vorspann/Abspann außerhalb der Marken werden eigene Kapitel (``insert_edges``) oder dem ersten bzw.
+      letzten Kapitel zugeschlagen. Weitere Schlüssel (z. B. ``idx``) bleiben erhalten.
+    """
+    duration = max(0.0, float(duration or 0))
+    if duration <= 0:
+        return [dict(c) for c in chapters]
+    items = []
+    for c in chapters:
+        start = min(max(0.0, float(c.get("start") or 0)), duration)
+        end_raw = c.get("end")
+        end = min(float(end_raw), duration) if end_raw else None
+        items.append({**c, "start": start, "end": end})
+    items.sort(key=lambda c: (c["start"], c["end"] if c["end"] is not None else duration))
+    for i, c in enumerate(items):
+        if c["end"] is None or c["end"] <= c["start"]:
+            nxt = next((x["start"] for x in items[i + 1 :] if x["start"] > c["start"]), duration)
+            c["end"] = nxt
+    out: list[dict[str, Any]] = []
+    for c in items:
+        if out:
+            c["start"] = max(c["start"], out[-1]["end"])
+        if c["end"] - c["start"] < 0.05:
+            continue  # vollständig in einem vorherigen Kapitel enthalten
+        if out and c["start"] > out[-1]["end"]:
+            out[-1]["end"] = c["start"]  # Lücke schließen
+        out.append(c)
+    if not out:
+        return [{"start": 0.0, "end": duration, "title": "Gesamt"}]
+    if out[0]["start"] > 0:
+        if insert_edges and out[0]["start"] >= EDGE_MIN_SECONDS:
+            out.insert(0, {"start": 0.0, "end": out[0]["start"], "title": "Vorspann"})
+        else:
+            out[0]["start"] = 0.0
+    if out[-1]["end"] < duration:
+        if insert_edges and duration - out[-1]["end"] >= EDGE_MIN_SECONDS:
+            out.append({"start": out[-1]["end"], "end": duration, "title": "Abspann"})
+        else:
+            out[-1]["end"] = duration
+    for c in out:
+        c["start"], c["end"] = round(c["start"], 3), round(c["end"], 3)
+    return out

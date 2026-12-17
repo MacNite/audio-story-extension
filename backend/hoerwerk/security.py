@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import threading
+import time
 from datetime import timedelta
 
 from argon2 import PasswordHasher
@@ -81,20 +83,52 @@ def bootstrap_admin(db: Session) -> None:
     db.flush()
 
 
-# --- Login-Bremse (Redis) -----------------------------------------------------
+# --- Login-Bremse (Valkey, mit lokaler Ersatzzählung) --------------------------
 MAX_ATTEMPTS = 10
 WINDOW_S = 15 * 60
+_LOCAL_MAX_KEYS = 5000
+_local: dict[str, tuple[int, float]] = {}  # Schlüssel -> (Fehlversuche, gültig bis)
+_local_lock = threading.Lock()
+
+
+def _local_count(client_key: str) -> int:
+    with _local_lock:
+        n, until = _local.get(client_key, (0, 0.0))
+        if until < time.monotonic():
+            _local.pop(client_key, None)
+            return 0
+        return n
+
+
+def _local_incr(client_key: str) -> None:
+    now = time.monotonic()
+    with _local_lock:
+        n, until = _local.get(client_key, (0, 0.0))
+        if until < now:
+            n = 0
+        if client_key not in _local and len(_local) >= _LOCAL_MAX_KEYS:
+            for k in [k for k, (_, u) in _local.items() if u < now]:
+                del _local[k]
+            if len(_local) >= _LOCAL_MAX_KEYS:
+                _local.pop(next(iter(_local)))
+        _local[client_key] = (n + 1, now + WINDOW_S)
 
 
 def login_allowed(client_key: str) -> bool:
+    """Gesperrt, sobald Valkey oder die lokale Zählung (dieses Prozesses) die Grenze erreicht.
+
+    Ist Valkey nicht erreichbar, greift die lokale Zählung allein – die Bremse fällt nicht aus.
+    """
+    n_local = _local_count(client_key)
     try:
-        n = get_redis().get(f"hoerwerk:login:{client_key}")
-        return int(n or 0) < MAX_ATTEMPTS
+        n = int(get_redis().get(f"hoerwerk:login:{client_key}") or 0)
     except Exception:
-        return True
+        n = 0
+    return max(n, n_local) < MAX_ATTEMPTS
 
 
 def register_failed_login(client_key: str) -> None:
+    _local_incr(client_key)
     try:
         r = get_redis()
         key = f"hoerwerk:login:{client_key}"
@@ -105,6 +139,8 @@ def register_failed_login(client_key: str) -> None:
 
 
 def reset_login(client_key: str) -> None:
+    with _local_lock:
+        _local.pop(client_key, None)
     try:
         get_redis().delete(f"hoerwerk:login:{client_key}")
     except Exception:

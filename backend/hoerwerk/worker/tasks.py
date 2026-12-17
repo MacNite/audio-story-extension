@@ -19,7 +19,7 @@ from ..db import session_scope
 from ..engines import get_asr, get_diarizer, get_tts
 from ..engines.catalog import EMBEDDING, SEGMENTATION, piper_voice_url, tts_specs, whisper_spec
 from ..engines.llm_ollama import OllamaClient
-from ..errors import UserFacingError
+from ..errors import Conflict, UserFacingError
 from ..jobs import JobContext, handler
 from ..models import (
     AsrChunk,
@@ -39,10 +39,11 @@ from ..models import (
     Source,
     SourceChapter,
     Speaker,
-    SpeakerClip,
+    TranscriptOp,
     VoiceDesignCandidate,
     VoiceProfile,
     VoiceVersion,
+    new_id,
     utcnow,
 )
 from ..services import production as prod
@@ -51,6 +52,7 @@ from ..services import speakers as spk
 from ..services import transcript as tr
 from ..services import voices as voice_svc
 from ..services import writing
+from ..services.purpose import allowed_source_ids, require_source, source_allows
 
 log = logging.getLogger(__name__)
 
@@ -106,10 +108,13 @@ def analyze_source(ctx: JobContext) -> dict[str, Any]:
 def transcribe(ctx: JobContext) -> dict[str, Any]:
     s = get_settings()
     sid = ctx.params["source_id"]
+    force = bool(ctx.params.get("force"))
     with session_scope() as db:
         src = _source(db, sid)
+        require_source(src, "process")  # Rechte auch im Worker prüfen (Widerruf nach dem Start)
         if not src.analysis_path:
             raise UserFacingError("Die Analysefassung fehlt noch.", "Warte, bis die Quelle analysiert ist.")
+        _guard_transcript(db, src, force)
         analysis = storage.resolve(src.analysis_path)
         original = storage.resolve(src.stored_path)
         chapters = [
@@ -120,6 +125,14 @@ def transcribe(ctx: JobContext) -> dict[str, Any]:
         ]
         if not chapters:
             chapters = [(0, 0.0, src.duration_s, "Gesamt")]
+        elif src.duration_s:
+            # Altbestand ohne Normalisierung: Grenzen lückenlos machen, Kapitelnummern bleiben erhalten
+            fixed = audio.normalize_chapters(
+                [{"idx": i, "start": a, "end": b, "title": t} for i, a, b, t in chapters],
+                src.duration_s,
+                insert_edges=False,
+            )
+            chapters = [(c["idx"], c["start"], c["end"], c["title"]) for c in fixed]
         src.transcript_status = "running"
         project_id = src.project_id
         done_keys = {
@@ -159,6 +172,7 @@ def transcribe(ctx: JobContext) -> dict[str, Any]:
     ctx.progress(step="Abschnitte bilden", done=total, total=total, force=True)
     with session_scope() as db:
         src = _source(db, sid)
+        _guard_transcript(db, src, force)  # erneut: Korrekturen während der Transkription?
         chunks = db.scalars(
             select(AsrChunk)
             .where(AsrChunk.source_id == sid)
@@ -168,6 +182,8 @@ def transcribe(ctx: JobContext) -> dict[str, Any]:
         for c in chunks:
             by_ch[c.chapter_idx].append((c.start_s, c.end_s, c.words))
         db.execute(delete(Segment).where(Segment.source_id == sid))
+        # „Rückgängig“ gilt nur innerhalb einer Transkriptrevision – alte Schnappschüsse verwerfen
+        db.execute(delete(TranscriptOp).where(TranscriptOp.source_id == sid))
         n = 0
         for ch_idx, items in sorted(by_ch.items()):
             stitched = tr.stitch_chunks(items)
@@ -192,6 +208,21 @@ def transcribe(ctx: JobContext) -> dict[str, Any]:
         src.diarization_status = "none"
         events.project_event(src.project_id, "transcript")
     return {"segments": n, "chunks": total}
+
+
+def _guard_transcript(db: Any, src: Source, force: bool) -> None:
+    """Ein vorhandenes, korrigiertes oder freigegebenes Transkript wird nur bewusst ersetzt."""
+    if force:
+        return
+    edited = db.scalar(
+        select(Segment.id).where(Segment.source_id == src.id, Segment.edited.is_(True)).limit(1)
+    )
+    if edited or src.transcript_approved_at is not None:
+        raise Conflict(
+            f"„{src.display_name}“ enthält Korrekturen oder ist freigegeben – "
+            "das Transkript bleibt unverändert.",
+            "Zum Neuberechnen in Schritt 2 „Neu transkribieren“ wählen und das Überschreiben bestätigen.",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +252,7 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
         sources = [
             (x.id, x.display_name, x.analysis_path, x.duration_s, x.diarization_status)
             for x in db.scalars(q.order_by(Source.sort_order)).all()
+            if source_allows(x, "process")
         ]
         color_offset = len(db.scalars(select(Speaker.id).where(Speaker.project_id == project_id)).all())
     if not sources:
@@ -253,41 +285,14 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
                 by_spk[tt.speaker].append((tt.start, tt.end))
             for k, tl in by_spk.items():
                 emb = _speaker_embedding(dia, samples, tl)
-                local.append({"key": f"{t}:{k}", "emb": emb, "turns": [(a + t, b + t) for a, b in tl]})
+                local.append(
+                    {"key": f"{t}:{k}", "window": t, "emb": emb, "turns": [(a + t, b + t) for a, b in tl]}
+                )
             t = end
-        clusters: list[dict[str, Any]] = []
-        for item in local:
-            best = None
-            for c in clusters:
-                sim = spk.cosine(c["emb"], item["emb"]) if c["emb"] and item["emb"] else 0
-                if sim >= 0.72 and (best is None or sim > best[0]):
-                    best = (sim, c)
-            if best is None:
-                clusters.append({"emb": item["emb"], "turns": list(item["turns"]), "n": 1})
-            else:
-                c = best[1]
-                c["turns"] += item["turns"]
-                if c["emb"] and item["emb"]:
-                    v = (np.asarray(c["emb"]) * c["n"] + np.asarray(item["emb"])) / (c["n"] + 1)
-                    c["emb"] = (v / (np.linalg.norm(v) or 1)).round(6).tolist()
-                c["n"] += 1
-        clusters.sort(key=lambda c: -sum(b - a for a, b in c["turns"]))
+        clusters = cluster_local_speakers(local, s.speaker_cluster_threshold)
         with session_scope() as db:
             src = _source(db, sid)
-            old_ids = [x.id for x in db.scalars(select(Speaker).where(Speaker.source_id == sid)).all()]
-            if old_ids:
-                for clip in db.scalars(select(SpeakerClip).where(SpeakerClip.speaker_id.in_(old_ids))).all():
-                    storage.resolve(clip.path).unlink(missing_ok=True)
-                    db.delete(clip)
-                db.execute(delete(DiarizationTurn).where(DiarizationTurn.source_id == sid))
-                for seg in db.scalars(select(Segment).where(Segment.source_id == sid)).all():
-                    seg.speaker_id, seg.speaker_manual, seg.speaker_overlap, seg.speaker_ambiguous = (
-                        None,
-                        False,
-                        False,
-                        False,
-                    )
-                db.execute(delete(Speaker).where(Speaker.id.in_(old_ids)))
+            spk.reset_source_diarization(db, src)
             all_turns: list[tuple[float, float, str]] = []
             for k, c in enumerate(clusters):
                 sp = Speaker(
@@ -308,13 +313,45 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
             spk.apply_assignment(db, src, all_turns)
             db.flush()
             ctx.progress(step="Hörproben auswählen", chapter=name, done=n + 0.95, total=total, force=True)
-            for sp in db.scalars(select(Speaker).where(Speaker.source_id == sid)).all():
-                spk.select_clips(db, sp)
+            if source_allows(src, "voice"):  # Hörproben nur aus Stimmquellen
+                for sp in db.scalars(select(Speaker).where(Speaker.source_id == sid)).all():
+                    spk.select_clips(db, sp)
             src.diarization_status = "done"
     with session_scope() as db:
         matches = spk.update_matches(db, project_id)
         events.project_event(project_id, "speakers")
     return {"sources": total, "match_suggestions": matches}
+
+
+def cluster_local_speakers(local: list[dict[str, Any]], threshold: float) -> list[dict[str, Any]]:
+    """Gruppiert fensterweise erkannte Sprecher über Fenster hinweg.
+
+    Zwei lokale Sprecher aus demselben Fenster wurden dort bereits als verschiedene Personen getrennt –
+    sie dürfen nie demselben Cluster beitreten (auch wenn sich die Stimmen ähneln).
+    """
+    clusters: list[dict[str, Any]] = []
+    for item in local:
+        best = None
+        for c in clusters:
+            if item.get("window") in c["windows"]:
+                continue
+            sim = spk.cosine(c["emb"], item["emb"]) if c["emb"] and item["emb"] else 0
+            if sim >= threshold and (best is None or sim > best[0]):
+                best = (sim, c)
+        if best is None:
+            clusters.append(
+                {"emb": item["emb"], "turns": list(item["turns"]), "n": 1, "windows": {item.get("window")}}
+            )
+        else:
+            c = best[1]
+            c["turns"] += item["turns"]
+            c["windows"].add(item.get("window"))
+            if c["emb"] and item["emb"]:
+                v = (np.asarray(c["emb"]) * c["n"] + np.asarray(item["emb"])) / (c["n"] + 1)
+                c["emb"] = (v / (np.linalg.norm(v) or 1)).round(6).tolist()
+            c["n"] += 1
+    clusters.sort(key=lambda c: -sum(b - a for a, b in c["turns"]))
+    return clusters
 
 
 @handler("suggest_roles")
@@ -332,11 +369,17 @@ def suggest_roles(ctx: JobContext) -> dict[str, Any]:
             )
         payload = []
         label_map = {}
+        # Nur Inhalte aus Textquellen mit bestätigten Rechten gelangen in die Ollama-Anfrage
+        text_ids = allowed_source_ids(db, project_id, "text")
         for sp in speakers:
             label = f"{sp.label}-{sp.id[:4]}"
-            label_map[label] = sp.id
-            segs = db.scalars(select(Segment).where(Segment.speaker_id == sp.id)).all()
+            segs = db.scalars(
+                select(Segment).where(Segment.speaker_id == sp.id, Segment.source_id.in_(text_ids or {""}))
+            ).all()
             segs = sorted(segs, key=lambda x: -len(x.text))[:8]
+            if not segs:
+                continue
+            label_map[label] = sp.id
             samples = []
             for seg in segs:
                 prev = db.scalar(
@@ -356,6 +399,11 @@ def suggest_roles(ctx: JobContext) -> dict[str, Any]:
                     }
                 )
             payload.append({"label": label, "name": sp.name, "samples": samples})
+        if not payload:
+            raise UserFacingError(
+                "Keine Textquelle mit erkannten Sprechern vorhanden.",
+                "Markiere in Schritt 1 mindestens eine Quelle als Textquelle (mit bestätigten Rechten).",
+            )
     ctx.progress(step="Ollama schlägt Rollennamen vor", done=1, total=2, force=True)
     result = writing.suggest_roles(OllamaClient(), payload)
     created = 0
@@ -363,6 +411,8 @@ def suggest_roles(ctx: JobContext) -> dict[str, Any]:
         roles = {r.name.lower(): r for r in db.scalars(select(Role).where(Role.project_id == project_id))}
         count = len(roles)
         for sug in result.roles:
+            if sug.speaker_label not in label_map:
+                continue
             sid = label_map[sug.speaker_label]
             name = spk.clean_name(sug.name)
             role = roles.get(name.lower())
@@ -399,7 +449,10 @@ def bible_input(db: Any, project_id: str) -> tuple[list[dict[str, Any]], str]:
     sources = db.scalars(
         select(Source)
         .where(
-            Source.project_id == project_id, Source.use_text.is_(True), Source.transcript_status == "approved"
+            Source.project_id == project_id,
+            Source.use_text.is_(True),
+            Source.transcript_status == "approved",
+            Source.rights_confirmed_at.is_not(None),
         )
         .order_by(Source.sort_order)
     ).all()
@@ -512,6 +565,28 @@ def _role_names(db: Any, project_id: str) -> tuple[list[str], dict[str, str]]:
     return names, {r.name: r.id for r in roles}
 
 
+def _late_write_guard(db: Any, vid: str, bible_version: int | None) -> ScriptVersion:
+    """Sperrt die Fassung für den späten Schreibvorgang und prüft, ob sich die Grundlage geändert hat.
+
+    Zwischen Start und Antwort des Textmodells kann jemand freigeben oder die Serienbibel bearbeiten –
+    das späte Ergebnis darf diese Entscheidung nicht überschreiben.
+    """
+    v = script_svc.get_version(db, vid, lock=True)
+    if v.status != "draft":
+        raise Conflict(
+            "Die Fassung wurde während der Erzeugung freigegeben – das späte Ergebnis wurde verworfen.",
+            "Lege mit „Neue Version bearbeiten“ einen Entwurf an und starte den Schritt dort erneut.",
+        )
+    if bible_version is not None:
+        current = db.scalar(select(SeriesBible.version).where(SeriesBible.project_id == v.project_id))
+        if current is not None and current != bible_version:
+            raise Conflict(
+                "Die Serienbibel wurde während der Erzeugung geändert – das Ergebnis wurde verworfen.",
+                "Starte den Schritt erneut, damit die aktuelle Serienbibel berücksichtigt wird.",
+            )
+    return v
+
+
 @handler("outline")
 def outline(ctx: JobContext) -> dict[str, Any]:
     vid = ctx.params["version_id"]
@@ -525,52 +600,90 @@ def outline(ctx: JobContext) -> dict[str, Any]:
         names, _ = _role_names(db, v.project_id)
         bible_c, settings, bver = dict(bible_row.content), dict(v.settings or {}), bible_row.version
     ctx.progress(step="Handlungsplan erstellen", done=0, total=1, force=True)
-    o = writing.make_outline(OllamaClient(), bible_c, settings, names)
+    client = OllamaClient()
+    client.num_ctx = client.context_length()
+    o = writing.make_outline(client, bible_c, settings, names)
+    ctx.check()
     with session_scope() as db:
-        v = script_svc.get_version(db, vid)
-        v.outline = {**o.model_dump(), "running_summary": {}}
-        v.bible_version = bver
-        v.title = o.title[:200]
+        v = _late_write_guard(db, vid, bver)
         existing = script_svc.chapters(db, vid)
-        has_blocks = db.scalar(select(ScriptBlock.id).where(ScriptBlock.version_id == vid))
-        if not has_blocks:
+        used_scene_ids = set(
+            db.scalars(select(ScriptBlock.scene_id).where(ScriptBlock.version_id == vid)).all()
+        ) - {""}
+        outline_d = o.model_dump()
+        renamed = script_svc.dedupe_scene_ids(outline_d, used_scene_ids)
+        chapter_ids: list[str] = []
+        if not used_scene_ids and not db.scalar(select(ScriptBlock.id).where(ScriptBlock.version_id == vid)):
             for ch in existing:
                 db.delete(ch)
             db.flush()
-            for i, co in enumerate(o.chapters):
-                db.add(ScriptChapter(version_id=vid, idx=i, title=co.title, summary=co.summary))
+            offset = 0
+        else:
+            # Vorhandener Text bleibt in seinen Kapiteln; leere Kapitel werden ersetzt. Der neue Plan bekommt
+            # eigene Kapitel, damit keine Szene in ein Kapitel mit anderem Inhalt geschrieben wird.
+            keep = []
+            for ch in existing:
+                if db.scalar(select(ScriptBlock.id).where(ScriptBlock.chapter_id == ch.id).limit(1)):
+                    keep.append(ch)
+                else:
+                    db.delete(ch)
+            db.flush()
+            for i, ch in enumerate(keep):
+                ch.idx = i
+            offset = len(keep)
+        for i, co in enumerate(o.chapters):
+            ch = ScriptChapter(version_id=vid, idx=offset + i, title=co.title, summary=co.summary)
+            db.add(ch)
+            db.flush()
+            chapter_ids.append(ch.id)
+        v.outline = {**outline_d, "chapter_ids": chapter_ids, "scene_summaries": {}, "running_summary": {}}
+        v.bible_version = bver
+        v.title = o.title[:200]
         v.updated_at = utcnow()
         events.project_event(v.project_id, "script")
-    return {"chapters": len(o.chapters)}
+    return {"chapters": len(o.chapters), "kept_chapters": offset, "renamed_scene_ids": renamed}
 
 
-def _insert_scene_blocks(
-    db: Any,
-    v: ScriptVersion,
-    chapter: ScriptChapter,
-    scene_id: str,
-    scene: writing.Scene,
-    role_ids: dict[str, str],
-    start_pos: int,
-) -> int:
-    pos = start_pos
-    for b in scene.blocks:
-        pos += 10
-        db.add(
-            ScriptBlock(
-                version_id=v.id,
-                chapter_id=chapter.id,
-                position=pos,
-                scene_id=scene_id,
-                role_id=role_ids.get(b.role),
-                text=script_svc.spoken_text(b.text),
-                direction=b.direction,
-                pause_ms=b.pause_ms,
-                origin="llm",
-                manual=False,
-            )
-        )
-    return pos
+def _new_block(
+    v: ScriptVersion, chapter: ScriptChapter, scene_id: str, b: writing.SceneBlock, role_ids: dict[str, str]
+) -> ScriptBlock:
+    return ScriptBlock(
+        version_id=v.id,
+        chapter_id=chapter.id,
+        position=0,
+        scene_id=scene_id,
+        role_id=role_ids.get(b.role),
+        text=script_svc.spoken_text(b.text),
+        direction=b.direction,
+        pause_ms=b.pause_ms,
+        origin="llm",
+        manual=False,
+    )
+
+
+def _outline_chapter(db: Any, v: ScriptVersion, ci: int) -> ScriptChapter:
+    """Kapitel zum Planeintrag ``ci`` – fehlt es (gelöscht oder nachträglich geplant), wird es angelegt."""
+    outline_c = dict(v.outline or {})
+    ids = list(outline_c.get("chapter_ids") or [])
+    chapter = db.get(ScriptChapter, ids[ci]) if ci < len(ids) and ids[ci] else None
+    if chapter is None and not outline_c.get("chapter_ids"):
+        # Altbestand ohne Zuordnung: nach Reihenfolge
+        chs = script_svc.chapters(db, v.id)
+        chapter = chs[ci] if ci < len(chs) else None
+    if chapter is not None and chapter.version_id == v.id:
+        return chapter
+    co = outline_c["chapters"][ci]
+    n = len(script_svc.chapters(db, v.id))
+    chapter = ScriptChapter(
+        version_id=v.id, idx=n, title=co.get("title", f"Kapitel {ci + 1}"), summary=co.get("summary", "")
+    )
+    db.add(chapter)
+    db.flush()
+    while len(ids) <= ci:
+        ids.append("")
+    ids[ci] = chapter.id
+    v.outline = {**outline_c, "chapter_ids": ids}
+    return chapter
 
 
 @handler("scenes")
@@ -584,26 +697,24 @@ def scenes(ctx: JobContext) -> dict[str, Any]:
         outline_c = dict(v.outline)
         bible_row = db.scalar(select(SeriesBible).where(SeriesBible.project_id == v.project_id))
         bible_c = dict(bible_row.content) if bible_row else {}
+        bver = bible_row.version if bible_row else None
         settings = dict(v.settings or {})
         names, _ = _role_names(db, v.project_id)
-        chapter_ids = [c.id for c in script_svc.chapters(db, vid)]
     client = OllamaClient()
     client.num_ctx = client.context_length()
     all_scenes = [(ci, ch, sc) for ci, ch in enumerate(outline_c["chapters"]) for sc in ch["scenes"]]
-    summaries: dict[str, str] = dict(outline_c.get("running_summary") or {})
-    running = ""
     written = 0
     for i, (ci, ch, sc) in enumerate(all_scenes):
         ctx.check()
         ctx.progress(step="Szenen schreiben", chapter=ch["title"], done=i, total=len(all_scenes), force=True)
-        if ci >= len(chapter_ids):
-            continue
         with session_scope() as db:
+            v = script_svc.get_version(db, vid)
             exists = db.scalar(
                 select(ScriptBlock.id).where(ScriptBlock.version_id == vid, ScriptBlock.scene_id == sc["id"])
             )
+            # Vorgeschichte = Zusammenfassungen aller Szenen davor (stets aus dem aktuellen Stand)
+            before = script_svc.summary_before(dict(v.outline or {}), sc["id"])
         if exists:
-            running = summaries.get(sc["id"], running)
             continue
         scene = writing.write_scene(
             client,
@@ -611,29 +722,25 @@ def scenes(ctx: JobContext) -> dict[str, Any]:
             outline=outline_c,
             chapter_title=ch["title"],
             scene=sc,
-            running_summary=running,
+            running_summary=before,
             role_names=names,
             settings=settings,
         )
-        running = (running + " " + scene.scene_summary).strip()[-2500:]
-        summaries[sc["id"]] = running
+        ctx.check()
         with session_scope() as db:
-            v = script_svc.get_version(db, vid)
-            chapter = db.get(ScriptChapter, chapter_ids[ci])
-            if chapter is None:
-                raise UserFacingError(
-                    "Kapitel wurde während der Erzeugung gelöscht.", "Auftrag erneut starten."
-                )
+            v = _late_write_guard(db, vid, bver)
+            if db.scalar(
+                select(ScriptBlock.id).where(ScriptBlock.version_id == vid, ScriptBlock.scene_id == sc["id"])
+            ):
+                continue  # inzwischen von einem anderen Vorgang geschrieben
+            chapter = _outline_chapter(db, v, ci)
             _, role_ids = _role_names(db, v.project_id)
-            last = max(
-                [
-                    b.position
-                    for b in db.scalars(select(ScriptBlock).where(ScriptBlock.chapter_id == chapter.id))
-                ]
-                or [0]
-            )
-            _insert_scene_blocks(db, v, chapter, sc["id"], scene, role_ids, last)
-            v.outline = {**(v.outline or {}), "running_summary": summaries}
+            rows = script_svc.ordered_blocks(db, chapter.id)
+            rows += [_new_block(v, chapter, sc["id"], b, role_ids) for b in scene.blocks]
+            for r in rows:
+                db.add(r)
+            script_svc.set_order(rows)
+            script_svc.store_scene_summary(v, sc["id"], scene.scene_summary)
             v.updated_at = utcnow()
             events.project_event(v.project_id, "script")
         written += 1
@@ -651,44 +758,57 @@ def rewrite_scene(ctx: JobContext) -> dict[str, Any]:
         if not bl:
             raise UserFacingError("Szene nicht gefunden.")
         roles = {r.id: r.name for r in db.scalars(select(Role).where(Role.project_id == v.project_id))}
-        fixed = [
-            {"role": roles.get(b.role_id or "", ""), "text": b.text, "direction": b.direction}
-            for b in bl
-            if b.manual
-        ]
+        fixed = [script_svc.fixed_block_for_prompt(b, roles) for b in bl if b.manual]
+        removed = list((v.outline or {}).get("removed_blocks", {}).get(scene_id, []))[-10:]
         sc = next(
             (s for ch in (v.outline or {}).get("chapters", []) for s in ch["scenes"] if s["id"] == scene_id),
             {"id": scene_id, "summary": "Szene überarbeiten", "target_words": 250},
         )
         chapter = db.get(ScriptChapter, bl[0].chapter_id)
         names, _ = _role_names(db, v.project_id)
-        prev = (v.outline or {}).get("running_summary", {}).get(scene_id, "")
         bible_row = db.scalar(select(SeriesBible).where(SeriesBible.project_id == v.project_id))
-        args = {
+        bver = bible_row.version if bible_row else None
+        signature = script_svc.scene_signature(bl)
+        args: dict[str, Any] = {
             "bible": dict(bible_row.content) if bible_row else {},
             "outline": dict(v.outline or {}),
             "chapter_title": chapter.title if chapter else "",
             "scene": sc,
-            "running_summary": prev,
+            # Stand unmittelbar VOR der Szene – nicht der gespeicherte Stand nach ihr
+            "running_summary": script_svc.summary_before(dict(v.outline or {}), scene_id),
             "role_names": names,
             "settings": dict(v.settings or {}),
         }
-        first_pos = bl[0].position
     ctx.progress(step="Szene neu schreiben", done=0, total=1, force=True)
-    scene = writing.write_scene(OllamaClient(), fixed_blocks=fixed, instruction=instruction, **args)
+    client = OllamaClient()
+    client.num_ctx = client.context_length()
+    scene = writing.write_scene(
+        client, fixed_blocks=fixed, removed_texts=removed, instruction=instruction, **args
+    )
+    ctx.check()
     with session_scope() as db:
-        v = script_svc.get_version(db, vid)
+        v = _late_write_guard(db, vid, bver)
         bl = [b for b in script_svc.blocks(db, vid) if b.scene_id == scene_id]
+        if not bl or script_svc.scene_signature(bl) != signature:
+            raise Conflict(
+                "Die Szene wurde während der Neufassung bearbeitet – das Ergebnis wurde verworfen, "
+                "deine Änderungen bleiben erhalten.",
+                "Starte „Neu schreiben“ erneut, wenn die Szene trotzdem ersetzt werden soll.",
+            )
         chapter = db.get(ScriptChapter, bl[0].chapter_id)
         assert chapter is not None
+        _, role_ids = _role_names(db, v.project_id)
+        new_rows = [_new_block(v, chapter, scene_id, b, role_ids) for b in scene.blocks]
+        for r in new_rows:
+            db.add(r)
+        rows = script_svc.replace_scene(db, chapter.id, scene_id, new_rows)
         for b in bl:
             if not b.manual:
-                db.delete(b)
+                db.delete(b)  # auch Blöcke dieser Szene, die in andere Kapitel verschoben wurden
         db.flush()
-        _, role_ids = _role_names(db, v.project_id)
-        _insert_scene_blocks(db, v, chapter, scene_id, scene, role_ids, first_pos - 5)
-        db.flush()
-        script_svc.renumber(db, chapter.id)
+        script_svc.set_order(rows)
+        script_svc.store_scene_summary(v, scene_id, scene.scene_summary)
+        v.updated_at = utcnow()
         events.project_event(v.project_id, "script")
     return {"blocks": len(scene.blocks), "kept_manual": len(fixed)}
 
@@ -750,7 +870,15 @@ def voice_test(ctx: JobContext) -> dict[str, Any]:
         t0 = time.monotonic()
         res = voice_svc.synthesize(db, vv, text)
         dt = time.monotonic() - t0
-        name = f"test-{voice_svc.params_hash({'t': text, 'v': vv.id, 'p': vv.params})}.wav"
+        key = {
+            "t": text,
+            "v": vv.id,
+            "p": vv.params,
+            "r": voice_svc.text_hash(vv.ref_text),
+            "a": vv.ref_audio_sha256,
+            "m": f"{res.model_id}@{res.model_revision}",
+        }
+        name = f"test-{voice_svc.params_hash(key)}.wav"
         rel, dur = voice_svc.save_synth(
             res,
             storage.rel(
@@ -920,9 +1048,23 @@ def _check_voices(db: Any, plans: list[prod.ChapterPlan]) -> None:
         voice_svc.ensure_synthesis_allowed(db, vv)
 
 
+def _throttled(fn: Any, every: float = 2.0) -> Any:
+    """Abbruchprüfung höchstens alle ``every`` Sekunden (wird während FFmpeg-Läufen gepollt)."""
+    last = [0.0]
+
+    def call() -> None:
+        now = time.monotonic()
+        if now - last[0] >= every:
+            last[0] = now
+            fn()
+
+    return call
+
+
 @handler("production")
 def production(ctx: JobContext) -> dict[str, Any]:
     pid = ctx.params["production_id"]
+    abort = _throttled(ctx.check)
     with session_scope() as db:
         p, v, project = _production_context(db, pid)
         if v.status != "approved":
@@ -931,9 +1073,14 @@ def production(ctx: JobContext) -> dict[str, Any]:
                 "Gib das Skript in Schritt 5 frei.",
                 403,
             )
-        plans = prod.build_plan(db, v)
-        _check_voices(db, plans)  # Berechtigung auch beim Fortsetzen prüfen
-        p.plan = prod.plan_to_json(plans)
+        if (p.plan or {}).get("chapters"):
+            # Unveränderliche Besetzung: Fortsetzen nutzt den beim Start festgelegten Plan, nicht die
+            # inzwischen aktuelle Stimmversion einer Rolle (sonst klänge ein Teil des Buchs anders).
+            plans = prod.plan_from_json(p.plan)
+        else:
+            plans = prod.build_plan(db, v)
+            p.plan = prod.plan_to_json(plans)
+        _check_voices(db, plans)  # Berechtigung trotzdem bei jedem (Wieder-)Start aktuell prüfen
         p.status = "rendering"
         project_id = p.project_id
         storage.require_free_space(prod.estimate(db, plans)["bytes_needed"] // 2)
@@ -951,11 +1098,8 @@ def production(ctx: JobContext) -> dict[str, Any]:
             extra={"block": u.block_stable_id},
         )
         with session_scope() as db:
-            vv = db.get(VoiceVersion, u.voice_version_id)
-            assert vv is not None
-            voice_svc.ensure_synthesis_allowed(db, vv)
             cached = prod.selected_clip(db, u.key)
-            clip = prod.render_unit(db, project_id, u)
+            clip = prod.render_unit(db, project_id, u)  # prüft die Berechtigung auch bei Cache-Treffern
             if cached is None or cached.id != clip.id:
                 rendered += 1
     ctx.progress(step="Kapitel mischen", done=0, total=len(plans) + 1, force=True)
@@ -973,16 +1117,16 @@ def production(ctx: JobContext) -> dict[str, Any]:
         with session_scope() as db:
             fp = prod.chapter_fingerprint(db, cp, mix_settings)
             if mix_fps.get(str(cp.idx)) != fp or not wav.exists():
-                prod.mix_chapter(db, project_id, cp, wav)
+                prod.mix_chapter(db, project_id, cp, wav, abort=abort)
                 remixed += 1
                 mix_fps[str(cp.idx)] = fp
                 prow = db.get(Production, pid)
                 assert prow is not None
                 prow.mix_fingerprints = dict(mix_fps)
         chapter_wavs.append((cp.idx, cp.title, wav))
-    export_fp = writing.fingerprint([mix_fps, [c.title for c in plans]])
     with session_scope() as db:
         p, v, project = _production_context(db, pid)
+        export_fp = prod.export_fingerprint(project, mix_fps, [c.title for c in plans])
         have = db.scalars(select(ExportFile).where(ExportFile.production_id == pid)).all()
         if p.export_fingerprint == export_fp and have and all(storage.resolve(e.path).exists() for e in have):
             p.status = "done"
@@ -995,56 +1139,92 @@ def production(ctx: JobContext) -> dict[str, Any]:
             }
         p.status = "exporting"
     ctx.progress(step="Exportieren (WAV, MP3, M4B)", done=len(plans), total=len(plans) + 1, force=True)
-    with session_scope() as db:
-        p, v, project = _production_context(db, pid)
-        exports = prod.export_all(
-            db,
-            project,
-            pid,
-            chapter_wavs,
-            out_dir,
-            export_fp,
-            progress=lambda label: ctx.progress(message=label, force=True),
-        )
-        p.export_fingerprint = export_fp
-        p.status = "done"
-        p.finished_at = utcnow()
-        project.last_step = 6
-        events.project_event(project_id, "production")
-        return {
-            "exports": len(exports),
-            "chapters": len(plans),
-            "sentences": total,
-            "rendered": rendered,
-            "chapters_remixed": remixed,
-        }
+    # Jeder Export landet in einem eigenen Verzeichnis; erst nach Prüfung und Commit werden die alten
+    # Dateien entfernt. Ein Fehler oder Abbruch lässt den letzten gültigen Export vollständig stehen.
+    run_dir = out_dir / "runs" / new_id()
+    old_paths: list[str] = []
+    try:
+        with session_scope() as db:
+            p, v, project = _production_context(db, pid)
+            old_paths = [
+                e.path for e in db.scalars(select(ExportFile).where(ExportFile.production_id == pid))
+            ]
+            exports = prod.export_all(
+                db,
+                project,
+                pid,
+                chapter_wavs,
+                run_dir,
+                export_fp,
+                progress=lambda label: ctx.progress(message=label, force=True),
+                abort=abort,
+            )
+            ctx.check()  # letzter Abbruchpunkt vor dem Veröffentlichen
+            new_paths = {e.path for e in exports}
+            p.export_fingerprint = export_fp
+            p.status = "done"
+            p.finished_at = utcnow()
+            project.last_step = 6
+            result = {
+                "exports": len(exports),
+                "chapters": len(plans),
+                "sentences": total,
+                "rendered": rendered,
+                "chapters_remixed": remixed,
+            }
+    except BaseException:
+        storage.remove_tree(run_dir)
+        raise
+    _remove_old_exports(out_dir, old_paths, new_paths)
+    events.project_event(project_id, "production")
+    return result
+
+
+def _remove_old_exports(out_dir: Path, old_paths: list[str], keep: set[str]) -> None:
+    for rel in old_paths:
+        if rel not in keep:
+            try:
+                storage.resolve(rel).unlink(missing_ok=True)
+            except Exception:  # Aufräumen darf den erfolgreichen Export nicht scheitern lassen
+                log.warning("Alter Export konnte nicht entfernt werden (Produktion %s)", out_dir.name)
+    runs = out_dir / "runs"
+    if runs.exists():
+        for d in runs.iterdir():
+            if d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+
+
+def _choose_preview_blocks(db: Any, vid: str) -> list[str]:
+    bl = [b for b in script_svc.blocks(db, vid) if script_svc.spoken_text(b.text)]
+    chosen, roles, chars = [], set(), 0
+    for b in bl:
+        chosen.append(b.id)
+        roles.add(b.role_id)
+        chars += len(b.text)
+        if (len(roles) >= 2 and chars > 350) or chars > 900:
+            break
+    return chosen
 
 
 @handler("preview")
 def preview(ctx: JobContext) -> dict[str, Any]:
     vid = ctx.params["version_id"]
+    abort = _throttled(ctx.check)
     with session_scope() as db:
         v = script_svc.get_version(db, vid)
-        bl = [b for b in script_svc.blocks(db, vid) if script_svc.spoken_text(b.text)]
-        chosen, roles, chars = [], set(), 0
-        for b in bl:
-            chosen.append(b.id)
-            roles.add(b.role_id)
-            chars += len(b.text)
-            if (len(roles) >= 2 and chars > 350) or chars > 900:
-                break
-        plans = prod.build_plan(db, v, block_ids=chosen)
-        _check_voices(db, plans)
         project_id = v.project_id
-        p = Production(
-            project_id=project_id,
-            script_version_id=vid,
-            kind="preview",
-            status="rendering",
-            plan=prod.plan_to_json(plans),
-            job_id=ctx.job_id,
-        )
-        db.add(p)
+        p = db.get(Production, ctx.params["production_id"]) if ctx.params.get("production_id") else None
+        if p is not None and (p.plan or {}).get("chapters"):
+            plans = prod.plan_from_json(p.plan)  # Wiederholung nutzt dieselbe Vorschau
+        else:
+            plans = prod.build_plan(db, v, block_ids=_choose_preview_blocks(db, vid))
+        _check_voices(db, plans)
+        if p is None:  # Aufträge aus älteren Versionen ohne vorab angelegte Vorschau
+            p = Production(project_id=project_id, script_version_id=vid, kind="preview")
+            db.add(p)
+        p.plan = prod.plan_to_json(plans)
+        p.status = "rendering"
+        p.job_id = ctx.job_id
         db.flush()
         pid = p.id
     units = prod.all_units(plans)
@@ -1058,27 +1238,35 @@ def preview(ctx: JobContext) -> dict[str, Any]:
     with session_scope() as db:
         merged = prod.ChapterPlan(0, "Vorschau", [b for c in plans for b in c.blocks])
         wav = out_dir / "vorschau.wav"
-        prod.mix_chapter(db, project_id, merged, wav, loudnorm=True)
+        prod.mix_chapter(db, project_id, merged, wav, loudnorm=True, abort=abort)
         mp3 = out_dir / "vorschau.mp3"
         project = db.get(Project, project_id)
         assert project is not None
-        prod._ffmpeg(
-            [
-                "ffmpeg",
-                "-nostdin",
-                "-v",
-                "error",
-                "-y",
-                "-i",
-                str(wav),
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "128k",
-                *prod._meta_args(project, "Vorschau", "TESTMODUS" if get_settings().test_mode else ""),
-                str(mp3),
-            ]
-        )
+        with storage.atomic_path(mp3) as tmp:
+            prod._ffmpeg(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(wav),
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "128k",
+                    *prod._meta_args(project, "Vorschau", "TESTMODUS" if get_settings().test_mode else ""),
+                    "-f",
+                    "mp3",
+                    str(tmp),
+                ],
+                abort=abort,
+            )
+        ctx.check()
+        for old in db.scalars(select(ExportFile).where(ExportFile.production_id == pid)).all():
+            db.delete(old)
+        db.flush()
         prod._register(db, pid, "preview", None, "Vorschau", mp3, "")
         wav.unlink(missing_ok=True)
         done_p = db.get(Production, pid)

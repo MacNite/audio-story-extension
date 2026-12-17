@@ -78,7 +78,7 @@ def unload_idle_models() -> None:
     """Entlädt ungenutzte Modelle – nicht nach jedem Satz, sondern nach Leerlaufzeit."""
     if test_mode():
         return
-    for mod in ("asr_whisper", "tts_qwen"):
+    for mod in ("asr_whisper", "diarize_sherpa", "tts_qwen", "tts_piper"):
         try:
             m = __import__(f"hoerwerk.engines.{mod}", fromlist=["unload_if_idle"])
             m.unload_if_idle()

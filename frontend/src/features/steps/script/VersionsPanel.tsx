@@ -24,6 +24,9 @@ const FIELD_LABEL: Record<string, string> = {
   pause_ms: 'Pause',
   sfx: 'Geräusche',
   music: 'Musik',
+  chapter: 'Kapitel',
+  order: 'Reihenfolge',
+  title: 'Titel',
 }
 
 function DiffDialog({
@@ -51,7 +54,7 @@ function DiffDialog({
       <ul className="space-y-3">
         {(q.data ?? []).map((d: DiffEntry) => (
           <li
-            key={`${d.stable_id}-${d.change}`}
+            key={`${d.kind ?? 'block'}-${d.stable_id}-${d.change}`}
             className={cn(
               'rounded-xl border p-3 text-sm',
               d.change === 'added' ? 'border-success/40 bg-success-soft' : d.change === 'removed' ? 'border-danger/40 bg-danger-soft' : 'border-line bg-surface-1',
@@ -61,10 +64,34 @@ function DiffDialog({
               <Badge tone={d.change === 'added' ? 'success' : d.change === 'removed' ? 'danger' : 'info'}>
                 {d.change === 'added' ? 'Hinzugefügt' : d.change === 'removed' ? 'Entfernt' : 'Geändert'}
               </Badge>
-              <span className="text-xs text-muted">{roleName((d.new ?? d.old)?.role_id)}</span>
+              {d.kind === 'chapter' ? (
+                <span className="text-xs font-medium text-muted">Kapitel</span>
+              ) : (
+                <span className="text-xs text-muted">{roleName((d.new ?? d.old)?.role_id)}</span>
+              )}
               {d.fields?.length ? <span className="text-xs text-subtle">Felder: {d.fields.map((f) => FIELD_LABEL[f] ?? f).join(', ')}</span> : null}
             </div>
-            {d.change === 'changed' && d.old && d.new ? (
+            {d.kind === 'chapter' ? (
+              <p>
+                {d.change === 'changed' && d.fields?.includes('title') ? (
+                  <>
+                    <span className="line-through decoration-danger/50">{d.old_title}</span> → {d.new_title}
+                  </>
+                ) : (
+                  (d.new_title ?? d.old_title)
+                )}
+                {d.fields?.includes('order') ? <span className="text-xs text-muted"> – an andere Stelle verschoben</span> : null}
+              </p>
+            ) : d.change === 'changed' && d.old && d.new && !d.fields?.some((f) => f !== 'chapter' && f !== 'order') ? (
+              <div>
+                <p>{d.new.text}</p>
+                <p className="text-xs text-muted">
+                  {d.fields?.includes('chapter')
+                    ? `Verschoben: ${d.old_chapter || '–'} → ${d.new_chapter || '–'}`
+                    : 'Innerhalb des Kapitels verschoben'}
+                </p>
+              </div>
+            ) : d.change === 'changed' && d.old && d.new ? (
               <div className="grid gap-2 md:grid-cols-2">
                 <div>
                   <p className="hw-eyebrow">Vorher</p>
@@ -76,6 +103,11 @@ function DiffDialog({
                   <p>{d.new.text}</p>
                   {d.new.direction ? <p className="text-xs text-muted italic">Regie: {d.new.direction}</p> : null}
                 </div>
+                {d.fields?.includes('chapter') ? (
+                  <p className="text-xs text-muted md:col-span-2">
+                    Kapitel: {d.old_chapter || '–'} → {d.new_chapter || '–'}
+                  </p>
+                ) : null}
               </div>
             ) : (
               <p>{(d.new ?? d.old)?.text}</p>

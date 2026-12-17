@@ -1,72 +1,62 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react'
-import { errorMessage } from '../api/client'
+import { createContext, useCallback, useContext, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { SaveCoordinator, type SaveActions, type SaveError, type SaveSnapshot } from '../lib/saveCoordinator'
 
-export type SaveState = 'idle' | 'saving' | 'saved' | 'error'
+export type { SaveActions, SaveError, SaveSnapshot, SaveState } from '../lib/saveCoordinator'
 
-interface SaveCtx {
-  state: SaveState
-  error: { message: string; hint: string | null } | null
-  lastSavedAt: number | null
-  /** Führt eine Speicheroperation aus; Fehler werden gemerkt und können wiederholt werden. */
-  run: <T>(key: string, fn: () => Promise<T>) => Promise<T | undefined>
-  retryAll: () => void
-}
+export type SaveCtx = SaveSnapshot & SaveActions
 
-interface Failed {
-  fn: () => Promise<unknown>
-  error: { message: string; hint: string | null }
-}
+const Ctx = createContext<SaveCoordinator | null>(null)
 
-const Ctx = createContext<SaveCtx | null>(null)
-
+/** Gemeinsamer Speicherzustand eines Projekts (Statusanzeige, Fehler, Flush vor Freigaben). */
 export function SaveProvider({ children }: { children: ReactNode }) {
-  const [pending, setPending] = useState(0)
-  const [failed, setFailed] = useState<Record<string, Failed>>({})
-  const [lastSavedAt, setLastSavedAt] = useState<number | null>(null)
-
-  const run = useCallback(async <T,>(key: string, fn: () => Promise<T>): Promise<T | undefined> => {
-    setPending((n) => n + 1)
-    setFailed((f) => {
-      if (!(key in f)) return f
-      const next = { ...f }
-      delete next[key]
-      return next
-    })
-    try {
-      const res = await fn()
-      setLastSavedAt(Date.now())
-      return res
-    } catch (err) {
-      const e = errorMessage(err)
-      setFailed((f) => ({ ...f, [key]: { fn: fn as () => Promise<unknown>, error: e } }))
-      return undefined
-    } finally {
-      setPending((n) => Math.max(0, n - 1))
-    }
-  }, [])
-
-  const retryAll = useCallback(() => {
-    for (const [key, f] of Object.entries(failed)) void run(key, f.fn)
-  }, [failed, run])
-
-  const failedList = Object.values(failed)
-  const state: SaveState = pending > 0 ? 'saving' : failedList.length > 0 ? 'error' : lastSavedAt ? 'saved' : 'idle'
-  const firstError = failedList[0]?.error ?? null
-  const value = useMemo(
-    () => ({ state, error: firstError, lastSavedAt, run, retryAll }),
-    [state, firstError, lastSavedAt, run, retryAll],
-  )
-  return <Ctx.Provider value={value}>{children}</Ctx.Provider>
+  const [coordinator] = useState(() => new SaveCoordinator())
+  return <Ctx.Provider value={coordinator}>{children}</Ctx.Provider>
 }
 
-const fallback: SaveCtx = {
-  state: 'idle',
-  error: null,
-  lastSavedAt: null,
-  run: async (_key, fn) => fn(),
-  retryAll: () => {},
-}
+// Außerhalb eines Projekts (z. B. in Tests einzelner Komponenten)
+const fallback = new SaveCoordinator()
 
-export function useSave(): SaveCtx {
+function useCoordinator(): SaveCoordinator {
   return useContext(Ctx) ?? fallback
+}
+
+/** Speicherzustand und Aktionen; rendert bei jeder Zustandsänderung neu. */
+export function useSave(): SaveCtx {
+  const c = useCoordinator()
+  const snap = useSyncExternalStore(c.subscribe, c.getSnapshot, c.getSnapshot)
+  return useMemo(
+    () => ({
+      ...snap,
+      run: c.run,
+      retryAll: c.retryAll,
+      dismiss: c.dismiss,
+      register: c.register,
+      setQueued: c.setQueued,
+      flushAll: c.flushAll,
+    }),
+    [snap, c],
+  )
+}
+
+/** Nur die (stabilen) Aktionen – für Komponenten, die nicht bei jedem Speicherzustand neu rendern sollen. */
+export function useSaveActions(): SaveActions {
+  return useCoordinator()
+}
+
+/** Offener Speicherfehler für genau einen Schlüssel (rendert nur neu, wenn er sich ändert). */
+export function useSaveError(key: string): SaveError | null {
+  const c = useCoordinator()
+  const get = useCallback(() => c.getSnapshot().errors[key] ?? null, [c, key])
+  return useSyncExternalStore(c.subscribe, get, get)
+}
+
+/** Erster offener Speicherfehler, dessen Schlüssel zu `match` passt (stabile Referenz). */
+export function useSaveErrorWhere(match: (key: string) => boolean): SaveError | null {
+  const c = useCoordinator()
+  const get = useCallback(() => {
+    const errors = c.getSnapshot().errors
+    for (const key in errors) if (match(key)) return errors[key]
+    return null
+  }, [c, match])
+  return useSyncExternalStore(c.subscribe, get, get)
 }
