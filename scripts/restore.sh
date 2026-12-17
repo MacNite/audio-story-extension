@@ -17,7 +17,7 @@ if [ "${1:-}" != "--ja" ] || [ $# -ne 3 ]; then
 fi
 DB="$2"
 MEDIA="$3"
-[ -f "$DB" ] && [ -f "$MEDIA" ] || { echo "Sicherungsdateien nicht gefunden." >&2; exit 2; }
+if [ ! -f "$DB" ] || [ ! -f "$MEDIA" ]; then echo "Sicherungsdateien nicht gefunden." >&2; exit 2; fi
 
 cid() {
   $DOCKER ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
