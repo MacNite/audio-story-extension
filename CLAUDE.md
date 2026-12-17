@@ -60,6 +60,9 @@ python3 scripts/make_test_audio.py testdata/generated
 cd backend && E2E_BASE_URL=http://127.0.0.1:8000 E2E_PASSWORD=… E2E_AUDIO_DIR=../testdata/generated \
   uv run python tests/e2e/api_flow.py
 
+# Oberflächentests gegen laufenden Stack (lokal: dev-local.sh + `npx vite preview`)
+cd frontend && E2E_PASSWORD=… E2E_AUDIO_DIR=../testdata/generated npx playwright test --trace off
+
 # Compose / TrueNAS
 scripts/validate_compose.sh                    # alle Varianten + TrueNAS-YAML
 python3 scripts/gen_truenas.py                 # TrueNAS-YAML neu erzeugen (nie von Hand ändern)

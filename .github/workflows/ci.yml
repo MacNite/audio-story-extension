@@ -198,7 +198,7 @@ jobs:
         run: |
           docker run --rm hoerwerk/audio-story-extension-api:ci python -c "import hoerwerk.api.app, hoerwerk.worker.tasks"
           docker run --rm hoerwerk/audio-story-extension-worker-asr:ci python -c "import faster_whisper, sherpa_onnx"
-          docker run --rm hoerwerk/audio-story-extension-worker-tts:ci python -c "import torch, qwen_tts, piper; assert not torch.cuda.is_available(); print('torch', torch.__version__)"
+          docker run --rm hoerwerk/audio-story-extension-worker-tts:ci python -c "import torch, qwen_tts, piper_tts; assert not torch.cuda.is_available(); print('torch', torch.__version__)"
           docker run --rm hoerwerk/audio-story-extension-api:ci ffmpeg -hide_banner -encoders | grep -E " (aac|libmp3lame) "
           docker image ls hoerwerk/*
 
@@ -282,6 +282,13 @@ jobs:
           npx playwright install --with-deps chromium
           E2E_BASE_URL=http://127.0.0.1:8080 E2E_USER=admin E2E_PASSWORD="$HOERWERK_ADMIN_PASSWORD" \
           E2E_AUDIO_DIR=../testdata/generated npx playwright test --trace off
+
+      - name: Sicherung und Wiederherstellung (scripts/backup.sh → Projekt löschen → scripts/restore.sh)
+        working-directory: backend
+        run: |
+          set -a; . ../.env; set +a
+          E2E_BASE_URL=http://127.0.0.1:8080 E2E_PASSWORD="$HOERWERK_ADMIN_PASSWORD" \
+            uv run --frozen python tests/e2e/backup_roundtrip.py
 
       - name: Diagnose bei Fehler (Container-Status und Logs des Test-Stacks)
         if: failure()

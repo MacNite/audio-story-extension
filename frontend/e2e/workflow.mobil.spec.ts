@@ -104,7 +104,7 @@ test('Projekt samt abgeleiteter Stimmdateien löschen', async () => {
   const dialog = page.getByTestId('delete-project-dialog')
   await expect(dialog).toContainText('abgeleiteten Stimmdateien')
   await dialog.getByRole('button', { name: 'Endgültig löschen' }).click()
-  await expect(page.getByText('Projekt gelöscht')).toBeVisible()
+  await expect(page.getByText('Projekt gelöscht', { exact: true })).toBeVisible()
   await expect(page.getByRole('article', { name: `Projekt ${PROJECT_TITLE}` })).toHaveCount(0)
 
   const gone = await page.request.get(`/api/projects/${projectId}`)

@@ -107,6 +107,18 @@ Gesamter Stack im Testmodus ohne Docker: [`scripts/dev-local.sh`](scripts/dev-lo
 Test-Engines, Test-Ollama). Synthetisches Testaudio: `python3 scripts/make_test_audio.py testdata/generated`
 (benötigt `espeak-ng` und `ffmpeg`; erzeugt eigene Texte mit synthetischen Stimmen).
 
+Oberflächentests (Playwright, Desktop + Pixel 7) gegen den laufenden Teststack – lokal mit
+`scripts/dev-local.sh` und der Vorschau des Frontends (`npm run build && npx vite preview`, Port 4173):
+
+```sh
+cd frontend
+npx playwright install chromium        # einmalig
+E2E_PASSWORD=… E2E_AUDIO_DIR=../testdata/generated npx playwright test --trace off
+```
+
+`E2E_BASE_URL` (Standard `http://127.0.0.1:4173`) zeigt auf eine andere Adresse, z. B. den Compose-Teststack.
+Bildschirmfotos landen in `frontend/test-results/screens/` (nur synthetische Testdaten, nicht committen).
+
 ### Testmodus
 
 `HOERWERK_TEST_MODE=true` ersetzt Transkription, Sprechertrennung und Synthese durch deterministische

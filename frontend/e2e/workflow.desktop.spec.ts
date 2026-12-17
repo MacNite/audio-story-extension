@@ -52,7 +52,7 @@ test('Schritt 1: Projekt anlegen, Quellen hochladen, Rechte bestätigen', async 
 
   // Nicht unterstützte Datei wird schon im Browser abgewiesen
   await page.getByTestId('file-input').setInputFiles({ name: 'notizen.txt', mimeType: 'text/plain', buffer: Buffer.from('kein Audio') })
-  await expect(page.getByText('Nicht unterstützt: notizen.txt')).toBeVisible()
+  await expect(page.getByText('Nicht unterstützt: notizen.txt', { exact: true })).toBeVisible()
 
   await page.getByTestId('file-input').setInputFiles([audio('buch-a-leuchtturm.m4b'), audio('buch-b-nebel.mp3')])
   await expect(page.getByTestId('source-card')).toHaveCount(2, { timeout: 60_000 })
@@ -138,7 +138,7 @@ test('Schritt 3: Sprecher zusammenführen, korrigieren und Rollen bestätigen', 
   await dlg.getByTestId('speaker-segment').last().getByRole('checkbox').click()
   await dlg.getByLabel('Anderem Sprecher zuordnen').selectOption({ index: 1 })
   await dlg.getByRole('button', { name: 'Zuordnen' }).click()
-  await expect(page.getByText('1 Abschnitt neu zugeordnet')).toBeVisible()
+  await expect(page.getByText('1 Abschnitt neu zugeordnet', { exact: true })).toBeVisible()
   await dlg.getByRole('button', { name: 'Schließen' }).click()
   await expect(dlg).toBeHidden()
 
