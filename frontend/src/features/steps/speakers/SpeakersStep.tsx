@@ -217,6 +217,9 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
         </EmptyState>
       ) : null}
 
+      {/* Rollen stehen vor der Sprecherliste, damit sie bei vielen erkannten Sprechern nicht ans Seitenende rutschen. */}
+      {overview.data ? <RolesSection projectId={projectId} roles={roles} speakers={speakers} suggestJob={suggestJob.latest} /> : null}
+
       {overview.data?.matches.length ? (
         <section aria-labelledby="matches-title" className="space-y-3">
           <h2 id="matches-title" className="font-display text-xl font-semibold">
@@ -250,8 +253,6 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
           </div>
         </section>
       ) : null}
-
-      {overview.data ? <RolesSection projectId={projectId} roles={roles} speakers={speakers} suggestJob={suggestJob.latest} /> : null}
 
       <ConfirmDialog
         open={rediarize}
