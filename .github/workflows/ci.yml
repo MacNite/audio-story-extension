@@ -214,7 +214,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: backend/uv.lock
 
-      - name: Test-Stack starten (Testmodus, Test-Ollama + Test-Cloud-Formate, nur Web-Port)
+      - name: Test-Stack starten (Testmodus, Test-Ollama + Test-Cloud-Formate, Mock-Geräuschanbieter, nur Web-Port)
         # Alle Einstellungen stehen in .env, damit spätere compose-Aufrufe (Neustart-Test) dieselbe Konfiguration sehen.
         run: |
           {
@@ -229,6 +229,8 @@ jobs:
             echo "HOERWERK_CPU_THREADS=2"
             # Zufälliger Testwert, den nur der Test-Server kennt (kein echter API-Schlüssel)
             echo "HOERWERK_E2E_CLOUD_KEY=$(openssl rand -hex 16)"
+            # Soundstudio: Freesound/Openverse nur als lokaler Mock (fake-sound), zufälliger Testschlüssel
+            echo "HOERWERK_E2E_FREESOUND_KEY=$(openssl rand -hex 16)"
           } > .env
           chmod 600 .env
           $DC up -d --no-build --wait --wait-timeout 300
@@ -244,14 +246,16 @@ jobs:
           # Keine weiteren Ports veröffentlicht
           test "$($DC ps --format '{{.Service}} {{.Publishers}}' | grep -c '0.0.0.0\|127.0.0.1')" -le 1
 
-      - name: API-Gesamtablauf (Upload → Export) inkl. Worker-Neustart
+      - name: API-Gesamtablauf (Upload → Export, Hörspiel mit Soundstudio) inkl. Worker-Neustart
         working-directory: backend
         run: |
           set -a; . ../.env; set +a
           uv sync --frozen
           export E2E_BASE_URL=http://127.0.0.1:8080 E2E_PASSWORD="$HOERWERK_ADMIN_PASSWORD" \
                  E2E_AUDIO_DIR=../testdata/generated E2E_JOB_TIMEOUT=600 E2E_CHECK_SSE=1 \
-                 E2E_RESTART_CMD="cd .. && $DC kill -s SIGKILL worker-tts && $DC up -d --no-build --no-deps worker-tts"
+                 E2E_RESTART_CMD="cd .. && $DC kill -s SIGKILL worker-tts && $DC up -d --no-build --no-deps worker-tts" \
+                 E2E_FREESOUND_KEY="$HOERWERK_E2E_FREESOUND_KEY" \
+                 E2E_SOUND_STATS_CMD="cd .. && $DC exec -T fake-sound python -c 'import sys,urllib.request;sys.stdout.write(urllib.request.urlopen(\"http://127.0.0.1:8099/_stats\").read().decode())'"
           uv run --frozen python tests/e2e/api_flow.py
 
       - name: Abnahme-Werkzeug im Container (Trockenlauf im Testmodus, keine echten Messwerte)
@@ -276,13 +280,14 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Playwright E2E (alle sechs Schritte, Text-KI-Anbieter, Desktop + Mobil)
+      - name: Playwright E2E (alle sieben Schritte, Soundstudio, Text-KI-Anbieter, Desktop + Mobil)
         working-directory: frontend
         run: |
           set -a; . ../.env; set +a
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
           E2E_BASE_URL=http://127.0.0.1:8080 E2E_USER=admin E2E_PASSWORD="$HOERWERK_ADMIN_PASSWORD" \
+          E2E_FREESOUND_KEY="$HOERWERK_E2E_FREESOUND_KEY" \
           E2E_AUDIO_DIR=../testdata/generated npx playwright test --trace off
 
       - name: Sicherung und Wiederherstellung (scripts/backup.sh → Projekt löschen → scripts/restore.sh)

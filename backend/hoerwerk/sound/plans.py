@@ -389,6 +389,16 @@ def approval_problems(db: Session, plan: SoundPlan, settings: SoundSettings) -> 
         ok, why = policy.check(asset.license_code, confirmed=asset.license_confirmed_at is not None)
         if not ok:
             blocking.append({"event_id": ev.id, "kind": "license", "message": f"„{label}“: {why}"})
+            continue
+        if settings.require_confirmation and not ev.manual and not ev.confirmed:
+            # „Geräusche vor Übernahme manuell bestätigen“: automatische Übernahmen prüft ein Mensch
+            blocking.append(
+                {
+                    "event_id": ev.id,
+                    "kind": "unconfirmed",
+                    "message": f"„{label}“ wurde automatisch übernommen – bitte anhören und bestätigen.",
+                }
+            )
     return {"blocking": blocking, "unresolved": unresolved}
 
 

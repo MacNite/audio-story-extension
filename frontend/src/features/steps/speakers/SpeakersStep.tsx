@@ -11,7 +11,8 @@ import { Badge } from '../../../components/ui/Badge'
 import { Button } from '../../../components/ui/Button'
 import { ConfirmDialog } from '../../../components/ui/ConfirmDialog'
 import { EmptyState } from '../../../components/ui/EmptyState'
-import { ErrorBox } from '../../../components/ui/ErrorBox'
+import { ErrorBox, Notice } from '../../../components/ui/ErrorBox'
+import { Field, Input } from '../../../components/ui/Field'
 import { Spinner } from '../../../components/ui/Spinner'
 import { useToast } from '../../../components/ui/Toast'
 import { isActive, upsertJob, useJobsOfKind } from '../../../hooks/useJobs'
@@ -23,6 +24,7 @@ import { ToolPortal } from '../../project/ToolSlot'
 import { clipTrack } from '../common'
 import { RolesSection } from './RolesSection'
 import { SpeakerCard } from './SpeakerCard'
+import { limitSummary, parseSpeakerLimit } from './speakerLimit'
 
 function Glossary() {
   return (
@@ -134,9 +136,41 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
   const byId = useMemo(() => new Map(speakers.map((s) => [s.id, s])), [speakers])
   const sourceById = useMemo(() => new Map((sources.data?.sources ?? []).map((s) => [s.id, s])), [sources.data])
   const diarizing = isActive(diarizeJob.active)
+  // Höchstzahl erkannter Sprecher je Quelle: Projektwert vom Server, bis hier geändert wird
+  const limits = overview.data?.limits
+  const upper = limits?.upper ?? 50
+  const [limitRaw, setLimitRaw] = useState<string | null>(null)
+  const limitText = limitRaw ?? String(limits?.max_speakers ?? 10)
+  const limit = parseSpeakerLimit(limitText, upper)
+  const limited = diarizeJob.latest?.status === 'succeeded' && !diarizeJob.active ? limitSummary(diarizeJob.latest.result) : null
+  const limitField = (
+    <Field
+      label="Höchstens Sprecher je Quelle"
+      help={`Weitere, kleinere Stimmgruppen werden der ähnlichsten Stimme zugeordnet (Standard ${limits?.default ?? 10}, höchstens ${upper}).`}
+      error={limit === null ? `Bitte eine ganze Zahl von 1 bis ${upper} eingeben.` : null}
+      className="w-full max-w-sm text-left"
+    >
+      {({ id, describedBy }) => (
+        <Input
+          id={id}
+          aria-describedby={describedBy}
+          aria-invalid={limit === null || undefined}
+          type="number"
+          inputMode="numeric"
+          min={1}
+          max={upper}
+          step={1}
+          value={limitText}
+          onChange={(e) => setLimitRaw(e.target.value)}
+          className="w-28"
+          data-testid="max-speakers"
+        />
+      )}
+    </Field>
+  )
 
   const diarize = useMutation({
-    mutationFn: (force: boolean) => speakerApi.diarize(projectId, force),
+    mutationFn: (force: boolean) => speakerApi.diarize(projectId, force, limit ?? undefined),
     onSuccess: (job) => {
       upsertJob(qc, job)
       void qc.invalidateQueries({ queryKey: qk.steps(projectId) })
@@ -199,6 +233,12 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
       {diarizeJob.active ? <InlineJob job={diarizeJob.active} /> : null}
       {diarizeJob.latest?.status === 'failed' && !diarizeJob.active ? <InlineJob job={diarizeJob.latest} /> : null}
       {diarize.error ? <ErrorBox error={diarize.error} onRetry={() => diarize.mutate(false)} /> : null}
+      {limited ? (
+        <Notice tone="info" title={`Auf ${limited.limit} Sprecher je Quelle begrenzt`} testId="speaker-limit-notice">
+          {limited.merged} kleinere Stimmgruppen wurden der jeweils ähnlichsten Stimme zugeordnet. Falsch zugeordnete Abschnitte kannst du in
+          einer Sprecherkarte als neuen Sprecher abtrennen – oder „Neu erkennen“ mit einer höheren Höchstzahl starten.
+        </Notice>
+      ) : null}
 
       {overview.isPending ? <Spinner label="Sprecher werden geladen …" /> : null}
       {overview.error ? <ErrorBox error={overview.error} onRetry={() => void overview.refetch()} /> : null}
@@ -208,9 +248,12 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
           icon={<Mic className="size-8" aria-hidden />}
           title="Noch keine Sprecher erkannt"
           action={
-            <Button variant="primary" loading={diarize.isPending} onClick={() => diarize.mutate(false)}>
-              Sprecher erkennen
-            </Button>
+            <div className="flex flex-col items-center gap-3">
+              {limitField}
+              <Button variant="primary" loading={diarize.isPending} disabled={limit === null} onClick={() => diarize.mutate(false)}>
+                Sprecher erkennen
+              </Button>
+            </div>
           }
         >
           Die Sprechererkennung braucht ein Transkript (Schritt 2).
@@ -242,6 +285,11 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
             <h2 id="speakers-title" className="flex-1 font-display text-xl font-semibold">
               Sprecher <span className="text-base text-muted">({speakers.length})</span>
             </h2>
+            {limits ? (
+              <span className="text-xs text-muted" data-testid="speaker-limit">
+                höchstens {limits.max_speakers} je Quelle
+              </span>
+            ) : null}
             <Button size="sm" variant="ghost" icon={<RefreshCw className="size-3.5" aria-hidden />} disabled={diarizing} onClick={() => setRediarize(true)}>
               Neu erkennen
             </Button>
@@ -260,12 +308,14 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
         title="Sprecher neu erkennen?"
         confirmLabel="Neu erkennen"
         danger
+        confirmDisabled={limit === null}
         onConfirm={() => diarize.mutateAsync(true)}
       >
         <p>
           Die Sprechererkennung läuft erneut über alle Quellen. Umbenennungen, Zusammenführungen, Hörproben und manuelle Zuordnungen können dabei
           verloren gehen. Rollen bleiben bestehen, ihre Sprecherzuordnung musst du ggf. erneuern.
         </p>
+        <div className="mt-3">{limitField}</div>
       </ConfirmDialog>
     </div>
   )

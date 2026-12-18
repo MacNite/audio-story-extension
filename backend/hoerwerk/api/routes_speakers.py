@@ -81,8 +81,15 @@ def get_speaker(db: Any, speaker_id: str) -> Speaker:
     return s
 
 
+class DiarizeIn(BaseModel):
+    # Höchstzahl erkannter Sprecher je Quelle; wird am Projekt gespeichert
+    max_speakers: int | None = Field(default=None, ge=1, le=spk.MAX_SPEAKERS_LIMIT)
+
+
 @router.post("/projects/{project_id}/diarize")
-def start_diarization(project_id: str, _: AuthDep, db: DB, force: bool = False) -> dict[str, Any]:
+def start_diarization(
+    project_id: str, _: AuthDep, db: DB, force: bool = False, body: DiarizeIn | None = None
+) -> dict[str, Any]:
     p = get_project(db, project_id)
     if not db.scalar(
         select(Source.id).where(
@@ -91,12 +98,15 @@ def start_diarization(project_id: str, _: AuthDep, db: DB, force: bool = False) 
     ):
         raise UserFacingError("Es gibt noch kein Transkript.", "Starte zuerst die Transkription.")
     p.last_step = max(p.last_step, 3)
-    return job_to_dict(jobs.create_job(db, "diarize", project_id, {"force": force}))
+    if body is not None and body.max_speakers is not None:
+        p.max_speakers = body.max_speakers
+    params = {"force": force, "max_speakers": spk.max_speakers(p.max_speakers)}
+    return job_to_dict(jobs.create_job(db, "diarize", project_id, params))
 
 
 @router.get("/projects/{project_id}/speakers")
 def list_speakers(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
-    get_project(db, project_id)
+    project = get_project(db, project_id)
     speakers = db.scalars(
         select(Speaker)
         .where(Speaker.project_id == project_id, Speaker.merged_into_id.is_(None))
@@ -124,6 +134,11 @@ def list_speakers(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
             if m.speaker_a_id in ids and m.speaker_b_id in ids
         ],
         "roles": [role_to_dict(r) for r in roles],
+        "limits": {
+            "max_speakers": spk.max_speakers(project.max_speakers),
+            "default": spk.max_speakers(),
+            "upper": spk.MAX_SPEAKERS_LIMIT,
+        },
     }
 
 

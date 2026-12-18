@@ -14,15 +14,16 @@
   worker    worker-asr      worker-tts      ollama (intern, optional) oder externe Instanz
   default,  asr             tts
   llm ──────────────────────────────────────▶ optional: externer Text-KI-Anbieter (HTTPS)
+   └────────────────────────────────────────▶ optional: Freesound / Openverse (HTTPS, nur Suchbegriffe)
 ```
 
 | Dienst | Image | Aufgabe |
 |---|---|---|
 | `web` | `audio-story-extension-web` | nginx (unprivilegiert), Sicherheits-Header, CSP, SPA-Fallback |
 | `api` | `audio-story-extension-api` | REST-API (OpenAPI-Schema `/api/openapi.json`), Anmeldung, Uploads, Medien, SSE; führt beim Start Migrationen aus |
-| `worker` | `audio-story-extension-api` | Analyse (FFmpeg/ffprobe), Text-KI-Aufrufe (Rollen, Kapitelnotizen, Bibel, Handlungsplan, Szenen) über Ollama oder einen externen Anbieter |
+| `worker` | `audio-story-extension-api` | Analyse (FFmpeg/ffprobe), Text-KI-Aufrufe (Rollen, Kapitelnotizen, Bibel, Handlungsplan, Szenen, Vertonungsplanung) über Ollama oder einen externen Anbieter; Geräuschsuche und -import (Soundstudio) |
 | `worker-asr` | `audio-story-extension-worker-asr` | Transkription (faster-whisper), Sprecheranalyse (sherpa-onnx), ASR-Modell-Downloads |
-| `worker-tts` | `audio-story-extension-worker-tts` | Qwen3-TTS, Piper, Mischung, Mastering, Export, TTS-Modell-Downloads |
+| `worker-tts` | `audio-story-extension-worker-tts` | Qwen3-TTS, Piper, Mischung (mit Geräusch-, Atmosphären- und Musikspuren), Szenenvorschau, Mastering, Export, TTS-Modell-Downloads |
 | `postgres` | `postgres:17-bookworm` | Datenbank, nur internes Netz |
 | `redis` | `valkey/valkey:9.2-alpine` | Broker, Ereignis-Stream, Sperren; nur internes Netz |
 | `ollama` | `ollama/ollama` | optional (Profil `ollama-intern`), kein veröffentlichter Port |
@@ -90,6 +91,23 @@ Paket `backend/hoerwerk/textai/`, Anleitung für Betreiber in [text-ki.md](text-
 * Tabellen: `textai_profiles`, `textai_secrets`, `textai_task_settings`, `textai_project_policies`,
   `textai_plans`, `textai_consents`, `textai_release_texts`, `textai_usage`, `textai_prices`.
 
+## Hörspiel-Soundstudio
+
+Paket `backend/hoerwerk/sound/`, Anleitung in [soundstudio.md](soundstudio.md).
+
+* **Projekttyp** `audiobook`/`radio_play` und Soundstudio-Einstellungen je Projekt; der Schritt
+  „Soundstudio“ (6) ist optional und liegt vor der Produktion (7).
+* **Planung:** Text-KI-Aufgabe `sound_design` (gleiche Freigabe-, Datenschutz- und Kostenprüfung wie die
+  übrigen Text-KI-Aufgaben) oder regelbasiert aus Regieanweisungen. Die KI liefert nur Ereignisse mit
+  Anker, Art, Priorität und Suchbegriffen – nie Dateien oder URLs.
+* **Suche:** `providers/` (lokale Bibliothek, Freesound, Openverse) hinter einer gemeinsamen
+  Schnittstelle; Bewertung und Ausweichen in `search.py`, Lizenzrichtlinie in `licenses.py`,
+  abgesicherte Downloads (SSRF, Weiterleitungen, Rebinding, Größe, Typ) in `net.py`, Schlüssel in
+  `secrets.py` (wie bei der Text-KI nur in `api`/`worker`).
+* **Pläne:** versioniert je Skriptfassung, Ereignisse an stabilen Block-IDs; Freigabe friert den Stand
+  ein, die Produktion mischt nur freigegebene Pläne (`mix.py`, FFmpeg-Filtergraph mit Ducking).
+* **Credits** (`credits.py`) nur für tatsächlich gemischte Dateien.
+
 ## Datenhaltung
 
 ```
@@ -102,8 +120,10 @@ Paket `backend/hoerwerk/textai/`, Anleitung für Betreiber in [text-ki.md](text-
     voices/<stimme>/design|tests/     Designvarianten, Testsätze
     renders/<xx>/<schlüssel>-<var>.wav  Satz-Cache (Schlüssel aus Text, Stimme, Engine, Parametern)
     previews/                         Vorhören einzelner Blöcke
+    previews/sound/<plan>/<schlüssel>/  Szenenvorschauen des Soundstudios (Mischung und Stems)
     assets/                           Musik und Geräusche (mit Lizenzhinweis)
     exports/<produktion>/             Kapitelmischungen, Master, M4B, MP3, WAV
+  sound-library/<xx>/<sha256>.<ext>   Geräuschbibliothek (inhaltsadressiert, projektübergreifend)
   tmp/                                Arbeitsdateien
 /models/                              Whisper, sherpa-onnx, Qwen3-TTS, Piper (Hugging-Face-Cache)
 ```
@@ -122,6 +142,8 @@ gesamte Projektverzeichnis entfernt, inklusive abgeleiteter Stimmdateien.
   Elternzeilen (`hoerwerk/access.py`). Listen und Live-Ereignisse filtern auf sichtbare Projekte;
   Einrichtung, KI-Anbieter und Benutzer verlangen Administrationsrechte.
 * Pfade werden ausschließlich serverseitig aus IDs gebildet und gegen das Datenverzeichnis geprüft.
+* Medien (`/api/media/…`, Szenenvorschauen, Bibliothek) werden mit HTTP-Range ausgeliefert; mit
+  `?download=1` als Anhang mit serverseitig gebildetem Dateinamen. Inhalte stehen nie in der URL.
 * Uploads: Größenlimit, Endungs-Whitelist, Inhaltsprüfung mit ffprobe, Prüfsumme gegen Duplikate.
 * Logs enthalten keine Inhalte (keine Transkripte oder Skripttexte), nur Auftragsarten, IDs und
   Fehlertypen. Das gilt auch für Text-KI-Anfragen und -Antworten sowie API-Schlüssel.

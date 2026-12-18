@@ -3,6 +3,7 @@ import { Download, Gauge, ListMusic, Pause, Play, RotateCcw, RotateCw, X } from 
 import { sourceApi } from '../../api/endpoints'
 import { qk } from '../../api/keys'
 import { cn } from '../../lib/cn'
+import { downloadUrl } from '../../lib/download'
 import { formatClock } from '../../lib/format'
 import { IconButton } from '../ui/Button'
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuTrigger } from '../ui/Menu'
@@ -57,6 +58,7 @@ export function BottomPlayer({ alwaysVisible }: { alwaysVisible?: boolean }) {
   if (!track && !alwaysVisible) return null
   const duration = p.duration || track?.duration || peaks.data?.duration || 0
   const chapters = track?.chapters ?? []
+  const download = track ? downloadUrl(track.url, track.download) : null
   const back = () => p.seek(Math.max(0, (p.audio?.currentTime ?? 0) - 10))
   const fwd = () => p.seek((p.audio?.currentTime ?? 0) + 10)
   return (
@@ -167,12 +169,14 @@ export function BottomPlayer({ alwaysVisible }: { alwaysVisible?: boolean }) {
               ))}
             </MenuContent>
           </Menu>
-          {track?.download ? (
+          {track && download ? (
             <a
-              href={track.download}
-              className="hidden size-8 items-center justify-center rounded-lg text-muted hover:bg-surface-3 hover:text-fg sm:inline-flex"
-              aria-label="Herunterladen"
+              href={download}
+              download
+              className="inline-flex size-8 items-center justify-center rounded-lg text-muted hover:bg-surface-3 hover:text-fg"
+              aria-label={`„${track.title}“ herunterladen`}
               title="Herunterladen"
+              data-testid="player-download"
             >
               <Download className="size-4" aria-hidden />
             </a>

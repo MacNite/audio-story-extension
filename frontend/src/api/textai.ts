@@ -12,17 +12,33 @@ const enc = encodeURIComponent
 export type ProviderKind = 'ollama' | 'openai' | 'anthropic' | 'gemini' | 'openai_compat'
 export type Locality = 'local' | 'external'
 export type TextAIMode = 'local' | 'hybrid' | 'external'
-export type TaskId = 'suggest_roles' | 'chapter_notes' | 'series_bible' | 'outline' | 'scenes' | 'rewrite_scene'
-export type AiJobKind = 'suggest_roles' | 'bible' | 'outline' | 'scenes' | 'rewrite_scene'
+export type TaskId =
+  | 'suggest_roles'
+  | 'chapter_notes'
+  | 'series_bible'
+  | 'outline'
+  | 'scenes'
+  | 'rewrite_scene'
+  | 'sound_design'
+export type AiJobKind = 'suggest_roles' | 'bible' | 'outline' | 'scenes' | 'rewrite_scene' | 'sound_design'
 export type DataScope = 'local_only' | 'summaries' | 'excerpts'
 
-export const TASK_ORDER: TaskId[] = ['suggest_roles', 'chapter_notes', 'series_bible', 'outline', 'scenes', 'rewrite_scene']
+export const TASK_ORDER: TaskId[] = [
+  'suggest_roles',
+  'chapter_notes',
+  'series_bible',
+  'outline',
+  'scenes',
+  'rewrite_scene',
+  'sound_design',
+]
 export const JOB_TASKS: Record<AiJobKind, TaskId[]> = {
   suggest_roles: ['suggest_roles'],
   bible: ['chapter_notes', 'series_bible'],
   outline: ['outline'],
   scenes: ['scenes'],
   rewrite_scene: ['rewrite_scene'],
+  sound_design: ['sound_design'],
 }
 
 export interface KeyStatus {

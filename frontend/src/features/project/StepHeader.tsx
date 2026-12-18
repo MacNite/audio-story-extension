@@ -7,9 +7,9 @@ import { StepStatusBadge } from '../../components/ui/Badge'
 import { ErrorBox } from '../../components/ui/ErrorBox'
 import { SaveStatus } from '../../components/ui/SaveStatus'
 import { upsertJob } from '../../hooks/useJobs'
-import { isAiJobKind } from '../../components/textai/aiLogic'
+import { isAiJob } from '../../components/textai/aiLogic'
 import { useAiRetry } from '../../components/textai/useAiStart'
-import { STEP_DEFS } from './steps'
+import { STEP_COUNT, stepDef } from './steps'
 
 export function StepHeader({
   n,
@@ -24,7 +24,7 @@ export function StepHeader({
   children?: ReactNode
   projectId: string
 }) {
-  const def = STEP_DEFS[n - 1]
+  const def = stepDef(n)
   const qc = useQueryClient()
   const retry = useMutation({
     mutationFn: (jobId: string) => jobApi.retry(jobId),
@@ -39,7 +39,7 @@ export function StepHeader({
     setAiError(null)
     try {
       const job = await jobApi.get(jobId)
-      if (isAiJobKind(job.kind) && job.project_id) await aiRetry.retry(job, setAiError)
+      if (isAiJob(job) && job.project_id) await aiRetry.retry(job, setAiError)
       else retry.mutate(jobId)
     } catch (err) {
       setAiError(err)
@@ -49,7 +49,10 @@ export function StepHeader({
     <header className="space-y-4 border-b border-line pb-5">
       <div className="flex flex-wrap items-start gap-x-6 gap-y-3">
         <div className="min-w-[min(100%,17rem)] flex-1">
-          <p className="hw-eyebrow">Schritt {String(n).padStart(2, '0')} von 06</p>
+          <p className="hw-eyebrow">
+            Schritt {String(n).padStart(2, '0')} von {String(STEP_COUNT).padStart(2, '0')}
+            {def.optional ? ' · optional' : ''}
+          </p>
           <div className="mt-1 flex flex-wrap items-center gap-3">
             <h1 className="font-display text-2xl font-semibold md:text-3xl">{def.title}</h1>
             {info ? <StepStatusBadge status={info.status} /> : null}

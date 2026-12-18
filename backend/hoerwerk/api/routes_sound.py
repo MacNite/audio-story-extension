@@ -44,7 +44,7 @@ from ..sound import settings as sset
 from ..sound.design import INTENSITY_LABEL
 from ..sound.providers import freesound as fs
 from ..sound.types import PROVIDER_LABEL, SoundProviderError
-from ..textai.plan import start_text_job
+from ..textai.plan import compute_plan, start_text_job
 from .deps import DB, AdminDep, AuthDep, get_project
 from .routes_media import _send
 
@@ -514,7 +514,7 @@ def _start_design(
         raise Conflict(
             "Das Soundstudio ist für dieses Projekt ausgeschaltet.", "In den Einstellungen einschalten."
         )
-    online = autopilot and sset.online_state(db, project, user).allowed
+    online = autopilot and sset.autopilot_online(ss, sset.online_state(db, project, user).allowed)
     extra = {
         "sound_method": body.method,
         "sound_autopilot": autopilot,
@@ -537,6 +537,27 @@ def _start_design(
                 "Alle Szenen sind bereits analysiert.", "Zum Erneuern „Alle Szenen neu analysieren“ wählen."
             )
     return jobs.create_job(db, "sound_design", project.id, {**params, **extra}, dedupe=v.id)
+
+
+def start_auto_plan(db: Any, project: Project, v: ScriptVersion, user: Any) -> Any | None:
+    """Nach der Skriptfreigabe: automatische Vertonungsplanung, wenn sie im Projekt eingeschaltet ist.
+
+    Startet nur, wenn die Text-KI für „Vertonung planen“ lokal arbeitet – eine Übertragung an externe
+    Anbieter braucht immer die Übertragungsvorschau und Freigabe im Soundstudio. Ohne nutzbare Text-KI
+    wird nichts ersetzt (kein stiller Wechsel auf Regieanweisungen)."""
+    ss = sset.project_settings(db, project)
+    if not (ss.enabled and ss.auto_plan):
+        return None
+    body = AnalyzeIn(version_id=v.id, method="ai", only_missing=True)
+    try:
+        tp = compute_plan(db, project.id, "sound_design", _design_params(v, body), with_preview=False)
+        if not tp["subtasks"] or any(
+            st["locality"] == "external" or not st["usable"] for st in tp["subtasks"]
+        ):
+            return None
+        return _start_design(db, project, v, body, user, autopilot=True, plan_id=None)
+    except UserFacingError:
+        return None
 
 
 @router.post("/projects/{project_id}/sound/analyze")
@@ -571,7 +592,7 @@ def autopilot(
         job = _start_design(db, project, v, body, auth.user, autopilot=True, plan_id=plan_id)
         return {"stage": "analyze", "job": job_to_dict(job)}
     assert plan is not None
-    online = sset.online_state(db, project, auth.user).allowed
+    online = sset.autopilot_online(ss, sset.online_state(db, project, auth.user).allowed)
     job = jobs.create_job(
         db,
         "sound_search",
@@ -1089,12 +1110,15 @@ def start_preview(plan_id: str, body: PreviewIn, _: AuthDep, db: DB) -> dict[str
 
 
 @router.get("/sound/plans/{plan_id}/preview/{key}/{track}")
-def preview_track(plan_id: str, key: str, track: str, _: AuthDep, db: DB) -> FileResponse:
+def preview_track(
+    plan_id: str, key: str, track: str, _: AuthDep, db: DB, download: bool = False
+) -> FileResponse:
     plan, _project = _plan_project(db, plan_id)
     if not PREVIEW_KEY.match(key) or track not in PREVIEW_TRACKS:
         raise NotFound("Vorschau")
     path = plans.preview_dir(plan.project_id, plan.id) / key / f"{track}.mp3"
-    return _send(storage.rel(path))
+    name = f"Szenenvorschau {track} {key[:8]}.mp3" if download else None
+    return _send(storage.rel(path), name)
 
 
 # ---------------------------------------------------------------------------
@@ -1164,9 +1188,10 @@ def get_library_asset(asset_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
 
 
 @router.get("/sound/library/{asset_id}/audio")
-def library_audio(asset_id: str, _: AuthDep, db: DB) -> FileResponse:
+def library_audio(asset_id: str, _: AuthDep, db: DB, download: bool = False) -> FileResponse:
     asset = library.get_asset(db, asset_id)
-    return _send(asset.path)
+    name = f"{asset.title[:100]}{Path(asset.path).suffix.lower()}" if download and asset.path else None
+    return _send(asset.path, name)
 
 
 class AssetPatch(BaseModel):

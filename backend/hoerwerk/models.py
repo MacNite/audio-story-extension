@@ -114,6 +114,8 @@ class Project(Base):
     visibility: Mapped[str] = mapped_column(String(16), default="private", server_default="private")
     # "audiobook" | "radio_play" – Altprojekte sind Hörbücher
     kind: Mapped[str] = mapped_column(String(16), default="audiobook", server_default="audiobook")
+    # Höchstzahl erkannter Sprecher je Quelle; None = Standard aus der Konfiguration
+    max_speakers: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = _ts()
 

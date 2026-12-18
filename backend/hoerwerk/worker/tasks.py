@@ -261,6 +261,11 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
             if source_allows(x, "process")
         ]
         color_offset = len(db.scalars(select(Speaker.id).where(Speaker.project_id == project_id)).all())
+        project = db.get(Project, project_id)
+        # Der Wert beim Start gilt (auch bei späterer Änderung am Projekt während des Laufs)
+        stored = project.max_speakers if project else None
+        limit = spk.max_speakers(ctx.params.get("max_speakers") or stored)
+    merged_total = 0
     if not sources:
         raise UserFacingError("Keine transkribierte Quelle gefunden.", "Starte zuerst die Transkription.")
     dia = get_diarizer()
@@ -296,6 +301,13 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
                 )
             t = end
         clusters = cluster_local_speakers(local, s.speaker_cluster_threshold)
+        clusters, merged = spk.limit_clusters(clusters, limit)
+        merged_total += merged
+        if merged:
+            ctx.progress(
+                message=f"{name}: auf {limit} Sprecher begrenzt ({merged} kleine Gruppen zugeordnet)",
+                force=True,
+            )
         with session_scope() as db:
             src = _source(db, sid)
             spk.reset_source_diarization(db, src)
@@ -326,7 +338,12 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
     with session_scope() as db:
         matches = spk.update_matches(db, project_id)
         events.project_event(project_id, "speakers")
-    return {"sources": total, "match_suggestions": matches}
+    return {
+        "sources": total,
+        "match_suggestions": matches,
+        "max_speakers": limit,
+        "merged_by_limit": merged_total,
+    }
 
 
 def cluster_local_speakers(local: list[dict[str, Any]], threshold: float) -> list[dict[str, Any]]:

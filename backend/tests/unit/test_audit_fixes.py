@@ -203,3 +203,44 @@ def test_a03_export_fingerprint_covers_metadata() -> None:
     assert fp != prod.export_fingerprint(project(meta={"author": "B", "narrator": "N"}), mix, ["Kapitel 1"])
     assert fp != prod.export_fingerprint(project(), mix, ["Kapitel Eins"])
     assert fp != prod.export_fingerprint(project(), {"c1": "fp2"}, ["Kapitel 1"])
+
+
+# --- Höchstzahl erkannter Sprecher je Quelle -----------------------------------------------------
+def test_limit_clusters_merges_smallest_into_most_similar() -> None:
+    from hoerwerk.services.speakers import limit_clusters
+
+    def cl(emb: list[float], seconds: float, window: int) -> dict[str, object]:
+        return {
+            "emb": emb,
+            "turns": [(window * 100.0, window * 100.0 + seconds)],
+            "n": 1,
+            "windows": {window},
+        }
+
+    big_a = cl([1.0, 0.0, 0.0], 300, 0)
+    big_b = cl([0.0, 1.0, 0.0], 200, 1)
+    near_a = cl([0.9, 0.1, 0.0], 5, 2)  # Flüstern derselben Person wie A
+    near_b = cl([0.1, 0.95, 0.0], 3, 3)
+    no_emb = cl([], 1, 4)  # ohne Stimmabdruck → größte Gruppe
+    out, merged = limit_clusters([near_b, big_b, no_emb, near_a, big_a], 2)
+    assert merged == 3 and len(out) == 2
+    a, b = out  # nach Sprechzeit sortiert
+    assert sorted(a["turns"]) == [(0.0, 300.0), (200.0, 205.0), (400.0, 401.0)]
+    assert sorted(b["turns"]) == [(100.0, 300.0), (300.0, 303.0)]
+    # Keine Sprechzeit geht verloren; Stimmabdruck bleibt normiert
+    total = sum(e - s for c in out for s, e in c["turns"])
+    assert total == 300 + 200 + 5 + 3 + 1
+    for c in out:
+        assert abs(sum(x * x for x in c["emb"]) - 1.0) < 1e-3
+
+
+def test_limit_clusters_keeps_small_sets_and_clamps() -> None:
+    from hoerwerk.config import get_settings
+    from hoerwerk.services.speakers import MAX_SPEAKERS_LIMIT, limit_clusters, max_speakers
+
+    one = [{"emb": [1.0], "turns": [(0.0, 1.0)], "n": 1, "windows": {0}}]
+    out, merged = limit_clusters(one, 10)
+    assert merged == 0 and out == one
+    assert max_speakers(None) == get_settings().diarization_max_speakers == 10
+    assert max_speakers(3) == 3
+    assert max_speakers(500) == MAX_SPEAKERS_LIMIT

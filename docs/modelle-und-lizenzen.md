@@ -51,6 +51,27 @@ Größenangaben sind ungefähre Downloadgrößen. Der Einrichtungsdialog zeigt d
   OpenAI-kompatible Server); deren Modelle werden nicht heruntergeladen. Ollama-Cloud-Modelle sind
   gesperrt.
 
+## Geräusche, Atmosphären und Musik (Soundstudio)
+
+Das optionale Soundstudio bringt **keine** Geräuschdateien mit. Dateien stammen aus der eigenen
+Bibliothek (Upload mit Rechtebestätigung) oder – nur nach Einrichtung und Freigabe – von Freesound
+(freesound.org, API v2 mit eigenem API-Schlüssel) und Openverse (api.openverse.org, Audio-Suche). Für
+beide gelten deren Nutzungsbedingungen und Anfragegrenzen; Hörwerk nutzt nur die dokumentierten
+Schnittstellen und drosselt Anfragen selbst. Lizenzen werden je Datei gespeichert und geprüft:
+
+| Lizenz | Verwendung |
+|---|---|
+| CC0, Public Domain (PDM) | frei, automatisch übernehmbar |
+| CC BY | mit Namensnennung (Credits), automatisch übernehmbar |
+| CC BY-SA | mit Namensnennung, wenn im Projekt zugelassen (Standard an) |
+| CC BY-NC, CC BY-NC-SA | nie automatisch; manuell nur in nicht kommerziellen Projekten mit „NC zulassen“ |
+| ND-Varianten | gesperrt (die Mischung ist eine Bearbeitung) |
+| eigene Datei | nur mit Rechtebestätigung beim Upload |
+| andere/unbekannt | nie ungeprüft; „andere“ nur nach ausdrücklicher Lizenzbestätigung in der Bibliothek |
+
+Jede Produktion mit Geräuschen erhält `credits.txt`, `credits.json`, `lizenzen.md` und `lizenzen.html` –
+nur für Dateien, die tatsächlich in der Mischung vorkommen. Einzelheiten: [soundstudio.md](soundstudio.md).
+
 ## Software-Abhängigkeiten mit Lizenz-Hinweisen
 
 | Paket | Image | Lizenz | Hinweis |

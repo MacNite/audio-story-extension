@@ -447,3 +447,50 @@ def test_settings_change_resets_approval(api: Any) -> None:
     with session_scope() as db:
         row = db.get(SoundSettings, pid)
         assert row is not None and row.allow_by_sa is False
+
+
+def test_autopilot_searches_and_auto_assignments_need_confirmation(api: Any) -> None:
+    """„Hörspiel automatisch vertonen“ sucht nach der Planung immer (hier nur lokal); in der Stufe
+    „Automatisch“ übernommene Geräusche muss bei „vor Übernahme bestätigen“ ein Mensch bestätigen."""
+    pid = _project(api, "audiobook")
+    api.put(
+        f"/api/projects/{pid}/sound/settings",
+        {"enabled": True, "automation": "automatic", "auto_search": False, "require_confirmation": True},
+    )
+    vid = _script(pid, stable=[f"c{i}" for i in range(len(BLOCKS))])
+    own = _upload(api, title="door knock", freq=470.0, tags="door, knock")
+    r = api.post(f"/api/projects/{pid}/sound/autopilot", {"version_id": vid, "method": "directions"})
+    assert r["stage"] == "analyze"
+    plan_id = _job(api, r["job"])["result"]["plan_id"]
+    plan = api.get(f"/api/sound/plans/{plan_id}")
+    knock = next(e for e in plan["events"] if e["query_en"] == "door knock")
+    assert knock["state"] == "assigned" and knock["library_asset_id"] == own["id"], knock
+    assert knock["manual"] is False and knock["confirmed"] is False
+    # Ohne automatische Online-Suche bleibt die Automatik lokal – auch bei Stufe „Automatisch“ ohne Freigabe
+    summary = [x for x in knock["search_log"] if x["provider"] == "summary"][-1]
+    assert summary["used"] == "local", knock["search_log"]
+    probs = api.get(f"/api/sound/plans/{plan_id}/problems")
+    assert [p["kind"] for p in probs["blocking"] if p["event_id"] == knock["id"]] == ["unconfirmed"]
+    api.post(f"/api/sound/plans/{plan_id}/approve", {"skip_unresolved": True}, expect=409)
+    auto = [e["id"] for e in api.get(f"/api/sound/plans/{plan_id}")["events"] if e["state"] == "assigned"]
+    assert {p["event_id"] for p in probs["blocking"] if p["kind"] == "unconfirmed"} == set(auto)
+    api.post(f"/api/sound/plans/{plan_id}/bulk", {"event_ids": auto, "action": "confirm"})
+    probs = api.get(f"/api/sound/plans/{plan_id}/problems")
+    assert not [p for p in probs["blocking"] if p["kind"] == "unconfirmed"], probs
+    # Ohne Bestätigungspflicht genügt die automatische Übernahme
+    api.post(f"/api/sound/plans/{plan_id}/bulk", {"event_ids": auto, "action": "unconfirm"})
+    api.put(f"/api/projects/{pid}/sound/settings", {"require_confirmation": False})
+    probs = api.get(f"/api/sound/plans/{plan_id}/problems")
+    assert not [p for p in probs["blocking"] if p["kind"] == "unconfirmed"], probs
+
+
+def test_autopilot_online_rule() -> None:
+    from hoerwerk.sound.settings import autopilot_online
+
+    s = SoundSettings(auto_search=False, automation="assisted")
+    assert autopilot_online(s, True) is False, "ohne automatische Online-Suche nur lokal"
+    s.auto_search = True
+    assert autopilot_online(s, True) is True
+    assert autopilot_online(s, False) is False, "nie ohne Freigabe"
+    s.auto_search, s.automation = False, "automatic"
+    assert autopilot_online(s, True) is True

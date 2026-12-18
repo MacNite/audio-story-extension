@@ -12,6 +12,7 @@ import type {
   Me,
   Peaks,
   Project,
+  ProjectKind,
   ProjectVisibility,
   UserAccount,
   ProductionDetail,
@@ -79,13 +80,17 @@ export interface UserCreate {
   password: string
   is_admin?: boolean
   allow_external_ai?: boolean
+  allow_online_sound?: boolean
   must_change_password?: boolean
 }
 
 export const userApi = {
   list: () => api.get<UserAccount[]>('/api/users'),
   create: (body: UserCreate) => api.post<UserAccount>('/api/users', body),
-  patch: (id: string, body: Partial<Pick<UserAccount, 'username' | 'is_admin' | 'disabled' | 'allow_external_ai'>>) =>
+  patch: (
+    id: string,
+    body: Partial<Pick<UserAccount, 'username' | 'is_admin' | 'disabled' | 'allow_external_ai' | 'allow_online_sound'>>,
+  ) =>
     api.patch<UserAccount>(`/api/users/${enc(id)}`, body),
   resetPassword: (id: string, password: string, mustChange = true) =>
     api.post<UserAccount>(`/api/users/${enc(id)}/password`, { password, must_change_password: mustChange }),
@@ -96,15 +101,33 @@ export const userApi = {
 }
 
 // ------------------------------------------------------------------ Projekte
+/** Soundstudio-Optionen beim Anlegen (Online-Zugriffe bleiben trotzdem bis zur Freigabe gesperrt). */
+export interface ProjectSoundOptions {
+  enabled?: boolean
+  use_sfx?: boolean
+  use_ambience?: boolean
+  use_music?: boolean
+  auto_plan?: boolean
+  auto_search?: boolean
+  auto_import?: boolean
+}
+
 export const projectApi = {
   list: () => api.get<Project[]>('/api/projects'),
   get: (id: string) => api.get<Project>(`/api/projects/${enc(id)}`),
   steps: (id: string) => api.get<StepInfo[]>(`/api/projects/${enc(id)}/steps`),
-  create: (title: string, description = '', visibility: ProjectVisibility = 'private') =>
-    api.post<Project>('/api/projects', { title, description, visibility }),
+  create: (
+    title: string,
+    description = '',
+    visibility: ProjectVisibility = 'private',
+    kind: ProjectKind = 'audiobook',
+    sound?: ProjectSoundOptions,
+  ) => api.post<Project>('/api/projects', { title, description, visibility, kind, ...(sound ? { sound } : {}) }),
   patch: (
     id: string,
-    body: Partial<Pick<Project, 'title' | 'description' | 'last_step' | 'visibility'>> & { meta?: Record<string, string> },
+    body: Partial<Pick<Project, 'title' | 'description' | 'last_step' | 'visibility' | 'kind'>> & {
+      meta?: Record<string, string>
+    },
   ) =>
     api.patch<Project>(`/api/projects/${enc(id)}`, body),
   remove: (id: string) => api.delete<{ deleted: boolean; bytes_freed: number }>(`/api/projects/${enc(id)}`),
@@ -182,8 +205,11 @@ export const transcriptApi = {
 
 // ------------------------------------------------------------------ Schritt 3
 export const speakerApi = {
-  diarize: (pid: string, force = false) =>
-    api.post<Job>(`/api/projects/${enc(pid)}/diarize${force ? '?force=true' : ''}`, {}),
+  diarize: (pid: string, force = false, maxSpeakers?: number) =>
+    api.post<Job>(
+      `/api/projects/${enc(pid)}/diarize${force ? '?force=true' : ''}`,
+      maxSpeakers ? { max_speakers: maxSpeakers } : {},
+    ),
   overview: (pid: string) => api.get<SpeakerOverview>(`/api/projects/${enc(pid)}/speakers`),
   segments: (speakerId: string, limit = 500) =>
     api.get<Segment[]>(`/api/speakers/${enc(speakerId)}/segments?limit=${limit}`),
@@ -318,10 +344,11 @@ export const productionApi = {
   benchmark: (pid: string) => api.post<Job>(`/api/projects/${enc(pid)}/production/benchmark`, {}),
   preview: (pid: string, versionId: string) =>
     api.post<Job>(`/api/projects/${enc(pid)}/production/preview`, { version_id: versionId }),
-  start: (pid: string, versionId: string) =>
+  start: (pid: string, versionId: string, withoutSound = false) =>
     api.post<{ production_id: string; job: Job }>(`/api/projects/${enc(pid)}/production/start`, {
       version_id: versionId,
       confirm: true,
+      without_sound: withoutSound,
     }),
   list: (pid: string) => api.get<ProductionSummary[]>(`/api/projects/${enc(pid)}/productions`),
   get: (id: string) => api.get<ProductionDetail>(`/api/productions/${enc(id)}`),

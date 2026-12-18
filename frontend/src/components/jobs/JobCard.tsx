@@ -11,7 +11,7 @@ import { Button } from '../ui/Button'
 import { ProgressBar } from '../ui/ProgressBar'
 import { useToast } from '../ui/Toast'
 import { RemedyActions, UsedTargets } from '../textai/AiStart'
-import { isAiJobKind } from '../textai/aiLogic'
+import { isAiJob } from '../textai/aiLogic'
 import { useAiRetry } from '../textai/useAiStart'
 
 /** Fortschritt eines Auftrags: Schritt, Kapitel, erledigt/gesamt, Restzeit (nur wenn geliefert). */
@@ -71,7 +71,7 @@ export function JobCard({ job, compact }: { job: Job; compact?: boolean }) {
   })
   // Text-KI: Wiederholung über denselben Weg wie der Start (aktuelle Zuordnung, Vorschau, Freigabe)
   const aiRetry = useAiRetry()
-  const isAi = isAiJobKind(job.kind) && !!job.project_id
+  const isAi = isAiJob(job) && !!job.project_id
   const doRetry = () => (isAi ? void aiRetry.retry(job) : retry.mutate())
   const canPause = job.status === 'running' || job.status === 'queued' || job.status === 'waiting'
   return (

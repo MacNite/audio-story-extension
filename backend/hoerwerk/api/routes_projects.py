@@ -180,8 +180,11 @@ def patch(project_id: str, body: ProjectPatch, auth: AuthDep, db: DB) -> dict[st
         # Typwechsel ändert keine Daten; Hörspiel schaltet das Soundstudio ein, Hörbuch lässt es wie es ist
         p.kind = body.kind
         ss = sound_settings.project_settings(db, p)
-        if body.kind == "radio_play":
+        if body.kind == "radio_play" and not ss.enabled:
+            # Erstmals eingeschaltet: Hörspiel-Voreinstellungen (Online-Zugriffe bleiben gesperrt)
             ss.enabled = True
+            ss.use_sfx = ss.use_ambience = True
+            ss.auto_plan = ss.auto_search = True
     p.updated_at = utcnow()
     return project_to_dict(db, p, with_steps=True, viewer=auth.user)
 

@@ -135,6 +135,12 @@ def _oauth(db: Session) -> dict[str, Any] | None:
     return sound_secrets.get_json(db, "freesound_oauth")
 
 
+def autopilot_online(ss: SoundSettings, online_allowed: bool) -> bool:
+    """Online-Suche im Automatikablauf: nur mit Freigabe und eingeschalteter automatischer Online-Suche
+    (bzw. Stufe „Automatisch“). Sonst sucht die Automatik nur in der lokalen Bibliothek."""
+    return bool(online_allowed and (ss.auto_search or ss.automation == "automatic"))
+
+
 def online_state(db: Session, project: Project | None, user: User | None = None) -> OnlineState:
     """Ob Online-Suchen für dieses Projekt (und ggf. dieses Konto) gerade zulässig sind."""
     g = get_global(db)

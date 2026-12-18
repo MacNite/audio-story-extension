@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 import wave
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -264,7 +265,24 @@ def run(api: Api) -> None:
         api.post(f"/api/sources/{s['id']}/transcript/approve")
 
     # ---- Schritt 3 -------------------------------------------------------------------------
-    api.wait(api.post(f"/api/projects/{pid}/diarize"), "Sprecheranalyse")
+    lim = api.get(f"/api/projects/{pid}/speakers")["limits"]
+    ok("Höchstzahl Sprecher: Standard 10 je Quelle", lim["max_speakers"] == 10 == lim["default"], lim)
+    api.req("POST", f"/api/projects/{pid}/diarize", json={"max_speakers": 0}, expect=422)
+    api.req("POST", f"/api/projects/{pid}/diarize", json={"max_speakers": lim["upper"] + 1}, expect=422)
+    j = api.wait(api.post(f"/api/projects/{pid}/diarize", {"max_speakers": 1}), "Sprecheranalyse (max. 1)")
+    sp = api.get(f"/api/projects/{pid}/speakers")
+    per_source = Counter(s["source_id"] for s in sp["speakers"])
+    ok(
+        "Höchstzahl wird je Quelle eingehalten, Rest zugeordnet statt verworfen",
+        set(per_source.values()) == {1}
+        and len(per_source) == 2
+        and (j.get("result") or {}).get("merged_by_limit", 0) >= 1
+        and sp["limits"]["max_speakers"] == 1,
+        (per_source, j.get("result"), sp["limits"]),
+    )
+    api.wait(
+        api.post(f"/api/projects/{pid}/diarize?force=true", {"max_speakers": 10}), "Sprecheranalyse (max. 10)"
+    )
     sp = api.get(f"/api/projects/{pid}/speakers")
     speakers = sp["speakers"]
     ok("Sprecher erkannt (≥3 über beide Bücher)", len(speakers) >= 3, [s["label"] for s in speakers])
@@ -342,6 +360,17 @@ def run(api: Api) -> None:
     )
     au = api.c.get(f"/api/media/jobs/{t['id']}/result")
     ok("Testsatz abspielbar", au.status_code == 200 and au.content[:4] == b"RIFF")
+    dl = api.c.get(f"/api/media/jobs/{t['id']}/result?download=1")
+    cd = dl.headers.get("content-disposition", "")
+    ok(
+        "Testsatz herunterladbar (Anhang mit Dateiname, ohne Inhalt in der URL)",
+        dl.status_code == 200 and cd.startswith("attachment") and "Testsatz" in cd and ".wav" in cd,
+        cd,
+    )
+    ok(
+        "Wiedergabe ohne Download-Schalter bleibt im Player",
+        "attachment" not in au.headers.get("content-disposition", ""),
+    )
 
     lena = by_name["Lena"]
     v_des = api.post(
@@ -356,6 +385,12 @@ def run(api: Api) -> None:
     )
     cands = d["result"]["candidates"]
     ok("Mehrere Designvarianten", len(cands) == 2)
+    dl = api.c.get(f"/api/media/candidates/{cands[0]}?download=1")
+    ok(
+        "Stimmvariante herunterladbar",
+        dl.status_code == 200 and "Stimmvariante" in dl.headers.get("content-disposition", ""),
+        dl.headers.get("content-disposition"),
+    )
     sel = api.post(f"/api/voices/{v_des['id']}/candidates/{cands[1]}/select")
     dv = next(x for x in sel["voice"]["versions"] if x["id"] == sel["version_id"])
     ok(
@@ -641,24 +676,40 @@ def radio_play(api: Api, pid: str) -> None:
         f"/api/blocks/{b_memory['id']}",
         json={"text": "Sie erinnerte sich an das Gewitter von damals."},
     )
-    api.post(f"/api/script-versions/{fork['id']}/approve")
+    appr = api.post(f"/api/script-versions/{fork['id']}/approve")
     vid = fork["id"]
+    ok(
+        "Automatische Planung nach Skriptfreigabe (lokale Text-KI)",
+        (appr.get("sound_job") or {}).get("kind") == "sound_design",
+        appr.get("sound_job"),
+    )
     r = api.c.post(
         f"/api/projects/{pid}/production/start", json={"version_id": vid, "confirm": True}, headers=csrf
     )
     ok("Produktion ohne freigegebenen Vertonungsplan gesperrt", r.status_code == 409, r.text)
 
-    # KI-Vertonung (lokal über die Text-KI-Architektur)
+    # KI-Vertonung (lokal über die Text-KI-Architektur) – nach der Freigabe automatisch gestartet
     params = {"version_id": vid, "only_missing": True}
     tp = api.post(
         f"/api/projects/{pid}/textai/plan?store_plan=false", {"job_kind": "sound_design", "params": params}
     )
     ok("Text-KI-Plan für „Vertonung planen“ (lokal)", tp["external"] is False and tp["subtasks"], tp)
-    job = api.wait(
-        api.post(f"/api/projects/{pid}/sound/analyze", {"version_id": vid, "method": "ai"}),
-        "Vertonung planen",
-    )
+    job = api.wait(appr["sound_job"], "Vertonung planen (automatisch)")
     plan_id = job["result"]["plan_id"]
+    # Automatikablauf: danach wird gesucht (ohne Online-Freigabe nur lokal)
+    follow = job["result"].get("follow_job_id")
+    ok("Automatik sucht nach der Planung", bool(follow), job["result"])
+    api.wait(api.get(f"/api/jobs/{follow}"), "Geräusche suchen (automatisch, lokal)")
+    r = api.c.post(
+        f"/api/projects/{pid}/sound/analyze", json={"version_id": vid, "method": "ai"}, headers=csrf
+    )
+    ok("Bereits analysierte Szenen werden nicht erneut übertragen", r.status_code == 409, r.text)
+    pt = api.get(f"/api/projects/{pid}/textai")
+    ok(
+        "Projekt-KI zeigt die zuletzt genutzte Verbindung für „Vertonung planen“",
+        "sound_design" in (pt.get("last_used") or {}),
+        list(pt.get("last_used") or {}),
+    )
     plan = api.get(f"/api/sound/plans/{plan_id}")
     live = [e for e in plan["events"] if e["state"] != "discarded"]
     queries = [e["query_en"] for e in live]
@@ -838,6 +889,14 @@ def radio_play(api: Api, pid: str) -> None:
         f"/api/sound/plans/{plan_id}/preview/{tl['preview']['key']}/mix", headers={"Range": "bytes=0-99"}
     )
     ok("Vorschau-Spur mit Range-Anfrage", rng.status_code == 206 and len(rng.content) == 100, rng.status_code)
+    dl = api.c.get(f"/api/sound/plans/{plan_id}/preview/{tl['preview']['key']}/mix?download=1")
+    ok(
+        "Szenenvorschau als MP3 herunterladbar",
+        dl.status_code == 200
+        and "attachment" in dl.headers.get("content-disposition", "")
+        and ".mp3" in dl.headers.get("content-disposition", ""),
+        dl.headers.get("content-disposition"),
+    )
     stem = Path(tempfile.mkdtemp()) / "geraeusche.mp3"
     stem.write_bytes(
         api.c.get(f"/api/sound/plans/{plan_id}/preview/{tl['preview']['key']}/geraeusche").content

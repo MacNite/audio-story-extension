@@ -54,6 +54,7 @@ export function Notice({
   icon,
   className,
   action,
+  testId,
 }: {
   tone?: 'info' | 'warning' | 'success' | 'neutral' | 'danger'
   title?: string
@@ -61,6 +62,7 @@ export function Notice({
   icon?: React.ReactNode
   className?: string
   action?: React.ReactNode
+  testId?: string
 }) {
   const t = {
     info: 'border-info/35 bg-info-soft',
@@ -77,7 +79,7 @@ export function Notice({
     danger: 'text-danger',
   }[tone]
   return (
-    <div className={cn('flex items-start gap-3 rounded-xl border px-4 py-3 text-sm', t, className)}>
+    <div className={cn('flex items-start gap-3 rounded-xl border px-4 py-3 text-sm', t, className)} data-testid={testId}>
       {icon ? <span className={cn('mt-0.5 shrink-0', titleColor)}>{icon}</span> : null}
       <div className="min-w-0 flex-1">
         {title ? <p className={cn('font-semibold', titleColor)}>{title}</p> : null}

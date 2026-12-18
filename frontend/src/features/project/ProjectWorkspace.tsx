@@ -18,7 +18,7 @@ import { SaveProvider } from '../../hooks/useSave'
 import type { LiveMode } from '../../lib/live'
 import { cn } from '../../lib/cn'
 import { StepRail } from './StepRail'
-import { STEP_DEFS, stepPath } from './steps'
+import { parseStepParam, stepDef, stepPath } from './steps'
 import { ToolSlotProvider, ToolSlotTarget } from './ToolSlot'
 import type { StepProps } from './stepProps'
 
@@ -28,7 +28,8 @@ const steps: Record<number, React.LazyExoticComponent<(p: StepProps) => React.Re
   3: lazy(() => import('../steps/speakers/SpeakersStep')),
   4: lazy(() => import('../steps/voices/VoicesStep')),
   5: lazy(() => import('../steps/script/ScriptStep')),
-  6: lazy(() => import('../steps/production/ProductionStep')),
+  6: lazy(() => import('../steps/sound/SoundStep')),
+  7: lazy(() => import('../steps/production/ProductionStep')),
 }
 
 function LiveIndicator({ mode }: { mode: LiveMode }) {
@@ -85,9 +86,10 @@ function ToolPanel({ projectId, mode }: { projectId: string; mode: LiveMode }) {
 }
 
 export default function ProjectWorkspace() {
-  const { projectId = '', step = '1' } = useParams()
-  const n = Number.parseInt(step, 10)
-  const valid = Number.isInteger(n) && n >= 1 && n <= 6
+  const { projectId = '', step = 'quellen' } = useParams()
+  const parsed = parseStepParam(step)
+  const n = parsed?.n ?? 1
+  const valid = parsed !== null && !parsed.legacy
   const mode = useLiveEvents(projectId)
   const isLg = useMediaQuery('(min-width: 1024px)')
   const isXl = useMediaQuery('(min-width: 1280px)')
@@ -95,14 +97,17 @@ export default function ProjectWorkspace() {
   const [toolsOpen, setToolsOpen] = useState(false)
   const project = useQuery({ queryKey: qk.project(projectId), queryFn: () => projectApi.get(projectId), enabled: valid })
   const stepsQ = useQuery({ queryKey: qk.steps(projectId), queryFn: () => projectApi.steps(projectId), enabled: valid })
+  const stepTitle = stepDef(n).title
+  const projectTitle = project.data?.title
   useEffect(() => {
-    if (project.data) document.title = `${STEP_DEFS[n - 1]?.title ?? ''} · ${project.data.title} – Hörwerk Studio`
+    if (projectTitle) document.title = `${stepTitle} · ${projectTitle} – Hörwerk Studio`
     return () => {
       document.title = 'Hörwerk Studio'
     }
-  }, [project.data, n])
+  }, [projectTitle, stepTitle])
 
-  if (!valid) return <Navigate to={stepPath(projectId, 1)} replace />
+  // Altformat (Zahlen) und unbekannte Schritte auf die Schlüssel-Adresse umleiten
+  if (!valid) return <Navigate to={stepPath(projectId, parsed?.n ?? 1)} replace />
   if (project.error) {
     return (
       <div className="mx-auto max-w-2xl p-6">
@@ -163,7 +168,7 @@ export default function ProjectWorkspace() {
                   {!isLg ? (
                     <>
                       <span className="text-muted">{String(n).padStart(2, '0')} · </span>
-                      {STEP_DEFS[n - 1].title}
+                      {stepDef(n).title}
                     </>
                   ) : (
                     project.data?.title

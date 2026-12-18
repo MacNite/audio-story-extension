@@ -58,7 +58,6 @@ def sound_design(ctx: JobContext) -> dict[str, Any]:
         intensity = ss.intensity
         use_sfx, use_amb, use_music = bool(ss.use_sfx), bool(ss.use_ambience), bool(ss.use_music)
         plan_id = plan.id
-        auto_search = bool(ss.auto_search)
     run = _task_run(ctx, "sound_design") if method == "ai" else None
     label = _target_label(run) if run else "Regieanweisungen, ohne KI"
     totals = {"added": 0, "removed": 0, "kept": 0, "dropped": 0, "scenes": 0}
@@ -125,7 +124,9 @@ def sound_design(ctx: JobContext) -> dict[str, Any]:
         plan = plans.get_plan(db, plan_id)
         plans.renumber(db, plan, plans.script_index(db, script_svc.get_version(db, vid)))
         follow = None
-        if ctx.params.get("sound_autopilot") and auto_search:
+        # „Hörspiel automatisch vertonen“: nach der Planung immer suchen (lokal; online nur, wenn beim
+        # Start freigegeben und die automatische Online-Suche eingeschaltet war)
+        if ctx.params.get("sound_autopilot"):
             follow = jobs.create_job(
                 db,
                 "sound_search",
@@ -141,7 +142,7 @@ def sound_design(ctx: JobContext) -> dict[str, Any]:
     events.project_event(ctx.project_id or "", "sound")
     result: dict[str, Any] = {"plan_id": plan_id, **totals}
     if run is not None:
-        result["textai"] = run.summary()
+        result["textai"] = [run.summary()]  # wie alle Text-KI-Aufträge: Liste je Teilaufgabe
     if follow is not None:
         result["follow_job_id"] = follow.id
     return result
@@ -222,7 +223,9 @@ def sound_search_job(ctx: JobContext) -> dict[str, Any]:
             if auto and best.score >= min_conf and licenses.auto_importable(best.hit.license_code, policy):
                 try:
                     asset = _resolve_asset(db, best.hit, policy, ctx)
-                    plans.assign_asset(db, ev, asset, ss, manual=False)
+                    # „accept“ = vom Menschen angefordert; sonst automatische Übernahme
+                    # (vor der Freigabe ggf. bestätigungspflichtig)
+                    plans.assign_asset(db, ev, asset, ss, manual=accept)
                     stats["assigned"] += 1
                     continue
                 except (SoundProviderError, UserFacingError) as exc:

@@ -1,22 +1,23 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowRight, BookAudio, Clock, ImagePlus, Loader2, Lock, MoreHorizontal, Pencil, Plus, Trash2, UsersRound } from 'lucide-react'
+import { ArrowRight, BookAudio, Clock, ImagePlus, Loader2, Lock, MoreHorizontal, Pencil, Plus, Trash2, UsersRound, Waves } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { errorMessage } from '../../api/client'
 import { media, projectApi } from '../../api/endpoints'
 import { qk } from '../../api/keys'
-import type { Project, ProjectVisibility } from '../../api/types'
-import { StepStatusBadge } from '../../components/ui/Badge'
+import type { Project, ProjectKind, ProjectVisibility } from '../../api/types'
+import { Badge, StepStatusBadge } from '../../components/ui/Badge'
 import { Button, IconButton } from '../../components/ui/Button'
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog'
 import { Dialog } from '../../components/ui/Dialog'
 import { EmptyState } from '../../components/ui/EmptyState'
 import { ErrorBox } from '../../components/ui/ErrorBox'
-import { Field, Input, Segmented, Textarea } from '../../components/ui/Field'
+import { Checkbox, Field, Input, Segmented, Textarea } from '../../components/ui/Field'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '../../components/ui/Menu'
 import { PageSpinner } from '../../components/ui/Spinner'
 import { useToast } from '../../components/ui/Toast'
 import { useLiveEvents } from '../../hooks/useLiveEvents'
+import { stepPath } from '../project/steps'
 import { VisibilityBadge } from './VisibilityBadge'
 import { VISIBILITY_OPTIONS } from './visibility'
 import { formatBytes, formatDuration, formatRelative, plural } from '../../lib/format'
@@ -101,7 +102,7 @@ function ProjectCard({
     },
   })
   const step = project.current_step
-  const target = `/projekte/${project.id}/schritt/${step?.n ?? project.last_step ?? 1}`
+  const target = stepPath(project.id, step?.n ?? project.last_step ?? 1)
   return (
     <article className="hw-card group flex flex-col overflow-hidden" data-testid="project-card" aria-label={`Projekt ${project.title}`}>
       <div className="relative aspect-[16/9] overflow-hidden bg-surface-3">
@@ -163,8 +164,13 @@ function ProjectCard({
       <div className="flex flex-1 flex-col gap-3 p-4">
         <div>
           <h2 className="line-clamp-2 font-display text-xl font-semibold">{project.title}</h2>
-          <div className="mt-1.5">
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
             <VisibilityBadge project={project} />
+            {project.kind === 'radio_play' ? (
+              <Badge tone="accent" icon={<Waves className="size-3" aria-hidden />}>
+                Hörspiel
+              </Badge>
+            ) : null}
           </div>
           {project.description ? <p className="mt-1 line-clamp-2 text-sm text-muted">{project.description}</p> : null}
         </div>
@@ -208,21 +214,36 @@ function ProjectCard({
   )
 }
 
+const KIND_OPTIONS: { value: ProjectKind; label: string }[] = [
+  { value: 'audiobook', label: 'Hörbuch' },
+  { value: 'radio_play', label: 'Hörspiel' },
+]
+
 function CreateProjectDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [visibility, setVisibility] = useState<ProjectVisibility>('private')
+  const [kind, setKind] = useState<ProjectKind>('audiobook')
+  const [sound, setSound] = useState({ use_sfx: true, use_ambience: true, use_music: false, auto_plan: true })
   const navigate = useNavigate()
   const qc = useQueryClient()
   const m = useMutation({
-    mutationFn: () => projectApi.create(title.trim(), description.trim(), visibility),
+    mutationFn: () =>
+      projectApi.create(
+        title.trim(),
+        description.trim(),
+        visibility,
+        kind,
+        kind === 'radio_play' ? { enabled: true, ...sound, auto_search: sound.auto_plan } : undefined,
+      ),
     onSuccess: (p) => {
       void qc.invalidateQueries({ queryKey: qk.projects })
       onOpenChange(false)
       setTitle('')
       setDescription('')
       setVisibility('private')
-      navigate(`/projekte/${p.id}/schritt/1`)
+      setKind('audiobook')
+      navigate(stepPath(p.id, 1))
     },
   })
   return (
@@ -258,6 +279,24 @@ function CreateProjectDialog({ open, onOpenChange }: { open: boolean; onOpenChan
         <Field label="Beschreibung (optional)">
           {({ id }) => <Textarea id={id} value={description} maxLength={4000} onChange={(e) => setDescription(e.target.value)} rows={3} />}
         </Field>
+        <div className="space-y-1.5">
+          <span className="hw-label">Projekttyp</span>
+          <Segmented label="Projekttyp" value={kind} options={KIND_OPTIONS} onChange={setKind} />
+          <p className="text-sm text-muted" data-testid="kind-help">
+            {kind === 'audiobook'
+              ? 'Erzähler und Figurenstimmen wie bisher. Das Soundstudio bleibt aus und kann später eingeschaltet werden.'
+              : 'Szenen mit Dialogen, Geräuschen und Atmosphäre. Die Vertonung wird automatisch geplant; Online-Geräuschsuchen nur nach ausdrücklicher Freigabe.'}
+          </p>
+          {kind === 'radio_play' ? (
+            <div className="grid gap-2 rounded-xl border border-line p-3 sm:grid-cols-2" data-testid="radio-options">
+              <Checkbox checked={sound.use_sfx} onCheckedChange={(v) => setSound((s) => ({ ...s, use_sfx: v }))} label="Geräusche" />
+              <Checkbox checked={sound.use_ambience} onCheckedChange={(v) => setSound((s) => ({ ...s, use_ambience: v }))} label="Atmosphäre" />
+              <Checkbox checked={sound.use_music} onCheckedChange={(v) => setSound((s) => ({ ...s, use_music: v }))} label="Musik (optional)" />
+              <Checkbox checked={sound.auto_plan} onCheckedChange={(v) => setSound((s) => ({ ...s, auto_plan: v }))} label="Vertonung automatisch planen" />
+              <p className="text-xs text-muted sm:col-span-2">Alle Optionen sind später im Soundstudio änderbar.</p>
+            </div>
+          ) : null}
+        </div>
         <div className="space-y-1.5">
           <span className="hw-label">Sichtbarkeit</span>
           <Segmented label="Sichtbarkeit" value={visibility} options={VISIBILITY_OPTIONS} onChange={setVisibility} />

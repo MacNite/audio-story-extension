@@ -1,7 +1,8 @@
 # Sicherung und Wiederherstellung
 
 Gesichert werden müssen **Datenbank** und **Mediendaten** (`/data`: Originale, Transkript-Stände,
-Hörproben, Stimmversionen, Renderings, Exporte). Modelle und der Ollama-Cache lassen sich jederzeit neu
+Hörproben, Stimmversionen, Renderings, Exporte, Szenenvorschauen und die Geräuschbibliothek
+`/data/sound-library` des Soundstudios). Modelle und der Ollama-Cache lassen sich jederzeit neu
 laden und müssen nicht gesichert werden.
 
 **Text-KI-Schlüssel gesondert:** Die Datenbank enthält im Browser eingegebene API-Schlüssel nur
@@ -11,7 +12,8 @@ verschlüsselt. Der **Master-Schlüssel** (`hoerwerk_textai_master_key`) und die
 (z. B. Passwortmanager oder verschlüsselter Offline-Datenträger), nie zusammen mit dem Datenbank-Dump
 am selben ungeschützten Ort. Ohne Master-Schlüssel bleiben gespeicherte API-Schlüssel nach einer
 Wiederherstellung gesperrt; lokale Funktionen laufen weiter, die Schlüssel lassen sich neu eingeben.
-Rotation: [text-ki.md](text-ki.md#master-schlüssel-sichern-und-rotieren).
+Rotation: [text-ki.md](text-ki.md#master-schlüssel-sichern-und-rotieren). Dasselbe gilt für die
+Schlüssel der Online-Geräuschsuche (`hoerwerk_sound_key_*`, siehe [soundstudio.md](soundstudio.md)).
 
 Sicherungen enthalten Hörbücher, Transkripte und Stimmdaten. Legen Sie sie nur an sicheren Orten ab,
 verschlüsselt, wenn sie den Server verlassen.

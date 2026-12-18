@@ -77,6 +77,8 @@ class Settings(BaseSettings):
     speaker_match_threshold: float = 0.62
     # Ähnlichkeit, ab der fensterweise erkannte Sprecher zu einer Person gruppiert werden
     speaker_cluster_threshold: float = 0.72
+    # Höchstzahl erkannter Sprecher je Quelle (Standard für neue Projekte; je Projekt in Schritt 3 änderbar)
+    diarization_max_speakers: int = 10
 
     # --- Text-KI (Ollama) ---
     ollama_url: str = "http://ollama:11434"

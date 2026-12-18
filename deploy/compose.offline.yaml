@@ -6,11 +6,18 @@
 # („egress“). Danach sind weder Modell-Downloads noch externe Text-KI-Anbieter noch eine Ollama-Instanz
 # im LAN erreichbar – nur der interne Ollama-Dienst. Für neue Modelle oder externe Anbieter die Datei
 # wieder weglassen. Die Weboberfläche bleibt wie gewohnt erreichbar.
+#
+# Soundstudio: HOERWERK_SOUND_OFFLINE sperrt die Online-Geräuschsuche (Freesound, Openverse) zusätzlich
+# serverseitig; die Oberfläche zeigt „offline konfiguriert“. Die lokale Bibliothek bleibt nutzbar.
 services:
   api:
     networks: !override [internal]
+    environment:
+      HOERWERK_SOUND_OFFLINE: "true"
   worker:
     networks: !override [internal]
+    environment:
+      HOERWERK_SOUND_OFFLINE: "true"
   worker-asr:
     networks: !override [internal]
   worker-tts:
