@@ -3,15 +3,29 @@ import { ApiError } from '../../api/client'
 import type { AiJobKind, TaskRunSummary } from '../../api/textai'
 import type { Job } from '../../api/types'
 
-export const AI_JOB_KINDS: readonly AiJobKind[] = ['suggest_roles', 'bible', 'outline', 'scenes', 'rewrite_scene']
+export const AI_JOB_KINDS: readonly AiJobKind[] = ['suggest_roles', 'bible', 'outline', 'scenes', 'rewrite_scene', 'sound_design']
 
 export function isAiJobKind(kind: string): kind is AiJobKind {
   return (AI_JOB_KINDS as readonly string[]).includes(kind)
 }
 
-/** Vom Nutzer gesetzte Auftragsparameter (interne `_…`-Felder bleiben beim Server). */
+/**
+ * Läuft dieser Auftrag über die Text-KI (Plan → Vorschau → Freigabe)? Die Geräuschplanung aus
+ * Regieanweisungen (`sound_method: directions`) ist regelbasiert und braucht keine Freigabe.
+ */
+export function isAiJob(job: Pick<Job, 'kind' | 'params'>): boolean {
+  if (!isAiJobKind(job.kind)) return false
+  return !(job.kind === 'sound_design' && (job.params ?? {}).sound_method === 'directions')
+}
+
+/**
+ * Vom Nutzer gesetzte Auftragsparameter. Interne `_…`-Felder und serverseitige Steuerangaben des
+ * Soundstudios (`sound_…`) gehören nicht zum Freigabeumfang und bleiben beim Server.
+ */
 export function userParams(job: Pick<Job, 'params'>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(job.params ?? {}).filter(([k]) => !k.startsWith('_')))
+  return Object.fromEntries(
+    Object.entries(job.params ?? {}).filter(([k]) => !k.startsWith('_') && !k.startsWith('sound_')),
+  )
 }
 
 export function apiCode(err: unknown): string | null {
@@ -47,6 +61,7 @@ const TASK_LABEL: Record<string, string> = {
   outline: 'Handlung planen',
   scenes: 'Szenen schreiben',
   rewrite_scene: 'Szene überarbeiten',
+  sound_design: 'Vertonung planen',
 }
 
 export function taskLabel(task: string): string {

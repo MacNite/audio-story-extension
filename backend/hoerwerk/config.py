@@ -77,6 +77,8 @@ class Settings(BaseSettings):
     speaker_match_threshold: float = 0.62
     # Ähnlichkeit, ab der fensterweise erkannte Sprecher zu einer Person gruppiert werden
     speaker_cluster_threshold: float = 0.72
+    # Höchstzahl erkannter Sprecher je Quelle (Standard für neue Projekte; je Projekt in Schritt 3 änderbar)
+    diarization_max_speakers: int = 10
 
     # --- Text-KI (Ollama) ---
     ollama_url: str = "http://ollama:11434"
@@ -104,6 +106,25 @@ class Settings(BaseSettings):
     textai_retry_max_wait_seconds: int = 60
     # Nur Testmodus: Cloud-Adapter sprechen den lokalen Test-Server an (sichtbar markiert)
     textai_test_cloud_base: str = ""
+
+    # --- Soundstudio: Geräuschanbieter (Freesound, Openverse) ---
+    # Globale Offline-Konfiguration: sperrt jeden Online-Geräuschzugriff serverseitig (compose.offline)
+    sound_offline: bool = False
+    # Zusätzlich erlaubte Download-Hosts, kommagetrennt (".beispiel.org" = inklusive Subdomains)
+    sound_download_hosts: str = ""
+    sound_max_download_bytes: int = 200 * 1024**2
+    sound_max_preview_bytes: int = 25 * 1024**2
+    sound_max_duration_seconds: int = 1800
+    sound_timeout_seconds: int = 20
+    sound_download_timeout_seconds: int = 300
+    sound_cache_hours: int = 168
+    # Eigene, vorsichtige Grenzen unterhalb der dokumentierten Anbieterlimits
+    sound_freesound_per_minute: int = 50
+    sound_openverse_per_minute: int = 20
+    # Bibliotheksgrenze (Geräusche, projektübergreifend)
+    sound_library_max_bytes: int = 20 * 1024**3
+    # Nur Testmodus: alle Anbieter gegen den lokalen Mock-Server (sichtbar markiert)
+    sound_test_base: str = ""
 
     # --- Sprachsynthese ---
     tts_clone_model: str = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"

@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { Api, PROJECT_TITLE, expectNoHorizontalOverflow, login, shot } from './helpers'
 
 /**
- * Mobile Ansicht (Pixel 7): alle sechs Schritte des im Desktop-Ablauf erzeugten Projekts über die
+ * Mobile Ansicht (Pixel 7): alle sieben Schritte des im Desktop-Ablauf erzeugten Projekts über die
  * einklappbaren Bereiche bedienen, Überlauf prüfen, hellen Modus prüfen und das Projekt
  * zum Schluss samt abgeleiteter Dateien löschen.
  */
@@ -12,12 +12,14 @@ let page: Page
 let projectId = ''
 
 const STEPS = [
-  { n: 1, title: 'Quellen', probe: 'source-card' },
-  { n: 2, title: 'Transkript', probe: 'segment' },
-  { n: 3, title: 'Sprecher & Hörproben', probe: 'speaker-card' },
-  { n: 4, title: 'Stimmenstudio', probe: 'role-voice-card' },
-  { n: 5, title: 'Skript', probe: 'script-block' },
-  { n: 6, title: 'Produktion', probe: 'production-card' },
+  { n: 1, key: 'quellen', title: 'Quellen', probe: 'source-card' },
+  { n: 2, key: 'transkript', title: 'Transkript', probe: 'segment' },
+  { n: 3, key: 'sprecher', title: 'Sprecher & Hörproben', probe: 'speaker-card' },
+  { n: 4, key: 'stimmen', title: 'Stimmenstudio', probe: 'role-voice-card' },
+  { n: 5, key: 'skript', title: 'Skript', probe: 'script-block' },
+  // Hörbuchprojekt: das optionale Soundstudio ist aus und bietet das Einschalten an
+  { n: 6, key: 'soundstudio', title: 'Soundstudio', probe: 'sound-optional' },
+  { n: 7, key: 'produktion', title: 'Produktion', probe: 'production-card' },
 ] as const
 
 test.beforeAll(async ({ browser }) => {
@@ -36,7 +38,7 @@ test('Projektübersicht auf dem Telefon', async () => {
   await expectNoHorizontalOverflow(page)
   await shot(page, 'mobil-00-projekte')
   await card.getByRole('button', { name: `Weiterarbeiten an ${PROJECT_TITLE}` }).click()
-  await expect(page).toHaveURL(/\/projekte\/[^/]+\/schritt\/\d$/)
+  await expect(page).toHaveURL(/\/projekte\/[^/]+\/schritt\/[a-z]+$/)
   projectId = /\/projekte\/([^/]+)/.exec(page.url())![1]
 })
 
@@ -49,7 +51,7 @@ for (const step of STEPS) {
     await expect(drawer).toBeVisible()
     await drawer.getByTestId(`step-link-${step.n}`).click()
     await expect(drawer).toBeHidden()
-    await expect(page).toHaveURL(new RegExp(`/schritt/${step.n}$`))
+    await expect(page).toHaveURL(new RegExp(`/schritt/${step.key}$`))
     await expect(page.getByRole('heading', { level: 1, name: step.title })).toBeVisible()
     await expect(page.getByTestId(step.probe).first()).toBeVisible()
     await expectNoHorizontalOverflow(page)
@@ -66,11 +68,12 @@ test('Werkzeuge, Player und Transkriptsuche mobil', async () => {
   await tools.getByRole('button', { name: 'Schließen' }).click()
   await expect(tools).toBeHidden()
 
-  // Export im Player abspielen (Schritt 6 ist geöffnet)
+  // Export im Player abspielen (Schritt 7 ist geöffnet)
   const m4b = page.locator('[data-testid="export-row"][data-kind="m4b"]').first()
   await m4b.getByRole('button', { name: /abspielen$/ }).click()
   await expect(page.getByTestId('player-title')).toContainText(/Hörbuch|M4B|Sandvik/)
   await expect(page.getByTestId('player-toggle')).toBeVisible()
+  await expect(page.getByTestId('player-download')).toBeVisible()
   await expectNoHorizontalOverflow(page)
 
   // Transkriptsuche auf kleinem Bildschirm
@@ -102,9 +105,9 @@ test('Text-KI-Einrichtung mobil: Anbieter, Aufgaben als beschriftete Formulare',
 
   await page.getByTestId('setup-tab-ki-aufgaben').click()
   await expect(page).toHaveURL(/#ki-aufgaben$/)
-  // Mobil keine Tabelle, sondern beschriftete Formulare: globaler Standard plus sechs Aufgaben
+  // Mobil keine Tabelle, sondern beschriftete Formulare: globaler Standard plus sieben Aufgaben
   await expect(page.getByTestId('task-table')).toHaveCount(0)
-  for (const t of ['suggest_roles', 'chapter_notes', 'series_bible', 'outline', 'scenes', 'rewrite_scene']) {
+  for (const t of ['suggest_roles', 'chapter_notes', 'series_bible', 'outline', 'scenes', 'rewrite_scene', 'sound_design']) {
     await expect(page.locator(`section[data-testid="task-row"][data-task="${t}"]`)).toHaveCount(1)
   }
   await expect(page.locator('section[data-testid="task-row"][data-task="outline"]').getByLabel('Verbindung')).toBeVisible()
@@ -127,7 +130,7 @@ test('Projekt-KI mobil: über die Werkzeuge erreichbar, Übertragungsvorschau ab
   await api.put(`/api/projects/${projectId}/textai/tasks/suggest_roles`, { profile_id: prof.id })
 
   try {
-    await page.goto(`/projekte/${projectId}/schritt/3`)
+    await page.goto(`/projekte/${projectId}/schritt/sprecher`)
     await page.getByTestId('open-tools').click()
     const tools = page.getByTestId('tools-drawer')
     await tools.getByTestId('open-project-ki').click()
@@ -138,7 +141,7 @@ test('Projekt-KI mobil: über die Werkzeuge erreichbar, Übertragungsvorschau ab
     await expectNoHorizontalOverflow(page)
     await shot(page, 'mobil-09-projekt-ki')
 
-    await page.goto(`/projekte/${projectId}/schritt/3`)
+    await page.goto(`/projekte/${projectId}/schritt/sprecher`)
     await expect(page.locator('[data-testid="ai-target-line"][data-task="suggest_roles"]')).toContainText('Extern · OpenAI Mobil')
     const jobs = async () =>
       (await api.get<Array<{ kind: string }>>(`/api/jobs?project_id=${projectId}`)).filter((j) => j.kind === 'suggest_roles').length

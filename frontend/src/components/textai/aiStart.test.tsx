@@ -8,7 +8,7 @@ import { ApiError, setFetch } from '../../api/client'
 import { costLabel, targetLabel, type Plan, type PlanSubtask } from '../../api/textai'
 import type { Job } from '../../api/types'
 import { ToastProvider } from '../ui/Toast'
-import { apiCode, isAiJobKind, userParams } from './aiLogic'
+import { apiCode, isAiJob, isAiJobKind, userParams } from './aiLogic'
 import { useAiStart } from './useAiStart'
 
 function subtask(over: Partial<PlanSubtask>): PlanSubtask {
@@ -209,6 +209,15 @@ describe('Anzeigehilfen', () => {
     expect(isAiJobKind('bible')).toBe(true)
     expect(isAiJobKind('transcribe')).toBe(false)
     expect(userParams({ params: { version_id: 'v', _textai: { x: 1 } } })).toEqual({ version_id: 'v' })
+    // Steuerangaben des Soundstudios gehören nicht zum Freigabeumfang
+    expect(userParams({ params: { version_id: 'v', only_missing: true, sound_plan_id: 'p', sound_method: 'ai' } })).toEqual({
+      version_id: 'v',
+      only_missing: true,
+    })
+    expect(isAiJobKind('sound_design')).toBe(true)
+    expect(isAiJob({ kind: 'sound_design', params: { sound_method: 'ai' } })).toBe(true)
+    expect(isAiJob({ kind: 'sound_design', params: { sound_method: 'directions' } })).toBe(false)
+    expect(isAiJob({ kind: 'sound_search', params: {} })).toBe(false)
     expect(apiCode(new ApiError(409, 'x', null, { code: 'budget' }))).toBe('budget')
     expect(apiCode(new Error('x'))).toBeNull()
   })

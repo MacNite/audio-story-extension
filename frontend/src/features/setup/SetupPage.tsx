@@ -21,6 +21,7 @@ import { missingRequired, SETUP_TABS, tabFromHash, type SetupTab } from './setup
 import { TaskAssignment } from './TaskAssignment'
 import { TextAIProviders } from './TextAISection'
 import { useTextAIOverview } from './textaiLabels'
+import { SoundSetupSection } from './SoundSetupSection'
 import { UsageSection } from './UsageSection'
 
 const GROUP_LABEL: Record<string, string> = {
@@ -306,6 +307,9 @@ export default function SetupPage() {
             </TabsContent>
             <TabsContent value="ki-verbrauch" className="space-y-6 pt-5">
               <UsageSection />
+            </TabsContent>
+            <TabsContent value="soundstudio" className="space-y-6 pt-5">
+              <SoundSetupSection />
             </TabsContent>
           </Tabs>
         </>

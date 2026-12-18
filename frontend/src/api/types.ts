@@ -10,6 +10,8 @@ export type StepStatus =
   | 'veraltet'
   | 'fehler'
   | 'gesperrt'
+  /** Optionaler Schritt (Soundstudio bei Hörbüchern) – blockiert nichts. */
+  | 'optional'
 
 export interface StepError {
   job_id: string
@@ -30,6 +32,7 @@ export interface StepInfo {
 }
 
 export type ProjectVisibility = 'private' | 'shared'
+export type ProjectKind = 'audiobook' | 'radio_play'
 
 export interface Project {
   id: string
@@ -46,6 +49,10 @@ export interface Project {
   speakers_confirmed_at: string | null
   /** private: nur der Eigentümer; shared: alle angemeldeten Benutzer */
   visibility: ProjectVisibility
+  /** Hörbuch (bisheriger Ablauf) oder Hörspiel (Soundstudio standardmäßig an) */
+  kind: ProjectKind
+  /** Soundstudio für dieses Projekt eingeschaltet */
+  sound_enabled: boolean
   owner: { id: string; username: string } | null
   is_owner: boolean
   /** Eigentümer oder Administration: Sichtbarkeit, KI-Datenumfang, Löschen */
@@ -284,6 +291,8 @@ export interface SpeakerOverview {
   speakers: Speaker[]
   matches: SpeakerMatch[]
   roles: Role[]
+  /** Höchstzahl erkannter Sprecher je Quelle (Projektwert, Standard, Obergrenze) */
+  limits: { max_speakers: number; default: number; upper: number }
 }
 
 // ---------------------------------------------------------------- Schritt 4
@@ -623,6 +632,8 @@ export interface ProductionSummary {
   job: Job | null
   stale_reasons: string[]
   exports: ExportFile[]
+  /** Eingemischter Vertonungsplan (Soundstudio); null = ohne Geräusche produziert */
+  sound?: { plan_number: number | null; events: number } | null
 }
 
 export interface RenderVariant {
@@ -742,6 +753,8 @@ export interface Me {
   is_admin: boolean
   /** Darf Übertragungen an externe Text-KI freigeben (Administration immer). */
   allow_external_ai: boolean
+  /** Darf Online-Geräuschsuchen (Freesound/Openverse) für Projekte freigeben (Administration immer). */
+  allow_online_sound: boolean
   /** Neues Konto oder zurückgesetztes Passwort: erst ein eigenes Passwort festlegen. */
   must_change_password: boolean
 }
@@ -752,6 +765,7 @@ export interface UserAccount {
   is_admin: boolean
   disabled: boolean
   allow_external_ai: boolean
+  allow_online_sound: boolean
   must_change_password: boolean
   created_at: string | null
   last_login_at: string | null

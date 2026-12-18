@@ -19,6 +19,14 @@ Gültigkeit geprüft. Ändern Sie sie nie von Hand im Repository, sondern über 
 > Synthese, Export) bleibt immer auf dem NAS. Einzelheiten, API-Schlüssel, Freigaben und Kosten:
 > [text-ki.md](text-ki.md).
 
+> **Hörspiel-Soundstudio:** Die Online-Geräuschsuche (Freesound, Openverse) ist nach Installation und
+> Update gesperrt (Modus „Nur lokal“) und wird nur in der Einrichtung freigegeben; übertragen werden dann
+> ausschließlich Suchbegriffe. Einstellungen stehen im Block `x-sound-env` (`HOERWERK_SOUND_OFFLINE`
+> sperrt die Online-Suche vollständig, `HOERWERK_SOUND_LIBRARY_MAX_BYTES` begrenzt die Geräuschbibliothek
+> unter `hoerwerk/data/sound-library`). Freesound-Schlüssel wie die Text-KI-Schlüssel als Datei
+> `hoerwerk_sound_key_freesound` in `hoerwerk/secrets` (Eigentümer 568, Rechte 0400) oder in der
+> Einrichtung. Einzelheiten: [soundstudio.md](soundstudio.md).
+
 > **Wichtig zur Rechenleistung:** Alles läuft auf der CPU. Transkription, Stimmdesign und vor allem die
 > Sprachsynthese mit Qwen3-TTS sind auf CPUs langsam. Hörwerk misst die tatsächliche Geschwindigkeit
 > Ihres Servers mit einer Probesynthese und zeigt erst danach eine Laufzeitschätzung. Dieses Dokument
@@ -121,6 +129,8 @@ Optional anpassen:
 * `HOERWERK_ASR_MODEL` – Whisper-Größe (`small` Standard; `base` schneller, `medium` genauer, langsamer).
   Steht im gemeinsamen Block `x-env`, damit Einrichtung (`api`) und `worker-asr` dasselbe Modell prüfen
   bzw. laden – nicht nur beim `worker-asr` setzen, sonst meldet die Einrichtung das Modell dauerhaft als fehlend.
+* `HOERWERK_DIARIZATION_MAX_SPEAKERS` – Standard-Höchstzahl erkannter Sprecher je Quelle (10, bei Bedarf im
+  Block `x-env` ergänzen). Meist genügt es, den Wert je Projekt in Schritt 3 zu ändern.
 * `HOERWERK_TEXTAI_ALLOWED_TARGETS` – nur für **eigene** OpenAI-kompatible Server oder ein zusätzliches
   Ollama: kommagetrennte Freigabeliste genauer Ziele mit Port, z. B. `"192.168.1.30:8000=lokal"`. Cloud-Anbieter
   brauchen keinen Eintrag (feste HTTPS-Adressen). Siehe [text-ki.md](text-ki.md#eigene-server-freigabeliste).
@@ -177,8 +187,8 @@ den [Abnahmetest](abnahme.md) ausführen.
 
 * Erreichbar ist nur die Weboberfläche auf `LAN-IP:8080`. Datenbank, Valkey, API und Ollama haben keine
   veröffentlichten Ports und hängen in einem internen Docker-Netz ohne Internetzugang
-  (Datenbank, Valkey) bzw. nur mit ausgehendem Zugang (API und Worker – für Modell-Downloads und
-  optionale externe Text-KI –, Ollama – für Modell-Downloads).
+  (Datenbank, Valkey) bzw. nur mit ausgehendem Zugang (API und Worker – für Modell-Downloads,
+  optionale externe Text-KI und die optionale Online-Geräuschsuche –, Ollama – für Modell-Downloads).
 * **„Nur lokal“ zusätzlich absichern:** Wenn Sie nie einen externen Anbieter nutzen wollen, entfernen
   Sie nach dem Laden der Modelle in der YAML bei `api`, `worker`, `worker-asr`, `worker-tts` und `ollama`
   das Netz `egress` (nur `internal` bleibt) und speichern die App. Dann kann kein Dienst außer `web`

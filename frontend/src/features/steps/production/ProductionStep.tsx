@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clapperboard,
   Download,
+  FileText,
   Gauge,
   HardDrive,
   Pause,
@@ -13,11 +14,13 @@ import {
   Square,
   Trash2,
   Wand2,
+  Waves,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { media, productionApi, scriptApi, speakerApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
+import { soundApi, soundKeys } from '../../../api/sound'
 import type {
   ExportFile,
   ProductionChapter,
@@ -43,7 +46,7 @@ import { cn } from '../../../lib/cn'
 import { formatBytes, formatDateTime, formatDuration, formatNumber, percent } from '../../../lib/format'
 import { StepHeader } from '../../project/StepHeader'
 import type { StepProps } from '../../project/stepProps'
-import { stepPath } from '../../project/steps'
+import { SOUND_STEP, stepPath } from '../../project/steps'
 import { ToolPortal } from '../../project/ToolSlot'
 import { describeEstimate } from './productionLogic'
 
@@ -53,7 +56,14 @@ const EXPORT_LABEL: Record<string, string> = {
   mp3_chapter: 'MP3 – Kapitel',
   wav_master: 'WAV-Master (verlustfrei)',
   preview: 'Vorschau (MP3)',
+  credits_txt: 'Credits (Text)',
+  credits_json: 'Credits (JSON)',
+  licenses_md: 'Lizenzen (Markdown)',
+  licenses_html: 'Lizenzen (HTML)',
 }
+
+/** Begleitdokumente (Credits, Lizenzen): herunterladen, aber nicht abspielen */
+const DOCUMENT_EXPORTS = new Set(['credits_txt', 'credits_json', 'licenses_md', 'licenses_html'])
 
 const PROD_STATUS: Record<string, string> = {
   planned: 'Geplant',
@@ -189,13 +199,19 @@ function ExportList({ prod, title }: { prod: ProductionSummary; title: string })
     <ul className="divide-y divide-line rounded-xl border border-line" data-testid="export-list">
       {sorted.map((e) => (
         <li key={e.id} className="flex flex-wrap items-center gap-3 px-3 py-2 text-sm" data-testid="export-row" data-kind={e.kind}>
-          <IconButton size="sm" label={`${e.title || EXPORT_LABEL[e.kind]} abspielen`} onClick={() => player.load(exportTrack(e, title), { autoplay: true })}>
-            <Play className="size-4" aria-hidden />
-          </IconButton>
+          {DOCUMENT_EXPORTS.has(e.kind) ? (
+            <span className="inline-flex size-8 items-center justify-center text-muted" aria-hidden>
+              <FileText className="size-4" />
+            </span>
+          ) : (
+            <IconButton size="sm" label={`${e.title || EXPORT_LABEL[e.kind]} abspielen`} onClick={() => player.load(exportTrack(e, title), { autoplay: true })}>
+              <Play className="size-4" aria-hidden />
+            </IconButton>
+          )}
           <div className="min-w-0 flex-1">
             <p className="truncate font-medium">{e.kind === 'mp3_chapter' ? e.title : EXPORT_LABEL[e.kind] ?? e.title}</p>
             <p className="text-xs text-muted">
-              {formatDuration(e.duration)} · {formatBytes(e.size)}
+              {DOCUMENT_EXPORTS.has(e.kind) ? 'Nur tatsächlich verwendete Geräusche' : formatDuration(e.duration)} · {formatBytes(e.size)}
               {e.probe.codec ? ` · ${e.probe.codec}` : ''}
               {e.probe.sample_rate ? ` · ${(e.probe.sample_rate / 1000).toFixed(1)} kHz` : ''}
               {e.probe.chapters ? ` · ${e.probe.chapters} Kapitelmarken` : ''}
@@ -402,6 +418,11 @@ function ProductionCard({
       <p className="text-xs text-muted">
         Gestartet {formatDateTime(summary.created_at)}
         {summary.finished_at ? ` · fertig ${formatDateTime(summary.finished_at)}` : ''}
+        {summary.sound
+          ? ` · mit Vertonungsplan ${summary.sound.plan_number ?? ''} (${summary.sound.events} Geräusche)`
+          : summary.sound === null
+            ? ' · ohne Soundstudio'
+            : ''}
       </p>
       {job && (running || failed) ? <InlineJob job={job} /> : null}
       {summary.stale_reasons.length ? (
@@ -462,6 +483,7 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
   const toast = useToast()
   const player = usePlayer()
   const [confirm, setConfirm] = useState(false)
+  const [withoutSound, setWithoutSound] = useState(false)
   const planQ = useQuery({ queryKey: qk.plan(projectId, null), queryFn: () => productionApi.plan(projectId) })
   const prodsQ = useQuery({ queryKey: qk.productions(projectId), queryFn: () => productionApi.list(projectId) })
   const listQ = useQuery({ queryKey: qk.scriptList(projectId), queryFn: () => scriptApi.list(projectId) })
@@ -471,13 +493,24 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
   const versionId = plan?.version?.status === 'approved' ? plan.version.id : null
   const speakersQ = useQuery({ queryKey: qk.speakers(projectId), queryFn: () => speakerApi.overview(projectId) })
   const roleColors = useMemo(() => new Map((speakersQ.data?.roles ?? []).map((r) => [r.id, r.color])), [speakersQ.data])
+  const soundQ = useQuery({
+    queryKey: soundKeys.overview(projectId),
+    queryFn: () => soundApi.overview(projectId),
+    enabled: project.sound_enabled,
+  })
+  const soundPlan = soundQ.data?.plan ?? null
+  // Ein freigegebener, nicht veralteter Plan zur freizugebenden Skriptfassung wird eingemischt
+  const soundReady =
+    !!soundPlan && soundPlan.status === 'approved' && soundPlan.script_version_id === versionId && !soundPlan.stale
+  const soundBlocked = project.sound_enabled && !soundReady && !withoutSound
+  const productLabel = project.kind === 'radio_play' ? 'Hörspiel' : 'Hörbuch'
 
   const preview = useMutation({
     mutationFn: (vid: string) => productionApi.preview(projectId, vid),
     onSuccess: (j) => upsertJob(qc, j),
   })
   const start = useMutation({
-    mutationFn: (vid: string) => productionApi.start(projectId, vid),
+    mutationFn: (vid: string) => productionApi.start(projectId, vid, project.sound_enabled && !soundReady && withoutSound),
     onSuccess: (r) => {
       upsertJob(qc, r.job)
       toast.success('Produktion gestartet', 'Sie läuft auf dem Server weiter – auch wenn du den Browser schließt.')
@@ -497,18 +530,18 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
     <Button
       size="lg"
       icon={<Clapperboard className="size-4" aria-hidden />}
-      disabled={!plan?.ready || !versionId || !!activeFull}
+      disabled={!plan?.ready || !versionId || !!activeFull || soundBlocked || (project.sound_enabled && soundQ.isPending)}
       loading={start.isPending}
       onClick={() => setConfirm(true)}
       data-testid="start-production"
     >
-      Hörbuch erzeugen
+      {productLabel} erzeugen
     </Button>
   )
 
   return (
     <div className="space-y-6">
-      <StepHeader n={6} info={step} projectId={projectId} actions={primary}>
+      <StepHeader n={7} info={step} projectId={projectId} actions={primary}>
         Höre eine kurze Vorschau, miss die Geschwindigkeit deines Servers und erzeuge dann das Hörbuch. Exporte: M4B mit Kapitelmarken, MP3 je
         Kapitel und gesamt, WAV-Master – jeweils mit dem Hinweis auf synthetische Sprache in den Metadaten.
       </StepHeader>
@@ -543,6 +576,44 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
           ))}
         </div>
       ) : null}
+      {project.sound_enabled && versionId ? (
+        soundReady && soundPlan ? (
+          <Notice tone="success" title={`Vertonungsplan ${soundPlan.number} ist freigegeben`} testId="sound-ready">
+            {soundPlan.counts.assigned ?? 0} zugeordnete Geräusche, Atmosphären und Musikstücke werden eingemischt. Credits und Lizenzhinweise
+            für die verwendeten Dateien liegen den Exporten bei.
+          </Notice>
+        ) : soundQ.data ? (
+          <Notice
+            tone={withoutSound ? 'info' : 'warning'}
+            title={
+              soundPlan?.status === 'approved' && soundPlan.stale
+                ? 'Der Vertonungsplan ist veraltet'
+                : 'Das Soundstudio ist noch nicht freigegeben'
+            }
+            testId="sound-not-ready"
+            action={
+              <Button size="sm" icon={<Waves className="size-3.5" aria-hidden />} onClick={() => navigate(stepPath(projectId, SOUND_STEP))}>
+                Zum Soundstudio
+              </Button>
+            }
+          >
+            <p>
+              Für diese Skriptfassung gibt es keinen freigegebenen Vertonungsplan. Prüfe und gib die Geräuschregie frei – oder produziere
+              bewusst ohne Geräusche.
+            </p>
+            <label className="mt-2 flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={withoutSound}
+                onChange={(e) => setWithoutSound(e.target.checked)}
+                data-testid="without-sound"
+              />
+              Ohne Geräusche, Atmosphäre und Musik produzieren
+            </label>
+          </Notice>
+        ) : null
+      ) : null}
+      {soundQ.error ? <ErrorBox error={soundQ.error} compact onRetry={() => void soundQ.refetch()} /> : null}
       {plan && !blocking.length && plan.estimate?.compute_seconds == null ? (
         <Notice tone="info" title="Laufzeit noch unbekannt">
           Starte rechts „Probesynthese messen“. Die Schätzung beruht dann auf der gemessenen Geschwindigkeit dieses Servers.
@@ -609,8 +680,8 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
       <ConfirmDialog
         open={confirm}
         onOpenChange={setConfirm}
-        title="Hörbuch jetzt erzeugen?"
-        confirmLabel="Hörbuch erzeugen"
+        title={`${productLabel} jetzt erzeugen?`}
+        confirmLabel={`${productLabel} erzeugen`}
         onConfirm={async () => {
           if (versionId) await start.mutateAsync(versionId)
         }}
@@ -622,6 +693,13 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
               Version {plan.version?.number} – {plan.version?.title}
             </p>
             <p>{describeEstimate(plan)}</p>
+            {project.sound_enabled ? (
+              <p data-testid="confirm-sound">
+                {soundReady && soundPlan
+                  ? `Geräuschregie: Vertonungsplan ${soundPlan.number} wird eingemischt.`
+                  : 'Geräuschregie: Es wird ausdrücklich ohne Geräusche, Atmosphäre und Musik produziert.'}
+              </p>
+            ) : null}
             <p>
               Speicherbedarf ca. {formatBytes(plan.estimate?.bytes_needed)} (frei: {formatBytes(plan.disk.free)}).
             </p>

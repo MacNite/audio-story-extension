@@ -23,6 +23,7 @@ class UserIn(BaseModel):
     password: str = Field(min_length=10, max_length=200)
     is_admin: bool = False
     allow_external_ai: bool = False
+    allow_online_sound: bool = False
     # Standard: beim ersten Anmelden ein eigenes Passwort festlegen
     must_change_password: bool = True
 
@@ -32,6 +33,7 @@ class UserPatch(BaseModel):
     is_admin: bool | None = None
     disabled: bool | None = None
     allow_external_ai: bool | None = None
+    allow_online_sound: bool | None = None
 
 
 class PasswordResetIn(BaseModel):
@@ -53,6 +55,7 @@ def user_to_dict(u: User, me: User, owned: int) -> dict[str, Any]:
         "is_admin": bool(u.is_admin),
         "disabled": bool(u.disabled),
         "allow_external_ai": bool(u.is_admin or u.allow_external_ai),
+        "allow_online_sound": bool(u.is_admin or u.allow_online_sound),
         "must_change_password": bool(u.must_change_password),
         "created_at": u.created_at.isoformat() if u.created_at else None,
         "last_login_at": u.last_login_at.isoformat() if u.last_login_at else None,
@@ -107,6 +110,7 @@ def create_user(body: UserIn, auth: AdminDep, db: DB) -> dict[str, Any]:
         password_hash=hash_password(body.password),
         is_admin=body.is_admin,
         allow_external_ai=body.allow_external_ai or body.is_admin,
+        allow_online_sound=body.allow_online_sound or body.is_admin,
         must_change_password=body.must_change_password,
         password_changed_at=utcnow(),
     )
@@ -136,6 +140,7 @@ def patch_user(user_id: str, body: UserPatch, auth: AdminDep, db: DB) -> dict[st
     elif body.is_admin is True:
         u.is_admin = True
         u.allow_external_ai = True
+        u.allow_online_sound = True
     if body.allow_external_ai is not None:
         if not body.allow_external_ai and u.is_admin:
             raise UserFacingError(
@@ -144,6 +149,14 @@ def patch_user(user_id: str, body: UserPatch, auth: AdminDep, db: DB) -> dict[st
                 409,
             )
         u.allow_external_ai = body.allow_external_ai
+    if body.allow_online_sound is not None:
+        if not body.allow_online_sound and u.is_admin:
+            raise UserFacingError(
+                "Administrationskonten dürfen die Online-Geräuschsuche immer nutzen.",
+                "Zuerst die Administrationsrechte entziehen.",
+                409,
+            )
+        u.allow_online_sound = body.allow_online_sound
     if body.disabled is not None and body.disabled != u.disabled:
         if body.disabled:
             if is_self:

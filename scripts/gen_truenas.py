@@ -35,6 +35,10 @@ HEADER = """\
 # das Verzeichnis wird schreibgeschützt NUR in api und worker eingebunden. Nie Schlüssel in diese YAML.
 # Anleitung: docs/text-ki.md
 #
+# Soundstudio (Hörspiele): Standard ist „Nur lokal“ (eigene Geräuschbibliothek, keine Online-Suche).
+# Freesound/Openverse erst in der Einrichtung freischalten; Schlüssel dort verschlüsselt speichern oder
+# als Datei hoerwerk_sound_key_freesound im selben secrets-Ordner. Anleitung: docs/soundstudio.md
+#
 # Nur die Weboberfläche ist erreichbar (Port 8080 auf der LAN-Adresse, mit Anmeldung).
 # Datenbank, Valkey/Redis, API und Ollama haben keine veröffentlichten Ports.
 # Ohne Internetzugang für api/worker (Netzwerkregel) bleibt die Text-KI sicher lokal: docs/text-ki.md.
@@ -74,6 +78,14 @@ x-textai-env: &textai-env
   HOERWERK_TEXTAI_SECRETS_DIR: /run/secrets/hoerwerk
   HOERWERK_TEXTAI_MASTER_KEY_FILE: /run/secrets/hoerwerk/hoerwerk_textai_master_key
   HOERWERK_TEXTAI_MASTER_KEY_PREVIOUS_FILE: /run/secrets/hoerwerk/hoerwerk_textai_master_key_previous
+
+# Nur api und worker: Soundstudio (Freesound, Openverse). "true" sperrt jede Online-Geräuschsuche.
+x-sound-env: &sound-env
+  HOERWERK_SOUND_OFFLINE: "false"
+  # Zusätzliche Download-Hosts für Audiodateien, kommagetrennt (".beispiel.org" = mit Subdomains)
+  HOERWERK_SOUND_DOWNLOAD_HOSTS: ""
+  # Grenze der Geräuschbibliothek in Bytes (Standard 20 GiB)
+  HOERWERK_SOUND_LIBRARY_MAX_BYTES: "21474836480"
 
 x-hardening: &hardening
   user: "568:568"
@@ -131,7 +143,7 @@ services:
     image: {registry}-api:{tag}
     <<: *hardening
     environment:
-      <<: [*env, *textai-env]
+      <<: [*env, *textai-env, *sound-env]
       HOERWERK_ROLE: api
       HOERWERK_ADMIN_USER: admin
       HOERWERK_ADMIN_PASSWORD: "BITTE_AENDERN_ADMINPASSWORT"
@@ -150,7 +162,7 @@ services:
     <<: *hardening
     command: ["python", "-m", "hoerwerk", "worker"]
     environment:
-      <<: [*env, *textai-env]
+      <<: [*env, *textai-env, *sound-env]
       HOERWERK_ROLE: worker
     volumes: *textai-volumes
     depends_on:

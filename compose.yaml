@@ -12,6 +12,10 @@
 # NUR in api und worker unter /run/secrets/hoerwerk (schreibgeschützt). Siehe docs/text-ki.md.
 # Der Standard „Nur lokal“ braucht keine zusätzlichen Geheimnisse.
 #
+# Soundstudio (optional): Freesound-/Openverse-Zugangsdaten liegen im selben Ordner
+# (hoerwerk_sound_key_freesound …) oder werden in der Einrichtung verschlüsselt gespeichert.
+# Standard ist „Nur lokal“ (keine Online-Geräuschsuche). Siehe docs/soundstudio.md.
+#
 # Nach außen ist nur die Weboberfläche erreichbar (Standard: 127.0.0.1:8080).
 # Datenbank, Redis/Valkey, API und Ollama haben KEINE veröffentlichten Ports.
 # Für TrueNAS SCALE gibt es eigene YAML-Dateien mit fertigen Images: deploy/truenas/
@@ -49,6 +53,16 @@ x-textai-env: &textai-env
   HOERWERK_TEXTAI_SECRETS_DIR: /run/secrets/hoerwerk
   HOERWERK_TEXTAI_MASTER_KEY_FILE: /run/secrets/hoerwerk/hoerwerk_textai_master_key
   HOERWERK_TEXTAI_MASTER_KEY_PREVIOUS_FILE: /run/secrets/hoerwerk/hoerwerk_textai_master_key_previous
+
+# Nur für api und worker: Soundstudio-Anbieter (Freesound, Openverse). Online-Zugriffe sind zusätzlich an
+# Betriebsart, Benutzerberechtigung und Projektfreigabe gebunden (serverseitig geprüft).
+x-sound-env: &sound-env
+  # true = jede Online-Geräuschsuche serverseitig gesperrt (setzt auch deploy/compose.offline.yaml)
+  HOERWERK_SOUND_OFFLINE: ${HOERWERK_SOUND_OFFLINE:-false}
+  # Zusätzliche Download-Hosts für Audiodateien (kommagetrennt, ".beispiel.org" = mit Subdomains)
+  HOERWERK_SOUND_DOWNLOAD_HOSTS: ${HOERWERK_SOUND_DOWNLOAD_HOSTS:-}
+  # Grenze der Geräuschbibliothek in Bytes (Standard 20 GiB)
+  HOERWERK_SOUND_LIBRARY_MAX_BYTES: ${HOERWERK_SOUND_LIBRARY_MAX_BYTES:-21474836480}
 
 x-textai-volumes: &textai-volumes
   - hoerwerk-data:/data
@@ -126,7 +140,7 @@ services:
     <<: *hardening
     user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
     environment:
-      <<: [*hoerwerk-env, *textai-env]
+      <<: [*hoerwerk-env, *textai-env, *sound-env]
       HOERWERK_ROLE: api
       HOERWERK_ADMIN_USER: ${HOERWERK_ADMIN_USER:-admin}
       HOERWERK_ADMIN_PASSWORD: ${HOERWERK_ADMIN_PASSWORD:?HOERWERK_ADMIN_PASSWORD in .env setzen}
@@ -140,14 +154,14 @@ services:
       resources:
         limits: {cpus: "2", memory: 1g}
 
-  # Leichte Aufträge (Analyse, Text-KI-Aufrufe) – gleiches Image wie die API
+  # Leichte Aufträge (Analyse, Text-KI-Aufrufe, Geräuschsuche und -import) – gleiches Image wie die API
   worker:
     image: ${HOERWERK_REGISTRY:-hoerwerk}/audio-story-extension-api:${HOERWERK_TAG:-local}
     <<: *hardening
     user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
     command: ["python", "-m", "hoerwerk", "worker"]
     environment:
-      <<: [*hoerwerk-env, *textai-env]
+      <<: [*hoerwerk-env, *textai-env, *sound-env]
       HOERWERK_ROLE: worker
     volumes: *textai-volumes
     depends_on:

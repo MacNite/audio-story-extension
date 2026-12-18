@@ -35,6 +35,53 @@ VOICE_COLORS = [
 ]
 
 
+# Obergrenze für die einstellbare Höchstzahl erkannter Sprecher je Quelle
+MAX_SPEAKERS_LIMIT = 50
+
+
+def max_speakers(value: int | None = None) -> int:
+    """Wirksame Höchstzahl erkannter Sprecher je Quelle (Projektwert, sonst Standard der Konfiguration)."""
+    value = value or get_settings().diarization_max_speakers
+    return max(1, min(MAX_SPEAKERS_LIMIT, int(value)))
+
+
+def speech_seconds(turns: list[tuple[float, float]]) -> float:
+    return sum(b - a for a, b in turns)
+
+
+def limit_clusters(clusters: list[dict[str, Any]], limit: int) -> tuple[list[dict[str, Any]], int]:
+    """Begrenzt die Sprecherzahl einer Quelle auf `limit`.
+
+    Lange Hörbücher zerfallen fensterweise oft in viele Kleinstgruppen (Flüstern, Rufe, verstellte Stimmen,
+    Geräusche). Solange es zu viele sind, wird die Gruppe mit der wenigsten Sprechzeit der ähnlichsten
+    verbleibenden Gruppe zugeschlagen – ohne Stimmabdruck der größten. Nichts wird verworfen; falsche
+    Zuordnungen lassen sich in Schritt 3 per „Aufteilen“ korrigieren.
+    """
+    limit = max(1, limit)
+    out = sorted(clusters, key=lambda c: -speech_seconds(c["turns"]))
+    merged = 0
+    while len(out) > limit:
+        small = out.pop()
+        best = max(
+            out,
+            key=lambda c: cosine(c["emb"], small["emb"]) if c["emb"] and small["emb"] else -2.0,
+        )
+        w_best, w_small = speech_seconds(best["turns"]), speech_seconds(small["turns"])
+        if best["emb"] and small["emb"]:
+            v = (np.asarray(best["emb"]) * w_best + np.asarray(small["emb"]) * w_small) / max(
+                w_best + w_small, 1e-9
+            )
+            best["emb"] = (v / (np.linalg.norm(v) or 1)).round(6).tolist()
+        elif small["emb"]:
+            best["emb"] = small["emb"]
+        best["turns"] = best["turns"] + small["turns"]
+        best["windows"] = set(best.get("windows", set())) | set(small.get("windows", set()))
+        best["n"] = best.get("n", 1) + small.get("n", 1)
+        merged += 1
+        out.sort(key=lambda c: -speech_seconds(c["turns"]))
+    return out, merged
+
+
 def color_for(index: int) -> str:
     return VOICE_COLORS[index % len(VOICE_COLORS)]
 

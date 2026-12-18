@@ -39,7 +39,7 @@ async function openSetupTab(tab: 'ki-anbieter' | 'ki-aufgaben' | 'ki-verbrauch')
 }
 
 async function openStep5(): Promise<void> {
-  await page.goto(`/projekte/${projectId}/schritt/5`)
+  await page.goto(`/projekte/${projectId}/schritt/skript`)
   await expect(page.getByRole('heading', { level: 1, name: 'Skript' })).toBeVisible()
 }
 
@@ -147,9 +147,11 @@ test('Vorlage „Lokal analysieren, extern schreiben“ nur nach Vorschau und Sp
   await tpl.getByTestId('template-profile').selectOption(providerId)
   await tpl.getByTestId('template-preview').click()
   const preview = page.getByTestId('change-preview')
-  await expect(preview.getByTestId('change-row')).toHaveCount(6)
+  // Sieben Aufgaben inkl. „Vertonung planen“ (Soundstudio) – die Geräuschanalyse bleibt in der Vorlage lokal
+  await expect(preview.getByTestId('change-row')).toHaveCount(7)
   await expect(preview.locator('[data-testid="change-row"][data-task="outline"]')).toContainText(PROVIDER)
   await expect(preview.locator('[data-testid="change-row"][data-task="chapter_notes"]')).toContainText('Lokal')
+  await expect(preview.locator('[data-testid="change-row"][data-task="sound_design"]')).toContainText('Lokal')
   // Vorschau allein ändert nichts
   const before = await api.get<{ tasks: Array<{ task: string; profile_id: string | null }> }>('/api/textai')
   expect(before.tasks.find((t) => t.task === 'outline')?.profile_id ?? null).not.toBe(providerId)

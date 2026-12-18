@@ -2,7 +2,8 @@ import { expect, test, type Page } from '@playwright/test'
 import { Api, PROJECT_TITLE, audio, login, projectIdFrom, shot } from './helpers'
 
 /**
- * Gesamtablauf über die Oberfläche (Desktop): alle sechs Schritte mit den synthetischen Testquellen.
+ * Gesamtablauf über die Oberfläche (Desktop): alle Pflichtschritte eines Hörbuchprojekts (ohne das optionale
+ * Soundstudio) mit den synthetischen Testquellen.
  * Die Tests bauen aufeinander auf und teilen sich eine Seite.
  */
 test.describe.configure({ mode: 'serial' })
@@ -46,7 +47,7 @@ test('Schritt 1: Projekt anlegen, Quellen hochladen, Rechte bestätigen', async 
   await dialog.getByLabel('Titel').fill(PROJECT_TITLE)
   await dialog.getByLabel('Beschreibung (optional)').fill('Automatischer Oberflächentest mit synthetischen Stimmen')
   await dialog.getByRole('button', { name: 'Projekt anlegen' }).click()
-  await expect(page).toHaveURL(/\/schritt\/1$/)
+  await expect(page).toHaveURL(/\/schritt\/quellen$/)
   projectId = projectIdFrom(page)
   await expect(page.getByTestId('project-title')).toHaveText(PROJECT_TITLE)
 
@@ -74,7 +75,7 @@ test('Schritt 1: Projekt anlegen, Quellen hochladen, Rechte bestätigen', async 
   await shot(page, '01-quellen')
   await expect(start).toBeEnabled()
   await start.click()
-  await expect(page).toHaveURL(/\/schritt\/2$/)
+  await expect(page).toHaveURL(/\/schritt\/transkript$/)
 })
 
 test('Schritt 2: Transkript suchen, korrigieren und freigeben', async () => {
@@ -118,12 +119,14 @@ test('Schritt 2: Transkript suchen, korrigieren und freigeben', async () => {
   }
 
   await page.getByRole('button', { name: 'Sprecher erkennen' }).click()
-  await expect(page).toHaveURL(/\/schritt\/3$/)
+  await expect(page).toHaveURL(/\/schritt\/sprecher$/)
 })
 
 test('Schritt 3: Sprecher zusammenführen, korrigieren und Rollen bestätigen', async () => {
   await api.idle(projectId)
   await expect(page.getByTestId('speaker-card').first()).toBeVisible()
+  // Höchstzahl erkannter Sprecher je Quelle (Standard 10) ist sichtbar und beim Neu-Erkennen änderbar
+  await expect(page.getByTestId('speaker-limit')).toHaveText('höchstens 10 je Quelle')
 
   // Gleiche Erzählerstimme in beiden Büchern zusammenführen
   const match = page.getByTestId('speaker-match').first()
@@ -151,7 +154,7 @@ test('Schritt 3: Sprecher zusammenführen, korrigieren und Rollen bestätigen', 
   expect(await page.getByTestId('role-card').count()).toBeGreaterThanOrEqual(2)
   await shot(page, '03-sprecher')
   await page.getByRole('button', { name: 'Sprecher bestätigen' }).click()
-  await expect(page).toHaveURL(/\/schritt\/4$/)
+  await expect(page).toHaveURL(/\/schritt\/stimmen$/)
 })
 
 test('Schritt 4: Stimmen beschreiben, Standardstimme, Referenz mit Berechtigung', async () => {
@@ -201,6 +204,13 @@ test('Schritt 4: Stimmen beschreiben, Standardstimme, Referenz mit Berechtigung'
   await expect(erz.getByTestId('voice-version')).toHaveCount(1)
   await erz.getByRole('button', { name: 'Testsatz erzeugen' }).click()
   await expect(erz.getByTestId('play-test-result')).toBeVisible({ timeout: 60_000 })
+  // Jede Hörprobe im Player lässt sich herunterladen – Dateiname vom Server, kein Inhalt in der URL
+  await erz.getByTestId('play-test-result').click()
+  const dlLink = page.getByTestId('player-download')
+  await expect(dlLink).toHaveAttribute('href', /\/api\/media\/jobs\/[^/]+\/result\?download=1$/)
+  const [testDl] = await Promise.all([page.waitForEvent('download'), dlLink.click()])
+  expect(testDl.suggestedFilename()).toMatch(/^Testsatz .+\.wav$/)
+  await page.getByTestId('player').getByRole('button', { name: 'Player schließen' }).click()
   await erz.getByRole('button', { name: 'Version 1 bestätigen' }).click()
   await expect(erz.getByText('Version 1 bestätigt')).toBeVisible()
   await shot(page, '04-stimmen')
@@ -218,7 +228,7 @@ test('Schritt 4: Stimmen beschreiben, Standardstimme, Referenz mit Berechtigung'
   await expect(erz.getByText(/Version 2 bestätigt/)).toBeVisible()
 
   await page.getByRole('button', { name: 'Stimmen übernehmen' }).click()
-  await expect(page).toHaveURL(/\/schritt\/5$/)
+  await expect(page).toHaveURL(/\/schritt\/skript$/)
 })
 
 test('Schritt 5: Serienbibel, Handlungsplan, Szenen, Regie und Freigabe', async () => {
@@ -266,10 +276,10 @@ test('Schritt 5: Serienbibel, Handlungsplan, Szenen, Regie und Freigabe', async 
   await page.getByRole('alertdialog').getByRole('button', { name: 'Skript freigeben' }).click()
   await expect(page.getByText(/ist freigegeben/)).toBeVisible()
   await page.getByTestId('to-production').click()
-  await expect(page).toHaveURL(/\/schritt\/6$/)
+  await expect(page).toHaveURL(/\/schritt\/produktion$/)
 })
 
-test('Schritt 6: Probesynthese, Vorschau, Produktion, Export und Satzkorrektur', async () => {
+test('Schritt 7: Probesynthese, Vorschau, Produktion, Export und Satzkorrektur', async () => {
   await api.idle(projectId)
   const plan = page.getByTestId('production-plan')
   await plan.getByTestId('run-benchmark').click()

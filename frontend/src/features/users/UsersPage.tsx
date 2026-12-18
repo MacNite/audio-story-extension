@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Ban, KeyRound, MoreHorizontal, Pencil, Plus, ShieldCheck, ShieldOff, Sparkles, Trash2, UserCheck, UserPlus, UsersRound } from 'lucide-react'
+import { Ban, Globe2, KeyRound, MoreHorizontal, Pencil, Plus, ShieldCheck, ShieldOff, Sparkles, Trash2, UserCheck, UserPlus, UsersRound } from 'lucide-react'
 import { useState } from 'react'
 import { errorMessage } from '../../api/client'
 import { userApi } from '../../api/endpoints'
@@ -55,6 +55,7 @@ function CreateUserDialog({ open, onOpenChange }: { open: boolean; onOpenChange:
   const [password, setPassword] = useState(generatePassword)
   const [role, setRole] = useState<Role>('user')
   const [externalAi, setExternalAi] = useState(false)
+  const [onlineSound, setOnlineSound] = useState(false)
   const [mustChange, setMustChange] = useState(true)
   const nameInvalid = username.length > 0 && !USERNAME_RE.test(username.trim())
   const reset = () => {
@@ -62,6 +63,7 @@ function CreateUserDialog({ open, onOpenChange }: { open: boolean; onOpenChange:
     setPassword(generatePassword())
     setRole('user')
     setExternalAi(false)
+    setOnlineSound(false)
     setMustChange(true)
   }
   const m = useMutation({
@@ -71,6 +73,7 @@ function CreateUserDialog({ open, onOpenChange }: { open: boolean; onOpenChange:
         password,
         is_admin: role === 'admin',
         allow_external_ai: role === 'admin' || externalAi,
+        allow_online_sound: role === 'admin' || onlineSound,
         must_change_password: mustChange,
       }),
     onSuccess: (u) => {
@@ -122,6 +125,12 @@ function CreateUserDialog({ open, onOpenChange }: { open: boolean; onOpenChange:
           disabled={role === 'admin'}
           onCheckedChange={setExternalAi}
           label="Darf Übertragungen an externe Text-KI (z. B. ChatGPT) freigeben – verursacht Kosten über euren API-Schlüssel"
+        />
+        <Checkbox
+          checked={role === 'admin' || onlineSound}
+          disabled={role === 'admin'}
+          onCheckedChange={setOnlineSound}
+          label="Darf Online-Geräuschsuchen (Freesound, Openverse) für Projekte freigeben – überträgt nur englische Suchbegriffe"
         />
         <Checkbox checked={mustChange} onCheckedChange={setMustChange} label="Beim ersten Anmelden ein eigenes Passwort festlegen (empfohlen)" />
         {m.error ? <ErrorBox error={m.error} compact /> : null}
@@ -303,6 +312,11 @@ function UserRow({
               Externe Text-KI
             </Badge>
           ) : null}
+          {user.allow_online_sound ? (
+            <Badge tone="info" icon={<Globe2 className="size-3" aria-hidden />} title="Darf Online-Geräuschsuchen freigeben">
+              Online-Geräuschsuche
+            </Badge>
+          ) : null}
         </div>
       </div>
       <dl className="flex flex-wrap gap-x-5 gap-y-1 text-sm text-muted">
@@ -344,6 +358,11 @@ function UserRow({
           {!user.is_admin ? (
             <MenuItem icon={<Sparkles className="size-4" aria-hidden />} onSelect={() => patch.mutate({ allow_external_ai: !user.allow_external_ai })}>
               {user.allow_external_ai ? 'Externe Text-KI nicht mehr erlauben' : 'Externe Text-KI erlauben'}
+            </MenuItem>
+          ) : null}
+          {!user.is_admin ? (
+            <MenuItem icon={<Globe2 className="size-4" aria-hidden />} onSelect={() => patch.mutate({ allow_online_sound: !user.allow_online_sound })}>
+              {user.allow_online_sound ? 'Online-Geräuschsuche nicht mehr erlauben' : 'Online-Geräuschsuche erlauben'}
             </MenuItem>
           ) : null}
           {!user.is_self ? (

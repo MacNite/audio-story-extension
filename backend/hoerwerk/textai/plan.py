@@ -21,7 +21,9 @@ from ..errors import Conflict, NotFound, UserFacingError
 from ..models import (
     ChapterNote,
     Job,
+    Project,
     ScriptBlock,
+    ScriptVersion,
     SeriesBible,
     TextAIConsent,
     TextAIPlan,
@@ -53,6 +55,15 @@ PLAN_TTL = timedelta(hours=2)
 # Quellenstand und Cache-Schlüssel (eine Berechnung für Lesen, Schreiben und Anzeige)
 # ---------------------------------------------------------------------------
 def task_source_fp(db: Session, project_id: str, task: str) -> str:
+    if task == "sound_design":
+        # Freigaben binden an den Skriptstand (Texte, Regie, Rollen) aller Fassungen des Projekts
+        rows = db.execute(
+            select(ScriptBlock.stable_id, ScriptBlock.text, ScriptBlock.direction, ScriptBlock.role_id)
+            .join(ScriptVersion, ScriptVersion.id == ScriptBlock.version_id)
+            .where(ScriptVersion.project_id == project_id, ScriptVersion.status != "archived")
+            .order_by(ScriptBlock.version_id, ScriptBlock.chapter_id, ScriptBlock.position)
+        ).all()
+        return writing.fingerprint([list(r) for r in rows])
     if TASKS[task].level >= 2 or task == "series_bible":
         return sources_fp(text_sources(db, project_id, require_approved=True))
     rb = release_bible(db, project_id)
@@ -270,6 +281,63 @@ def _estimate(
                 "Zusammenführung der Kapitelnotizen; bei langen Werken vorher paarweise "
                 "Zwischenverdichtung (je eine zusätzliche Anfrage)."
             )
+    elif task == "sound_design":
+        from ..sound import design as sound_design
+        from ..sound import plans as sound_plans
+        from ..sound.settings import project_settings
+
+        vid = params.get("version_id")
+        v = script_svc.get_version(db, vid) if vid else None
+        if v is None:
+            raise NotFound("Skriptfassung")
+        project = db.get(Project, project_id)
+        assert project is not None
+        ss = project_settings(db, project)
+        index = sound_plans.script_index(db, v)
+        plan_row = sound_plans.latest_plan(db, project_id, v.id)
+        keys = [str(k) for k in params.get("scene_keys") or []] or None
+        if plan_row is not None:
+            scenes_todo = sound_plans.scenes_to_analyze(
+                plan_row, index, ss, only_missing=bool(params.get("only_missing", True)), scene_keys=keys
+            )
+        else:
+            scenes_todo = [
+                {**sc, "chapter_sid": c["chapter_sid"], "chapter_title": c["title"]}
+                for c in index
+                for sc in c["scenes"]
+                if not keys or sc["key"] in keys
+            ]
+        if not scenes_todo:
+            raise UserFacingError(
+                "Alle Szenen sind bereits analysiert.", "Zum Erneuern „Alle Szenen neu analysieren“ wählen."
+            )
+        first = scenes_todo[0]
+        cap = capture(
+            lambda c: sound_design.design_scene(
+                c,
+                chapter_title=first["chapter_title"],
+                scene_id=first["scene_id"],
+                blocks=first["blocks"],
+                intensity=ss.intensity,
+                use_sfx=ss.use_sfx,
+                use_ambience=ss.use_ambience,
+                use_music=ss.use_music,
+            ),
+            num_ctx,
+        )
+        out["requests"] = len(scenes_todo)
+        out["rules"].append(
+            "Je Szene eine Anfrage: Rollenname, gesprochener Text und Regieanweisung je Block mit neutralen "
+            "Bezügen (B1, B2 …). Keine Quelltranskripte, keine Audiodateien, keine Dateinamen."
+        )
+        if cap:
+            per = estimate_tokens(cap[0] + cap[1]) + 900
+            out["input_tokens"] = sum(
+                sound_design.estimate_scene_tokens(sc["blocks"]) + per - estimate_tokens(cap[1])
+                for sc in scenes_todo
+            )
+            out["output_tokens"] = cap[2] * len(scenes_todo)
+            out["preview"] = preview_text(cap[0], cap[1])
     elif task in ("outline", "scenes", "rewrite_scene"):
         vid = params.get("version_id")
         v = script_svc.get_version(db, vid) if vid else None
@@ -595,7 +663,12 @@ def start_text_job(
     *,
     dedupe: str | None = None,
     plan_id: str | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> Job:
+    """Startet einen Text-KI-Auftrag nach Prüfung von Zuordnung, Freigabe und Quellenstand.
+
+    ``extra``: serverseitig gesetzte Steuerangaben (z. B. auslösendes Konto), die nicht zum
+    übertragenen Datenumfang gehören und daher nicht in den Freigabe-Hash eingehen."""
     plan = compute_plan(db, project_id, kind, params, with_preview=False)
     for st in plan["subtasks"]:
         if not st["usable"]:
@@ -661,6 +734,7 @@ def start_text_job(
             "consents": {t: c.id for t, c in consents.items()},
             "plan_id": plan_id,
         },
+        **(extra or {}),
     }
 
     def bind(job: Job) -> None:

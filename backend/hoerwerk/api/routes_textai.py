@@ -780,8 +780,11 @@ def _last_used(db: Session, project_id: str) -> dict[str, Any]:
             .order_by(Job.finished_at.desc())
             .limit(1)
         )
-        for s in ((j.result or {}).get("textai") or []) if j else []:
-            out[s.get("task")] = {
+        summaries = ((j.result or {}).get("textai") or []) if j else []
+        for s in summaries if isinstance(summaries, list) else [summaries]:
+            if not isinstance(s, dict):
+                continue
+            out[str(s.get("task"))] = {
                 **s,
                 "finished_at": j.finished_at.isoformat() if j and j.finished_at else None,
             }
@@ -929,7 +932,7 @@ def put_policy(project_id: str, body: PolicyIn, auth: AuthDep, db: DB) -> dict[s
 
 
 class PlanIn(BaseModel):
-    job_kind: Literal["suggest_roles", "bible", "outline", "scenes", "rewrite_scene"]
+    job_kind: Literal["suggest_roles", "bible", "outline", "scenes", "rewrite_scene", "sound_design"]
     params: dict[str, Any] = Field(default_factory=dict)
 
 

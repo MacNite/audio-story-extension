@@ -13,11 +13,19 @@ x-test-cloud: &test-cloud
   HOERWERK_TEXTAI_TEST_CLOUD_BASE: http://fake-ollama:11434
   HOERWERK_TEXTAI_KEY_TESTCLOUD: ${HOERWERK_E2E_CLOUD_KEY:-nur-testwert-fuer-den-fake-server}
 
+# Soundstudio: Freesound und Openverse sprechen im Testmodus nur den lokalen Mock (fake-sound) an.
+# Der Freesound-Schlüssel ist ein reiner Testwert, den nur der Mock kennt.
+x-test-sound: &test-sound
+  HOERWERK_SOUND_TEST_BASE: http://fake-sound:8099
+  HOERWERK_SOUND_KEY_FREESOUND: ${HOERWERK_E2E_FREESOUND_KEY:-test-freesound-key}
+
 services:
   api:
-    environment: *test-cloud
+    environment:
+      <<: [*test-cloud, *test-sound]
   worker:
-    environment: *test-cloud
+    environment:
+      <<: [*test-cloud, *test-sound]
   fake-ollama:
     image: ${HOERWERK_REGISTRY:-hoerwerk}/audio-story-extension-api:${HOERWERK_TAG:-local}
     command: ["python", "/scripts/fake_ollama.py"]
@@ -33,6 +41,24 @@ services:
     networks: [internal]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:11434/api/version',timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  fake-sound:
+    image: ${HOERWERK_REGISTRY:-hoerwerk}/audio-story-extension-api:${HOERWERK_TAG:-local}
+    command: ["python", "/scripts/fake_sound_providers.py"]
+    environment:
+      FAKE_SOUND_PORT: "8099"
+      FAKE_FREESOUND_KEY: ${HOERWERK_E2E_FREESOUND_KEY:-test-freesound-key}
+    user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./scripts:/scripts:ro
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8099/_stats',timeout=3)"]
       interval: 5s
       timeout: 5s
       retries: 10

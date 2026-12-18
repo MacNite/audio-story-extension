@@ -17,7 +17,7 @@ import { useJobsOfKind, useProjectJobs } from '../../../hooks/useJobs'
 import { useSave } from '../../../hooks/useSave'
 import { StepHeader } from '../../project/StepHeader'
 import type { StepProps } from '../../project/stepProps'
-import { stepPath } from '../../project/steps'
+import { SOUND_STEP, stepAfterScript, stepPath } from '../../project/steps'
 import { ToolPortal } from '../../project/ToolSlot'
 import { AssetsPanel } from './AssetsPanel'
 import { BibleView } from './BibleView'
@@ -28,7 +28,8 @@ import { VersionsPanel } from './VersionsPanel'
 
 type Tab = 'fassung' | 'bibel' | 'versionen'
 
-export default function ScriptStep({ projectId, step }: StepProps) {
+export default function ScriptStep({ projectId, project, step }: StepProps) {
+  const next = stepAfterScript(project.sound_enabled)
   const qc = useQueryClient()
   const navigate = useNavigate()
   const toast = useToast()
@@ -135,10 +136,10 @@ export default function ScriptStep({ projectId, step }: StepProps) {
           variant={isDraft ? 'secondary' : 'primary'}
           size="lg"
           iconRight={<ArrowRight className="size-4" aria-hidden />}
-          onClick={() => navigate(stepPath(projectId, 6))}
-          data-testid="to-production"
+          onClick={() => navigate(stepPath(projectId, next))}
+          data-testid={next === SOUND_STEP ? 'to-soundstudio' : 'to-production'}
         >
-          Zur Produktion
+          {next === SOUND_STEP ? 'Zum Soundstudio' : 'Zur Produktion'}
         </Button>
       ) : null}
       {isDraft ? (

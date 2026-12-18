@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { AlertTriangle, CheckCircle2, CircleDashed, Clock, Loader2, Lock, PauseCircle, XCircle, Pencil, ShieldCheck } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, CircleDashed, CircleSlash, Clock, Loader2, Lock, PauseCircle, XCircle, Pencil, ShieldCheck } from 'lucide-react'
 import { cn } from '../../lib/cn'
 import type { JobStatus, StepStatus } from '../../api/types'
 
@@ -55,6 +55,7 @@ export const STEP_STATUS_LABEL: Record<StepStatus, string> = {
   veraltet: 'Veraltet',
   fehler: 'Fehler',
   gesperrt: 'Gesperrt',
+  optional: 'Optional',
 }
 
 const stepTone: Record<StepStatus, Tone> = {
@@ -66,6 +67,7 @@ const stepTone: Record<StepStatus, Tone> = {
   veraltet: 'warning',
   fehler: 'danger',
   gesperrt: 'neutral',
+  optional: 'neutral',
 }
 
 export function StepStatusIcon({ status, className }: { status: StepStatus; className?: string }) {
@@ -85,6 +87,8 @@ export function StepStatusIcon({ status, className }: { status: StepStatus; clas
       return <Lock className={c} aria-hidden />
     case 'in_arbeit':
       return <Pencil className={c} aria-hidden />
+    case 'optional':
+      return <CircleSlash className={c} aria-hidden />
     default:
       return <CircleDashed className={c} aria-hidden />
   }

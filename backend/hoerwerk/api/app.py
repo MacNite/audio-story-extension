@@ -23,6 +23,7 @@ from . import (
     routes_production,
     routes_projects,
     routes_script,
+    routes_sound,
     routes_sources,
     routes_speakers,
     routes_system,
@@ -152,6 +153,7 @@ def create_app(*, run_startup: bool = True) -> FastAPI:
         routes_voices,
         routes_script,
         routes_production,
+        routes_sound,
         routes_jobs,
         routes_media,
     ):

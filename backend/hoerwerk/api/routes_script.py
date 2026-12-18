@@ -332,9 +332,16 @@ def rewrite(
 
 
 @router.post("/script-versions/{version_id}/approve")
-def approve(version_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def approve(version_id: str, auth: AuthDep, db: DB) -> dict[str, Any]:
     v = ss.approve(db, ss.get_version(db, version_id))
-    return version_summary(v)
+    out = version_summary(v)
+    # Soundstudio: automatische Planung (nur lokal, nur wenn im Projekt eingeschaltet)
+    from .routes_sound import start_auto_plan
+
+    job = start_auto_plan(db, get_project(db, v.project_id), v, auth.user)
+    if job is not None:
+        out["sound_job"] = job_to_dict(job)
+    return out
 
 
 @router.post("/script-versions/{version_id}/fork")

@@ -2,6 +2,9 @@
 
 Es werden ausschließlich Dateien ausgeliefert, deren Pfad in der Datenbank steht und
 die innerhalb des Datenverzeichnisses liegen. Freie Pfadangaben aus dem Browser gibt es nicht.
+
+Jede Hörprobe lässt sich mit `?download=1` herunterladen. Den Dateinamen bestimmt der Server aus
+Namen und IDs – Inhalte (Skripttext) stehen nie in der URL und damit nie in Zugriffslogs.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from ..models import (
     Source,
     SpeakerClip,
     VoiceDesignCandidate,
+    VoiceProfile,
     VoiceVersion,
 )
 from .deps import DB, AuthDep, get_project
@@ -39,6 +43,9 @@ MEDIA_TYPES = {
     ".ogg": "audio/ogg",
     ".oga": "audio/ogg",
     ".json": "application/json",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
     ".jpg": "image/jpeg",
     ".png": "image/png",
     ".webp": "image/webp",
@@ -64,6 +71,18 @@ def _send(rel: str | None, download_name: str | None = None) -> FileResponse:
     return FileResponse(path, media_type=mt, headers=headers, content_disposition_type="inline")
 
 
+def _dl(download: bool, stem: str, rel: str | None) -> str | None:
+    """Dateiname für den Download (Endung der tatsächlichen Datei) – oder None für Wiedergabe."""
+    if not download or not rel:
+        return None
+    return f"{stem.strip()[:120] or 'hoerprobe'}{Path(rel).suffix.lower()}"
+
+
+def _voice_name(db: DB, voice_id: str) -> str:
+    v = db.get(VoiceProfile, voice_id)
+    return v.name if v else "Stimme"
+
+
 @router.get("/sources/{source_id}/original")
 def source_original(source_id: str, _: AuthDep, db: DB, download: bool = False) -> FileResponse:
     s = db.get(Source, source_id)
@@ -85,31 +104,32 @@ def clip(clip_id: str, _: AuthDep, db: DB, download: bool = False) -> FileRespon
     c = db.get(SpeakerClip, clip_id)
     if c is None:
         raise NotFound("Hörprobe")
-    return _send(c.path, f"hoerprobe-{c.id[:8]}.wav" if download else None)
+    return _send(c.path, _dl(download, f"Hörprobe {c.id[:8]}", c.path))
 
 
 @router.get("/candidates/{candidate_id}")
-def candidate(candidate_id: str, _: AuthDep, db: DB) -> FileResponse:
+def candidate(candidate_id: str, _: AuthDep, db: DB, download: bool = False) -> FileResponse:
     c = db.get(VoiceDesignCandidate, candidate_id)
     if c is None:
         raise NotFound("Stimmvariante")
-    return _send(c.path)
+    return _send(c.path, _dl(download, f"Stimmvariante {_voice_name(db, c.voice_id)} {c.id[:6]}", c.path))
 
 
 @router.get("/voice-versions/{version_id}/reference")
-def version_reference(version_id: str, _: AuthDep, db: DB) -> FileResponse:
+def version_reference(version_id: str, _: AuthDep, db: DB, download: bool = False) -> FileResponse:
     v = db.get(VoiceVersion, version_id)
     if v is None:
         raise NotFound("Stimmversion")
-    return _send(v.ref_audio_path)
+    stem = f"Referenz {_voice_name(db, v.voice_id)} v{v.version}"
+    return _send(v.ref_audio_path, _dl(download, stem, v.ref_audio_path))
 
 
 @router.get("/renders/{clip_id}")
-def render(clip_id: str, _: AuthDep, db: DB) -> FileResponse:
+def render(clip_id: str, _: AuthDep, db: DB, download: bool = False) -> FileResponse:
     c = db.get(RenderClip, clip_id)
     if c is None:
         raise NotFound("Satzaufnahme")
-    return _send(c.path)
+    return _send(c.path, _dl(download, f"Satz {c.id[:8]} Variante {c.variant + 1}", c.path))
 
 
 @router.get("/exports/{export_id}")
@@ -118,21 +138,29 @@ def export(export_id: str, _: AuthDep, db: DB, download: bool = False) -> FileRe
     if e is None:
         raise NotFound("Export")
     name = None
-    if download:
+    document = e.kind in DOCUMENT_KINDS
+    # Lizenznachweise als HTML werden nie im App-Ursprung angezeigt, sondern heruntergeladen
+    if download or e.kind == "licenses_html":
         p = db.get(Production, e.production_id)
         proj = get_project(db, p.project_id) if p else None
         base = (proj.title if proj else "hoerbuch")[:80]
         suffix = Path(e.path).suffix
-        name = f"{base} - {e.title}{suffix}" if e.chapter_idx is not None else f"{base}{suffix}"
+        if document:
+            name = f"{base} - {e.title}"
+        else:
+            name = f"{base} - {e.title}{suffix}" if e.chapter_idx is not None else f"{base}{suffix}"
     return _send(e.path, name)
 
 
+DOCUMENT_KINDS = ("credits_txt", "credits_json", "licenses_md", "licenses_html")
+
+
 @router.get("/assets/{asset_id}")
-def asset(asset_id: str, _: AuthDep, db: DB) -> FileResponse:
+def asset(asset_id: str, _: AuthDep, db: DB, download: bool = False) -> FileResponse:
     a = db.get(Asset, asset_id)
     if a is None:
         raise NotFound("Datei")
-    return _send(a.path)
+    return _send(a.path, _dl(download, Path(a.name).stem, a.path))
 
 
 @router.get("/projects/{project_id}/cover")
@@ -142,7 +170,7 @@ def cover(project_id: str, _: AuthDep, db: DB) -> FileResponse:
 
 
 @router.get("/jobs/{job_id}/result")
-def job_result(job_id: str, _: AuthDep, db: DB) -> FileResponse:
+def job_result(job_id: str, _: AuthDep, db: DB, download: bool = False) -> FileResponse:
     """Ergebnisaudio eines Auftrags (Testsatz, Blockvorschau) – nur innerhalb des Projektordners."""
     j = db.get(Job, job_id)
     if j is None or not j.project_id or j.kind not in ("voice_test", "block_preview"):
@@ -153,4 +181,5 @@ def job_result(job_id: str, _: AuthDep, db: DB) -> FileResponse:
     path = storage.resolve(rel)
     if storage.project_dir(j.project_id).resolve() not in path.resolve().parents:
         raise NotFound("Ergebnis")
-    return _send(rel)
+    label = "Testsatz" if j.kind == "voice_test" else "Blockvorschau"
+    return _send(rel, _dl(download, f"{label} {j.id[:8]}", rel))

@@ -20,12 +20,17 @@ export HOERWERK_TEXTAI_MASTER_KEY_FILE="${HOERWERK_TEXTAI_MASTER_KEY_FILE:-$HOER
 export HOERWERK_TEXTAI_MASTER_KEY_PREVIOUS_FILE="${HOERWERK_TEXTAI_MASTER_KEY_PREVIOUS_FILE:-$HOERWERK_TEXTAI_SECRETS_DIR/hoerwerk_textai_master_key_previous}"
 export HOERWERK_TEXTAI_KEY_TESTCLOUD="${HOERWERK_E2E_CLOUD_KEY:-nur-testwert-fuer-den-fake-server}"
 export FAKE_CLOUD_KEY="$HOERWERK_TEXTAI_KEY_TESTCLOUD"
+# Soundstudio im Testmodus: Freesound/Openverse gehen an den lokalen Ersatzserver, Testschlüssel als Slot
+export HOERWERK_SOUND_TEST_BASE="${HOERWERK_SOUND_TEST_BASE-http://127.0.0.1:${FAKE_SOUND_PORT:-8099}}"
+export HOERWERK_SOUND_KEY_FREESOUND="${HOERWERK_SOUND_KEY_FREESOUND:-test-freesound-key}"
+export FAKE_FREESOUND_KEY="$HOERWERK_SOUND_KEY_FREESOUND"
 mkdir -p "$HOERWERK_DATA_DIR" "$HOERWERK_MODELS_DIR" "$HOERWERK_TEXTAI_SECRETS_DIR"
 PY=backend/.venv/bin/python
 pids=()
 cleanup() { kill "${pids[@]}" 2>/dev/null || true; wait 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
 FAKE_OLLAMA_PORT="${FAKE_OLLAMA_PORT:-11435}" python3 scripts/fake_ollama.py & pids+=($!)
+FAKE_SOUND_PORT="${FAKE_SOUND_PORT:-8099}" python3 scripts/fake_sound_providers.py & pids+=($!)
 (cd backend && HOERWERK_ROLE=api HOERWERK_PORT="${HOERWERK_PORT:-8000}" HOERWERK_BIND=127.0.0.1 ../$PY -m hoerwerk serve) & pids+=($!)
 sleep 3
 for role in worker worker-asr worker-tts; do

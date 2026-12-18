@@ -23,6 +23,7 @@ export function StepRail({
           const info = steps?.find((s) => s.n === def.n)
           const active = def.n === current
           const locked = info?.status === 'gesperrt'
+          const optionalOff = info?.status === 'optional'
           const Icon = def.icon
           return (
             <li key={def.n}>
@@ -36,7 +37,7 @@ export function StepRail({
                   active
                     ? 'border-accent/50 bg-accent-soft/60'
                     : 'border-transparent hover:border-line hover:bg-surface-2',
-                  locked && !active && 'opacity-70',
+                  (locked || optionalOff) && !active && 'opacity-70',
                 )}
               >
                 <span

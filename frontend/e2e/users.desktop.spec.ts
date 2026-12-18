@@ -82,7 +82,7 @@ test('Neues Konto: eigenes Passwort, privates Projekt, keine Einrichtung', async
   await dialog.getByLabel('Titel').fill(PROJECT)
   await expect(dialog.getByRole('radio', { name: 'Nur für mich' })).toHaveAttribute('aria-checked', 'true')
   await dialog.getByRole('button', { name: 'Projekt anlegen' }).click()
-  await expect(page).toHaveURL(/\/schritt\/1$/)
+  await expect(page).toHaveURL(/\/schritt\/quellen$/)
   await page.context().close()
 })
 

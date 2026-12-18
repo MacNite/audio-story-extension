@@ -14,8 +14,9 @@ from ..access import allow_project, can_manage, require_manage, visible_clause
 from ..config import get_settings
 from ..errors import Conflict, UserFacingError
 from ..jobs import request_control
-from ..models import ACTIVE_JOB_STATES, Job, Project, Source, Upload, User, utcnow
+from ..models import ACTIVE_JOB_STATES, Job, Project, SoundSettings, Source, Upload, User, utcnow
 from ..services.steps import compute_steps
+from ..sound import settings as sound_settings
 from .deps import DB, AuthDep, get_project
 
 router = APIRouter(prefix="/api/projects", tags=["Projekte"])
@@ -24,21 +25,38 @@ COVER_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
 
 Visibility = Literal["private", "shared"]
+ProjectKind = Literal["audiobook", "radio_play"]
+
+
+class SoundOptionsIn(BaseModel):
+    """Soundstudio-Optionen beim Anlegen (Online-Zugriffe bleiben trotzdem bis zur Freigabe gesperrt)."""
+
+    enabled: bool | None = None
+    use_sfx: bool | None = None
+    use_ambience: bool | None = None
+    use_music: bool | None = None
+    auto_plan: bool | None = None
+    auto_search: bool | None = None
+    auto_import: bool | None = None
+    require_confirmation: bool | None = None
 
 
 class ProjectIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(default="", max_length=4000)
     visibility: Visibility = "private"
+    kind: ProjectKind = "audiobook"
+    sound: SoundOptionsIn | None = None
 
 
 class ProjectPatch(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=4000)
     meta: dict[str, Any] | None = None
-    last_step: int | None = Field(default=None, ge=1, le=6)
+    last_step: int | None = Field(default=None, ge=1, le=7)
     # Nur Eigentümer oder Administration
     visibility: Visibility | None = None
+    kind: ProjectKind | None = None
 
 
 def project_to_dict(
@@ -62,6 +80,8 @@ def project_to_dict(
         "voices_adopted_at": p.voices_adopted_at.isoformat() if p.voices_adopted_at else None,
         "speakers_confirmed_at": p.speakers_confirmed_at.isoformat() if p.speakers_confirmed_at else None,
         "visibility": p.visibility,
+        "kind": p.kind,
+        "sound_enabled": bool(sound.enabled) if (sound := db.get(SoundSettings, p.id)) else False,
         "owner": _owner(db, p.owner_id),
         "is_owner": bool(viewer and p.owner_id == viewer.id),
         "can_manage": bool(viewer and can_manage(viewer, p)),
@@ -87,7 +107,9 @@ def list_projects(auth: AuthDep, db: DB) -> list[dict[str, Any]]:
     for p in rows:
         d = project_to_dict(db, p, viewer=auth.user)
         steps = compute_steps(db, p)
-        current = next((s for s in steps if s["status"] not in ("fertig", "freigegeben")), steps[-1])
+        current = next(
+            (s for s in steps if s["status"] not in ("fertig", "freigegeben", "optional")), steps[-1]
+        )
         d["current_step"] = {"n": current["n"], "title": current["title"], "status": current["status"]}
         d["active_jobs"] = db.scalar(
             select(func.count())
@@ -106,10 +128,17 @@ def create_project(body: ProjectIn, auth: AuthDep, db: DB) -> dict[str, Any]:
         meta={},
         owner_id=auth.user.id,
         visibility=body.visibility,
+        kind=body.kind,
     )
     db.add(p)
     db.flush()
     allow_project(db, p.id)
+    sound = sound_settings.defaults_for(p.id, body.kind)
+    if body.sound is not None:
+        for k, v in body.sound.model_dump(exclude_none=True).items():
+            setattr(sound, k, v)
+    db.add(sound)
+    db.flush()
     storage.ensure_dir(storage.project_dir(p.id))
     return project_to_dict(db, p, with_steps=True, viewer=auth.user)
 
@@ -147,6 +176,15 @@ def patch(project_id: str, body: ProjectPatch, auth: AuthDep, db: DB) -> dict[st
         p.meta = {**(p.meta or {}), **{k: str(v)[:200] for k, v in body.meta.items() if k in allowed}}
     if body.last_step is not None:
         p.last_step = body.last_step
+    if body.kind is not None and body.kind != p.kind:
+        # Typwechsel ändert keine Daten; Hörspiel schaltet das Soundstudio ein, Hörbuch lässt es wie es ist
+        p.kind = body.kind
+        ss = sound_settings.project_settings(db, p)
+        if body.kind == "radio_play" and not ss.enabled:
+            # Erstmals eingeschaltet: Hörspiel-Voreinstellungen (Online-Zugriffe bleiben gesperrt)
+            ss.enabled = True
+            ss.use_sfx = ss.use_ambience = True
+            ss.auto_plan = ss.auto_search = True
     p.updated_at = utcnow()
     return project_to_dict(db, p, with_steps=True, viewer=auth.user)
 

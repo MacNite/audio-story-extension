@@ -1,7 +1,8 @@
 # CLAUDE.md – Hinweise für Coding-Agenten
 
 Hörwerk Studio: deutschsprachige Web-App (React + FastAPI), die aus eigenen Hörbüchern eine mehrstimmige
-Fortsetzung entwickelt, vertont und exportiert. Ziel: Docker Compose auf linux/amd64, TrueNAS SCALE,
+Fortsetzung entwickelt, vertont und exportiert – als Hörbuch oder als Hörspiel mit optionalem Soundstudio
+(Geräusche, Atmosphäre, Musik; Schritt 6 von 7). Ziel: Docker Compose auf linux/amd64, TrueNAS SCALE,
 nur CPU. Benutzeroberfläche, Fehlermeldungen und Dokumentation sind **Deutsch**.
 
 ## Harte Regeln
@@ -19,6 +20,10 @@ nur CPU. Benutzeroberfläche, Fehlermeldungen und Dokumentation sind **Deutsch**
 * Keine stille Engine-Ersetzung: Fehlt eine Engine/ein Modell, klar melden statt Ersatz zu nutzen.
 * Einwilligung (Stimmen) und Rechtebestätigung (Quellen) sind serverseitig erzwungen – nicht aufweichen.
 * Modelle werden nie beim Build oder Sitzungsstart geladen, nur über die Einrichtung (Aufträge).
+* Soundstudio: Online-Geräuschsuche (Freesound, Openverse) nur nach Einrichtung und Freigabe, nur
+  Suchbegriffe übertragen, Downloads nur über `sound/net.py` (SSRF-/Rebinding-/Größenschutz). NC-Lizenzen
+  nie automatisch in kommerziellen Projekten, unbekannte Lizenzen nie ungeprüft. Tests nur gegen
+  `scripts/fake_sound_providers.py` (`HOERWERK_SOUND_TEST_BASE`, nur im Testmodus).
 * Text-KI: Standard bleibt „Nur lokal“. Externe Übertragung nur nach serverseitiger Prüfung von
   Betriebsart, Datenumfang und Freigabe (an den Plan gebunden). API-Schlüssel nie an den Browser, in
   Logs, SSE, Auftragsparameter, Celery-Nachrichten oder Fehlertexte; Secrets nur in `api`/`worker`.
@@ -33,16 +38,19 @@ backend/hoerwerk/
   textai/       Text-KI: adapters/ (OpenAI, Anthropic, Gemini, kompatibel), netguard, secrets, store
                 (Auflösung), plan/privacy (Freigabe), runtime, costs, livecheck (manuelle Live-Prüfung)
   services/     Fachlogik je Schritt (transcript, speakers, voices, script, writing, production)
-  worker/       celery_app.py (Queues, Heartbeat), tasks.py (Auftrags-Handler)
+  sound/        Soundstudio: providers/ (lokal, Freesound, Openverse), net (sichere Downloads), licenses,
+                search (Bewertung/Ausweichen), design (KI-Aufgabe sound_design), plans, mix, credits, secrets
+  worker/       celery_app.py (Queues, Heartbeat), tasks.py, sound_tasks.py (Auftrags-Handler)
   jobs.py       Auftragsmodell, Dispatch, Schwerlast-Semaphor, Watchdog
   migrations/   Alembic (eine Revision je Schemaänderung; `alembic check` muss leer sein)
   acceptance.py Echtmodell-Abnahmetest (`python -m hoerwerk acceptance`)
 backend/tests/  unit/, integration/ (braucht PostgreSQL + Redis), e2e/api_flow.py (gegen laufenden Stack)
-frontend/src/   api/ (Client, Typen), features/ (Schritte), components/, hooks/ (SSE, Uploads)
-frontend/e2e/   Playwright (Desktop + Mobil), gegen laufenden Stack im Testmodus
+frontend/src/   api/ (Client, Typen; sound.ts), features/ (Schritte; steps/sound = Soundstudio), components/,
+                hooks/ (SSE, Uploads)
+frontend/e2e/   Playwright (Desktop + Mobil, workflow.soundstudio.desktop), gegen laufenden Stack im Testmodus
 deploy/         web.Dockerfile, nginx-Template, compose.test.yaml, compose.offline.yaml, truenas/*.yaml (generiert!)
-scripts/        make_test_audio.py, fake_ollama.py, dev-local.sh, validate_compose.sh, gen_truenas.py,
-                init-env.sh, backup.sh, restore.sh
+scripts/        make_test_audio.py, fake_ollama.py, fake_sound_providers.py, dev-local.sh, validate_compose.sh,
+                gen_truenas.py, init-env.sh, backup.sh, restore.sh
 ```
 
 ## Befehle
@@ -83,6 +91,8 @@ python3 scripts/gen_truenas.py                 # TrueNAS-YAML neu erzeugen (nie 
   Wiederaufnahme; schwere Aufträge über den Semaphor (nur einer gleichzeitig).
 * Dateien nur über `storage` (IDs → Pfade, `atomic_path`, `resolve` gegen Ausbrüche).
 * Neue Endpunkte: Auth über `AuthDep`, schreibende Methoden prüfen CSRF automatisch.
+* Medienrouten: Wiedergabe mit HTTP-Range; `?download=1` liefert einen Anhang mit serverseitig gebildetem
+  Dateinamen. Nie Inhalte (Skript- oder Transkripttext) in URLs – sie landeten sonst in Zugriffslogs.
 * UI: zugängliche Komponenten (Radix), Tastaturbedienung, sichtbarer Fokus, deutsche Texte,
   verständliche Fehler mit nächstem Schritt.
 

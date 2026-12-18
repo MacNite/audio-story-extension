@@ -10,11 +10,16 @@ OpenAI-kompatiblen Server) – erst nach ausdrücklicher Einrichtung und Freigab
 Übertragung. Audio (Transkription, Sprecher, Stimmen, Synthese, Export) bleibt immer lokal.
 Siehe [docs/text-ki.md](docs/text-ki.md).
 
+Projekte sind **Hörbücher** (wie bisher) oder **Hörspiele**: Für Hörspiele plant ein optionales
+**Soundstudio** Geräusche, Atmosphäre und Musik, sucht passende Dateien in der eigenen Bibliothek und –
+nur nach Einrichtung und Freigabe – bei Freesound und Openverse, prüft Lizenzen und mischt alles in die
+Produktion. Übertragen werden dabei nur Geräuschsuchbegriffe. Siehe [docs/soundstudio.md](docs/soundstudio.md).
+
 > **Rechte und Einwilligung:** Verwenden Sie nur Aufnahmen, an denen Sie die Rechte haben, und bilden Sie
 > reale Stimmen nur mit Einwilligung der betroffenen Personen nach. Die Anwendung fragt beides
 > ausdrücklich ab, protokolliert es und kennzeichnet alle Exporte als synthetische Sprache.
 
-## Die sechs Schritte
+## Die sieben Schritte
 
 1. **Quellen** – Hörbücher hochladen (fortsetzbar, auch sehr große Dateien), Analyse mit
    FFmpeg, Kapitel, Wellenform, Duplikaterkennung, Speicherplatzanzeige, Rechtebestätigung
@@ -22,7 +27,8 @@ Siehe [docs/text-ki.md](docs/text-ki.md).
 2. **Transkript** – Transkription (faster-whisper, Deutsch, Wortzeitstempel), Wort-für-Wort-Mitlesen,
    unsichere Wörter markiert, Korrigieren, Teilen, Zusammenführen, Rückgängig, Suche, Export als TXT/SRT/JSON,
    Freigabe.
-3. **Sprecher & Hörproben** – automatische Sprechertrennung (sherpa-onnx), buchübergreifender
+3. **Sprecher & Hörproben** – automatische Sprechertrennung (sherpa-onnx) mit einstellbarer Höchstzahl je
+   Quelle (Standard 10; kleinere Stimmgruppen werden der ähnlichsten Stimme zugeordnet), buchübergreifender
    Stimmabgleich, Zusammenführen/Aufteilen, Rollennamen mit Belegstellen (Text-KI), ausgewählte Hörproben.
 4. **Stimmstudio** – Stimmen aus Hörproben (nur mit Einwilligung, Widerruf jederzeit), neue Stimmen aus
    einer Beschreibung (Qwen3-TTS VoiceDesign) oder leichte Standardstimmen (Piper); Testsätze, Versionen,
@@ -31,10 +37,16 @@ Siehe [docs/text-ki.md](docs/text-ki.md).
    über einen externen Anbieter; JSON-Schemata, Validierung) oder per manuellem Skriptimport,
    blockweiser Editor mit Rollen, Regie, Pausen, Musik und Geräuschen, Versionen, Vergleich,
    Laufzeitschätzung und **Freigabe** als Voraussetzung für die Produktion.
-6. **Produktion** – Probesynthese mit gemessener Laufzeitschätzung, Vorschau, Synthese mit Satz-Cache,
+6. **Soundstudio** (optional, für Hörspiele) – „Hörspiel automatisch vertonen“: KI-Planung von Geräuschen,
+   Atmosphäre und Musik an Skriptblöcken, Suche (lokal → Freesound → Openverse), Lizenzprüfung,
+   Geräuschregie, Mehrspur-Zeitleiste mit Szenenvorschau und Freigabe; Credits nur für verwendete Dateien.
+7. **Produktion** – Probesynthese mit gemessener Laufzeitschätzung, Vorschau, Synthese mit Satz-Cache,
    Qualitätsprüfung (Pegel, Übersteuerung, Stille, Länge), Satzkorrektur mit Varianten, Mischung,
    Mastering und Export als **M4B mit Kapitelmarken, MP3 (gesamt und je Kapitel) und WAV-Master** mit
    Metadaten-Hinweis auf synthetische Sprache.
+
+Jede erzeugte Hörprobe (Sprecherauszug, Stimmvariante, Testsatz, Blockvorschau, Satzaufnahme, Vorschau,
+Export) lässt sich über den Player am unteren Rand auch **herunterladen**.
 
 Aufträge laufen im Hintergrund mit Fortschritt (Schritt, Kapitel, Einheiten), lassen sich pausieren und
 abbrechen, setzen nach einem Neustart an Checkpoints fort und sind gegen Doppelstart geschützt. Es läuft
@@ -77,6 +89,7 @@ Standardmäßig ist die Oberfläche nur über Loopback erreichbar (`HOERWERK_HTT
 |---|---|
 | Installation auf TrueNAS SCALE, Updates, Rollback, Diagnose | [docs/truenas.md](docs/truenas.md) |
 | Text-KI lokal, hybrid oder extern: Anbieter, Schlüssel, Freigaben, Kosten | [docs/text-ki.md](docs/text-ki.md) |
+| Hörspiel-Soundstudio: Geräusche, Freesound, Openverse, Lizenzen, Mischung | [docs/soundstudio.md](docs/soundstudio.md) |
 | Benutzer, Rollen, private und geteilte Projekte | [docs/benutzer.md](docs/benutzer.md) |
 | Architektur, Aufträge, Datenhaltung, Sicherheit | [docs/architektur.md](docs/architektur.md) |
 | Modelle, Quellen, Lizenzen | [docs/modelle-und-lizenzen.md](docs/modelle-und-lizenzen.md) |

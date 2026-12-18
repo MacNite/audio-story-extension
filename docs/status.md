@@ -1,6 +1,8 @@
 # Stand und offene Punkte
 
-Stand: 18.12.2026 · Zweig `claude/festive-cray-31igih` · Version 0.1.0 · Benutzerverwaltung mit privaten
+Stand: 18.12.2026 · Zweig `claude/elegant-ride-5beu8z` · Version 0.1.0 · Optionales Hörspiel-Soundstudio mit
+Freesound und Openverse ([soundstudio.md](soundstudio.md)), Download aller Hörproben, einstellbare
+Höchstzahl erkannter Sprecher; davor Benutzerverwaltung mit privaten
 und geteilten Projekten ([benutzer.md](benutzer.md)); davor Text-KI lokal, hybrid oder extern ([text-ki.md](text-ki.md)); davor Umsetzung der [Codeprüfung Dezember 2026](audit-2026-12.md)
 
 Diese Datei trennt strikt zwischen **geprüft** (mit Ort und Art der Prüfung) und **offen**. Was hier nicht
@@ -12,10 +14,12 @@ als geprüft steht, gilt als nicht geprüft.
 | --- | --- |
 | Schritt 1 – Quellen | Fortsetzbare Uploads in Teilen (bis 20 GiB), Formatprüfung per ffprobe, Abweisung von DRM-Codecs, Duplikaterkennung, Kapitel aus M4B, Wellenform, Reihenfolge, Verwendung (Text/Stimme/beides), Rechtebestätigung je Datei (serverseitig erzwungen) |
 | Schritt 2 – Transkript | faster-whisper (small, INT8), Wortzeiten, unsichere Stellen, Bearbeiten mit Autospeichern, Teilen/Zusammenfügen, Rückgängig, Suche über alle Transkripte, Nahtstellenprüfung, Export TXT/SRT/JSON, Freigabe |
-| Schritt 3 – Sprecher | sherpa-onnx (Segmentierung + Sprecher-Embeddings), Hörproben mit Eignungsbewertung, Zusammenführen über Bücher (nur nach Bestätigung), Abschnitte umhängen/abtrennen, Rollenvorschläge mit Belegen über die zugeordnete Text-KI |
+| Schritt 3 – Sprecher | sherpa-onnx (Segmentierung + Sprecher-Embeddings), Höchstzahl erkannter Sprecher je Quelle (Standard 10, je Projekt 1–50; kleinere Stimmgruppen werden der ähnlichsten Stimme zugeordnet, nichts wird verworfen; Migration `0005`), Hörproben mit Eignungsbewertung, Zusammenführen über Bücher (nur nach Bestätigung), Abschnitte umhängen/abtrennen, Rollenvorschläge mit Belegen über die zugeordnete Text-KI |
 | Schritt 4 – Stimmen | Qwen3-TTS VoiceDesign (Varianten), Qwen3-TTS Base (Referenzstimme nur mit gespeicherter Einwilligung, Widerruf sperrt sofort, Löschen der Referenzdaten), Piper-Standardstimmen, unveränderliche Versionen, Testsätze |
 | Schritt 5 – Skript | Serienbibel, Handlungsplan, Szenen, Manuskript-Import, Fassung aus Transkripten, Blockeditor mit getrenntem Regiefeld, Versionen mit Vergleich, Freigabesperre (fehlende Besetzung, Regie in Klammern, leere Blöcke) |
-| Schritt 6 – Produktion | Messung des Echtzeitfaktors auf dem Server, Schätzung nur aus Messwerten, Vorschau, Satz-Cache, QC je Satz, Varianten, Teil-Neuberechnung, Export M4B (Kapitelmarken), MP3 gesamt/je Kapitel, WAV-Master, Kennzeichnung „synthetische Sprache“ in den Metadaten |
+| Schritt 6 – Soundstudio (optional) | Projekttyp Hörbuch/Hörspiel (bestehende Projekte → Hörbuch, Migration `0004`), KI-Aufgabe „Vertonung planen“ (`sound_design`, gleiche Freigaben wie die übrige Text-KI) bzw. regelbasiert aus Regie, Ereignisse mit neun Ankerarten, Suche lokal → Freesound → Openverse mit Bewertung, Ausweichen und sichtbarem Grund, Automatisierungsstufen, „Hörspiel automatisch vertonen“, Geräuschregie, Mehrspur-Zeitleiste (Zoom, Verschieben/Trimmen per Maus, Touch und Tastatur, Mute/Solo, Szenenvorschau mit tatsächlichen Zeiten und Stems), Bibliothek mit Upload und Rechtebestätigung, Lizenzrichtlinie (NC nie automatisch, ND gesperrt, unbekannt nie ungeprüft), Bestätigung automatischer Übernahmen, Freigabe mit eingefrorenem Stand, Credits/Lizenzdateien nur für verwendete Dateien, abgesicherte Downloads (SSRF, Weiterleitungen, Rebinding, Typ, Größe), Online-Zugriff nur nach Einrichtung, Admin-Freigabe und Projektfreigabe, globale Offline-Sperre |
+| Schritt 7 – Produktion | Mischung mit Geräusch-, Atmosphären- und Musikspuren (Ducking, Schleifen, Blenden, Hall, Begrenzer) nach freigegebenem Vertonungsplan oder ausdrücklich ohne; Messung des Echtzeitfaktors auf dem Server, Schätzung nur aus Messwerten, Vorschau, Satz-Cache, QC je Satz, Varianten, Teil-Neuberechnung, Export M4B (Kapitelmarken), MP3 gesamt/je Kapitel, WAV-Master, Kennzeichnung „synthetische Sprache“ in den Metadaten |
+| Hörproben herunterladen | Jede Hörprobe im Player (Sprecherauszug, Stimmvariante, Referenz, Testsatz, Blockvorschau, Satzaufnahme, Vorschau, Export) und die Szenenmischung des Soundstudios lassen sich herunterladen (`?download=1`, Dateiname vom Server, keine Inhalte in URLs) |
 | Betrieb | Aufträge mit Fortschritt, Checkpoints, Wiederaufnahme nach Worker-Neustart, ein Schwerlast-Auftrag gleichzeitig, Live-Fortschritt per SSE mit Rückfall auf Abfragen, Einrichtung der Modelle über Aufträge, Projektlöschung inkl. abgeleiteter Stimmdateien, Sicherung/Wiederherstellung |
 | Sicherheit | Anmeldung (Argon2), Sitzungscookie HttpOnly/SameSite=strict, CSRF-Token + Origin-Prüfung, Anmeldebremse (auch ohne Valkey, nicht per `X-Forwarded-For` umgehbar), Passwortwechsel beendet andere Sitzungen, Pfadauflösung gegen Ausbrüche, keine Inhalte in Logs, Testmodus überall sichtbar |
 | Bereitstellung | Vier Images (web, api, worker-asr, worker-tts), Compose für lokalen Build, TrueNAS-YAML mit Registry-Images (intern/extern/ohne Ollama), nur `web` veröffentlicht, UID 568, `read_only`, `cap_drop: ALL`; Secrets-Verzeichnis schreibgeschützt nur in `api`/`worker`; `deploy/compose.offline.yaml` sperrt per Netzwerkregel jeden Internetzugang außer `web` |
@@ -24,6 +28,22 @@ als geprüft steht, gilt als nicht geprüft.
 | Benutzerverwaltung | Rollen Administration/Bearbeitung, Berechtigung „Externe Text-KI“ je Konto, eigenes Passwort beim ersten Anmelden, Sperren (beendet Sitzungen und Live-Verbindungen), Passwort zurücksetzen, Löschen mit Übertragung der Projekte, immer mindestens ein aktives Admin-Konto; Projekte privat (Standard für neue) oder geteilt, Verwalten durch Eigentum oder Administration; zentrale Sichtbarkeitsprüfung je geladener Zeile (`access.py`), Einrichtung/KI-Anbieter/Benutzer nur für Administration; Migration `0003` (bestehende Konten → Administration, bestehende Projekte → geteilt); `reset-password --admin` |
 
 ## Geprüft
+
+### Hörspiel-Soundstudio, Downloads, Sprecher-Höchstzahl (dieser Zweig, ohne Docker-Stack)
+
+Lokal mit PostgreSQL 16, Redis und `scripts/dev-local.sh` (Testmodus, Test-Ollama, Mock für Freesound und
+Openverse); Docker-Images und der Compose-Test-Stack wurden lokal **nicht** gebaut, sondern in GitHub Actions
+(Lauf für `8fbbd29`, alle Jobs bestanden, siehe „CI-Läufe“).
+
+| Prüfung | Ergebnis |
+| --- | --- |
+| Ruff (Prüfung + Format), Mypy (94 Dateien) | ohne Befund |
+| Pytest (Unit + Integration, inkl. In-Prozess-Gesamtablauf) | 252 bestanden |
+| `alembic upgrade head` + `alembic check` auf leerer Datenbank, Downgrade/Upgrade `0005` | ohne Befund |
+| API-Gesamtablauf `tests/e2e/api_flow.py` gegen den laufenden Stack | 140 von 140 Prüfungen bestanden |
+| ESLint, TypeScript, Vitest (18 Dateien, 107 Tests), Produktions-Build | ohne Befund |
+| Playwright Desktop + Mobil gegen `vite preview` und den laufenden Stack | 40 bestanden |
+| `scripts/validate_compose.sh`, `scripts/gen_truenas.py` | gültig, TrueNAS-Dateien aktuell |
 
 ### Benutzerverwaltung (dieser Zweig, ohne Docker-Stack)
 
@@ -151,6 +171,13 @@ Weitere Läufe stehen im Abschnitt „CI-Läufe“ unten; spätere reine Doku-Co
 * Schlüsseleingabe im Browser hinter einem echten HTTPS-Reverse-Proxy auf TrueNAS.
 * Wiedergabe der M4B-Exporte (Kapitelmarken, Metadaten) in verbreiteten Hörbuch-Apps.
 * Installation über die TrueNAS-Oberfläche (Apps → Discover → Install via YAML) auf echter Hardware.
+* **Echte Freesound- und Openverse-APIs:** Anfrageformate, Lizenzangaben und OAuth-Ablauf wurden gegen
+  die offiziellen Dokumentationsquellen geprüft (freesound.org war aus der Entwicklungsumgebung nicht
+  erreichbar), getestet wurde nur gegen den Mock `scripts/fake_sound_providers.py`. Nötig: Suche,
+  Vorschau und Import mit eigenem Freesound-Schlüssel und anonym bzw. mit Openverse-Zugang.
+* Klangqualität der Geräuschmischung (Ducking, Schleifen, Hall) mit echten Stimmen und echten Geräuschen;
+  Rechenzeit der Szenenvorschau und der Hörspielproduktion auf dem Zielserver.
+* Wirkung der Sprecher-Höchstzahl auf echte, lange Hörbücher (Zuordnung kleiner Stimmgruppen).
 
 ### Aus der Codeprüfung offen
 
@@ -203,3 +230,4 @@ Weitere Läufe stehen im Abschnitt „CI-Läufe“ unten; spätere reine Doku-Co
 | `7150106` | [50142996846](https://github.com/MacNite/audio-story-extension/actions/runs/50142996846) | **bestanden** – Prüfen, Bauen + Testen, Veröffentlichen (GHCR: `latest`, `sha-7150106`) |
 | `d7a45ee` | [50231787917](https://github.com/MacNite/audio-story-extension/actions/runs/50231787917) | fehlgeschlagen – interne Ollama im Test-Stack nicht in der Freigabeliste (neuer Zielschutz wirkte wie vorgesehen) |
 | `a098622` | [50256203289](https://github.com/MacNite/audio-story-extension/actions/runs/50256203289) | **bestanden** – Prüfen, Bauen + Testen (Text-KI eingeschlossen); Veröffentlichen übersprungen (kein Standardzweig) |
+| `8fbbd29` | [50371038932](https://github.com/MacNite/audio-story-extension/actions/runs/50371038932) (PR #5), [50370907731](https://github.com/MacNite/audio-story-extension/actions/runs/50370907731) (Push) | **bestanden** – Prüfen, Bauen + Testen (Test-Stack mit `fake-sound`, API-Gesamtablauf, Playwright inkl. Soundstudio); Veröffentlichen übersprungen (kein Standardzweig). Screenshots im Artefakt `e2e-berichte` |

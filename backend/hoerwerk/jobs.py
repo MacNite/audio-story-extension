@@ -52,6 +52,12 @@ JOB_KINDS: dict[str, JobKind] = {
         JobKind("model_download_asr", "asr", False, "Modelle laden (Transkription)"),
         JobKind("model_download_tts", "tts", False, "Modelle laden (Sprachsynthese)"),
         JobKind("ollama_pull", "llm", False, "Ollama-Modell laden"),
+        # Soundstudio: Planung über die Text-KI, leichte Netzwerkaufträge auf der Standard-Warteschlange
+        # (blockieren keine Sprachsynthese), Szenenvorschau mit Synthese auf der TTS-Warteschlange
+        JobKind("sound_design", "llm", True, "Vertonung planen"),
+        JobKind("sound_search", "default", False, "Geräusche suchen"),
+        JobKind("sound_download", "default", False, "Geräusch importieren"),
+        JobKind("sound_preview", "tts", True, "Szene mit Geräuschen vorhören"),
     ]
 }
 

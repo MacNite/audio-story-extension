@@ -53,6 +53,8 @@ from ..services import transcript as tr
 from ..services import voices as voice_svc
 from ..services import writing
 from ..services.purpose import require_source, source_allows
+from ..sound import credits as sound_credits
+from ..sound import plans as sound_plans
 from ..textai import inputs as ti_inputs
 from ..textai import plan as ti_plan
 from ..textai import store as ti_store
@@ -259,6 +261,11 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
             if source_allows(x, "process")
         ]
         color_offset = len(db.scalars(select(Speaker.id).where(Speaker.project_id == project_id)).all())
+        project = db.get(Project, project_id)
+        # Der Wert beim Start gilt (auch bei späterer Änderung am Projekt während des Laufs)
+        stored = project.max_speakers if project else None
+        limit = spk.max_speakers(ctx.params.get("max_speakers") or stored)
+    merged_total = 0
     if not sources:
         raise UserFacingError("Keine transkribierte Quelle gefunden.", "Starte zuerst die Transkription.")
     dia = get_diarizer()
@@ -294,6 +301,13 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
                 )
             t = end
         clusters = cluster_local_speakers(local, s.speaker_cluster_threshold)
+        clusters, merged = spk.limit_clusters(clusters, limit)
+        merged_total += merged
+        if merged:
+            ctx.progress(
+                message=f"{name}: auf {limit} Sprecher begrenzt ({merged} kleine Gruppen zugeordnet)",
+                force=True,
+            )
         with session_scope() as db:
             src = _source(db, sid)
             spk.reset_source_diarization(db, src)
@@ -324,7 +338,12 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
     with session_scope() as db:
         matches = spk.update_matches(db, project_id)
         events.project_event(project_id, "speakers")
-    return {"sources": total, "match_suggestions": matches}
+    return {
+        "sources": total,
+        "match_suggestions": matches,
+        "max_speakers": limit,
+        "merged_by_limit": merged_total,
+    }
 
 
 def cluster_local_speakers(local: list[dict[str, Any]], threshold: float) -> list[dict[str, Any]]:
@@ -1165,14 +1184,28 @@ def production(ctx: JobContext) -> dict[str, Any]:
         p, v, project = _production_context(db, pid)
         mix_fps = dict(p.mix_fingerprints or {})
         mix_settings = {"lufs": get_settings().export_loudness_lufs, "tp": get_settings().export_true_peak_db}
+        sound = (p.plan or {}).get("sound")
+        narrator_roles = {
+            r.id
+            for r in db.scalars(select(Role).where(Role.project_id == project_id, Role.kind == "narrator"))
+        }
     for n, cp in enumerate(plans):
         ctx.check()
         ctx.progress(step="Kapitel mischen", chapter=cp.title, done=n, total=len(plans) + 1, force=True)
         wav = out_dir / "kapitel" / f"kapitel-{n + 1:02d}.wav"
+        chapter_sound = sound_plans.chapter_events(sound, cp.stable_id)
         with session_scope() as db:
-            fp = prod.chapter_fingerprint(db, cp, mix_settings)
+            fp = prod.chapter_fingerprint(db, cp, mix_settings, chapter_sound)
             if mix_fps.get(str(cp.idx)) != fp or not wav.exists():
-                prod.mix_chapter(db, project_id, cp, wav, abort=abort)
+                prod.mix_chapter(
+                    db,
+                    project_id,
+                    cp,
+                    wav,
+                    abort=abort,
+                    sound_events=chapter_sound,
+                    narrator_roles=narrator_roles,
+                )
                 remixed += 1
                 mix_fps[str(cp.idx)] = fp
                 prow = db.get(Production, pid)
@@ -1181,7 +1214,9 @@ def production(ctx: JobContext) -> dict[str, Any]:
         chapter_wavs.append((cp.idx, cp.title, wav))
     with session_scope() as db:
         p, v, project = _production_context(db, pid)
-        export_fp = prod.export_fingerprint(project, mix_fps, [c.title for c in plans])
+        export_fp = prod.export_fingerprint(
+            project, mix_fps, [c.title for c in plans], sound_credits.collect(db, (p.plan or {}).get("sound"))
+        )
         have = db.scalars(select(ExportFile).where(ExportFile.production_id == pid)).all()
         if p.export_fingerprint == export_fp and have and all(storage.resolve(e.path).exists() for e in have):
             p.status = "done"
@@ -1213,13 +1248,14 @@ def production(ctx: JobContext) -> dict[str, Any]:
                 export_fp,
                 progress=lambda label: ctx.progress(message=label, force=True),
                 abort=abort,
+                credits=sound_credits.collect(db, (p.plan or {}).get("sound")),
             )
             ctx.check()  # letzter Abbruchpunkt vor dem Veröffentlichen
             new_paths = {e.path for e in exports}
             p.export_fingerprint = export_fp
             p.status = "done"
             p.finished_at = utcnow()
-            project.last_step = 6
+            project.last_step = 7
             result = {
                 "exports": len(exports),
                 "chapters": len(plans),
@@ -1457,3 +1493,6 @@ def ollama_pull(ctx: JobContext) -> dict[str, Any]:
 
     adapter.pull(model, cb)
     return {"model": model}
+
+
+from . import sound_tasks  # noqa: E402, F401 – registriert die Soundstudio-Handler
