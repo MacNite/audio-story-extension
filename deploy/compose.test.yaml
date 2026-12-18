@@ -5,7 +5,11 @@
 # Text-KI-Anbieter: Im Testmodus leitet HOERWERK_TEXTAI_TEST_CLOUD_BASE alle Cloud-Formate (OpenAI,
 # Anthropic, Gemini) auf den Test-Server um – es verlässt keine Anfrage das interne Netz. Der
 # Schlüssel unten ist ein reiner Testwert, den nur der Test-Server kennt (kein echter API-Schlüssel).
+# Die Freigabeliste enthält die interne Ollama (Profil ollama-intern), die CI zusätzlich prüft: Wie im
+# Produktivbetrieb ist nur die Adresse aus HOERWERK_OLLAMA_URL automatisch freigegeben, jedes weitere
+# eigene Ziel muss die Administration ausdrücklich eintragen.
 x-test-cloud: &test-cloud
+  HOERWERK_TEXTAI_ALLOWED_TARGETS: ollama:11434=lokal
   HOERWERK_TEXTAI_TEST_CLOUD_BASE: http://fake-ollama:11434
   HOERWERK_TEXTAI_KEY_TESTCLOUD: ${HOERWERK_E2E_CLOUD_KEY:-nur-testwert-fuer-den-fake-server}
 
