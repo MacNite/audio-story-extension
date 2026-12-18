@@ -16,6 +16,8 @@ import { scriptApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
 import type { Asset, Job, Role, ScriptBlock, ScriptChapter, ScriptVersionDetail, Voice } from '../../../api/types'
 import { InlineJob } from '../../../components/jobs/JobCard'
+import { AiTargetLine } from '../../../components/textai/AiStart'
+import { useAiStart } from '../../../components/textai/useAiStart'
 import { Badge } from '../../../components/ui/Badge'
 import { Button, IconButton } from '../../../components/ui/Button'
 import { ConfirmDialog } from '../../../components/ui/ConfirmDialog'
@@ -23,7 +25,7 @@ import { Dialog } from '../../../components/ui/Dialog'
 import { EmptyState } from '../../../components/ui/EmptyState'
 import { ErrorBox, Notice } from '../../../components/ui/ErrorBox'
 import { Field, Input, Textarea } from '../../../components/ui/Field'
-import { isActive, upsertJob } from '../../../hooks/useJobs'
+import { isActive } from '../../../hooks/useJobs'
 import { useSave } from '../../../hooks/useSave'
 import { useSynced } from '../../../hooks/useSynced'
 import { cn } from '../../../lib/cn'
@@ -195,12 +197,18 @@ function RewriteDialog({
   onSubmit,
   busy,
   manualCount,
+  projectId,
+  versionId,
+  sceneId,
 }: {
   open: boolean
   onOpenChange: (o: boolean) => void
   onSubmit: (instruction: string) => void
   busy: boolean
   manualCount: number
+  projectId: string
+  versionId: string
+  sceneId: string
 }) {
   const [text, setText] = useState('')
   return (
@@ -208,7 +216,7 @@ function RewriteDialog({
       open={open}
       onOpenChange={onOpenChange}
       title="Szene neu schreiben"
-      description="Der Sprachassistent schreibt die Szene mit deiner Anweisung neu."
+      description="Die Text-KI schreibt die Szene mit deiner Anweisung neu. Externe Ziele erhalten Daten erst nach Vorschau und Freigabe."
       footer={
         <>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
@@ -236,6 +244,7 @@ function RewriteDialog({
             {manualCount} manuell bearbeitete{manualCount === 1 ? 'r Block bleibt' : ' Blöcke bleiben'} erhalten.
           </Notice>
         ) : null}
+        {open ? <AiTargetLine projectId={projectId} kind="rewrite_scene" params={{ version_id: versionId, scene_id: sceneId, instruction: '' }} /> : null}
       </div>
     </Dialog>
   )
@@ -245,6 +254,7 @@ function SceneGroup({
   sceneId,
   index,
   blocks,
+  projectId,
   version,
   editable,
   rewriteJob,
@@ -253,17 +263,25 @@ function SceneGroup({
   sceneId: string
   index: number
   blocks: ScriptBlock[]
+  projectId: string
   version: ScriptVersionDetail
   editable: boolean
   rewriteJob: Job | null
   children: React.ReactNode
 }) {
-  const qc = useQueryClient()
   const [open, setOpen] = useState(false)
-  const rewrite = useMutation({
-    mutationFn: (instruction: string) => scriptApi.rewriteScene(version.id, sceneId, instruction),
-    onSuccess: (j) => upsertJob(qc, j),
-  })
+  const [rewriteError, setRewriteError] = useState<unknown>(null)
+  const ai = useAiStart()
+  const rewrite = (instruction: string) => {
+    setRewriteError(null)
+    void ai.start({
+      projectId,
+      kind: 'rewrite_scene',
+      params: { version_id: version.id, scene_id: sceneId, instruction },
+      start: (planId) => scriptApi.rewriteScene(version.id, sceneId, instruction, planId),
+      onError: setRewriteError,
+    })
+  }
   const running = isActive(rewriteJob)
   const summary = (version.outline.chapters ?? []).flatMap((c) => c.scenes).find((s) => s.id === sceneId)?.summary
   return (
@@ -273,22 +291,26 @@ function SceneGroup({
           <span className="hw-eyebrow">Szene {index + 1}</span>
           {summary ? <span className="min-w-0 flex-1 truncate text-xs text-muted">{summary}</span> : <span className="flex-1" />}
           {editable ? (
-            <Button size="sm" variant="ghost" icon={<Wand2 className="size-3.5" aria-hidden />} loading={rewrite.isPending || running} onClick={() => setOpen(true)}>
+            <Button size="sm" variant="ghost" icon={<Wand2 className="size-3.5" aria-hidden />} loading={ai.isPending || running} onClick={() => setOpen(true)} data-testid="rewrite-scene">
               Szene neu schreiben
             </Button>
           ) : null}
         </div>
       ) : null}
       {rewriteJob && (running || rewriteJob.status === 'failed') ? <InlineJob job={rewriteJob} /> : null}
-      {rewrite.error ? <ErrorBox error={rewrite.error} compact /> : null}
+      {rewriteError ? <ErrorBox error={rewriteError} compact /> : null}
       {children}
       <RewriteDialog
         open={open}
         onOpenChange={setOpen}
-        busy={rewrite.isPending}
+        busy={ai.isPending}
         manualCount={blocks.filter((b) => b.manual).length}
-        onSubmit={(t) => rewrite.mutate(t)}
+        onSubmit={rewrite}
+        projectId={projectId}
+        versionId={version.id}
+        sceneId={sceneId}
       />
+      {ai.dialog}
     </section>
   )
 }
@@ -390,6 +412,7 @@ export function ChapterEditor({
               sceneId={g.sceneId}
               index={gi}
               blocks={g.blocks}
+              projectId={projectId}
               version={version}
               editable={editable}
               rewriteJob={jobs.find((j) => j.kind === 'rewrite_scene' && j.params.scene_id === g.sceneId && j.params.version_id === version.id) ?? null}
@@ -448,14 +471,29 @@ export function VersionHeader({
   const [title, setTitle] = useSynced(version.title)
   const [del, setDel] = useState(false)
   const [regenAsk, setRegenAsk] = useState(false)
-  const outline = useMutation({
-    mutationFn: () => scriptApi.outline(version.id),
-    onSuccess: (j) => upsertJob(qc, j),
-  })
-  const scenes = useMutation({
-    mutationFn: () => scriptApi.scenes(version.id),
-    onSuccess: (j) => upsertJob(qc, j),
-  })
+  const [aiError, setAiError] = useState<unknown>(null)
+  const aiOutline = useAiStart()
+  const aiScenes = useAiStart()
+  const startOutline = () => {
+    setAiError(null)
+    return aiOutline.start({
+      projectId,
+      kind: 'outline',
+      params: { version_id: version.id },
+      start: (planId) => scriptApi.outline(version.id, planId),
+      onError: setAiError,
+    })
+  }
+  const startScenes = () => {
+    setAiError(null)
+    return aiScenes.start({
+      projectId,
+      kind: 'scenes',
+      params: { version_id: version.id },
+      start: (planId) => scriptApi.scenes(version.id, planId),
+      onError: setAiError,
+    })
+  }
   const addChapter = useMutation({
     mutationFn: () => scriptApi.addChapter(version.id, `Kapitel ${version.chapters.length + 1}`),
     onSuccess: () => void qc.invalidateQueries({ queryKey: qk.scriptVersion(projectId, version.id) }),
@@ -511,9 +549,9 @@ export function VersionHeader({
             size="sm"
             variant={hasOutline ? 'secondary' : 'primary'}
             icon={<ListTree className="size-3.5" aria-hidden />}
-            loading={outline.isPending || outlineRunning}
+            loading={aiOutline.isPending || outlineRunning}
             disabled={scenesRunning}
-            onClick={() => (hasOutline ? setRegenAsk(true) : outline.mutate())}
+            onClick={() => (hasOutline ? setRegenAsk(true) : void startOutline())}
             data-testid="generate-outline"
           >
             {hasOutline ? 'Handlungsplan neu erzeugen' : 'Handlungsplan erzeugen'}
@@ -523,8 +561,8 @@ export function VersionHeader({
             variant={hasOutline && writtenScenes < totalScenes ? 'primary' : 'secondary'}
             icon={<Sparkles className="size-3.5" aria-hidden />}
             disabled={!hasOutline || outlineRunning}
-            loading={scenes.isPending || scenesRunning}
-            onClick={() => scenes.mutate()}
+            loading={aiScenes.isPending || scenesRunning}
+            onClick={() => void startScenes()}
             data-testid="generate-scenes"
           >
             {writtenScenes && writtenScenes < totalScenes ? 'Fehlende Szenen schreiben' : 'Szenen schreiben'}
@@ -544,10 +582,23 @@ export function VersionHeader({
           Kapitel hinzufügen
         </Button>
       ) : null}
+      {editable && version.mode === 'template' ? (
+        <div className="grid gap-1 sm:grid-cols-2" data-testid="script-ai-targets">
+          <div>
+            <p className="text-[0.7rem] font-semibold tracking-wide text-subtle uppercase">Handlungsplan</p>
+            <AiTargetLine projectId={projectId} kind="outline" params={{ version_id: version.id }} />
+          </div>
+          <div>
+            <p className="text-[0.7rem] font-semibold tracking-wide text-subtle uppercase">Szenen</p>
+            <AiTargetLine projectId={projectId} kind="scenes" params={{ version_id: version.id }} />
+          </div>
+        </div>
+      ) : null}
       {outlineJob && (outlineRunning || outlineJob.status === 'failed') ? <InlineJob job={outlineJob} /> : null}
       {scenesJob && (scenesRunning || scenesJob.status === 'failed') ? <InlineJob job={scenesJob} /> : null}
-      {outline.error ? <ErrorBox error={outline.error} compact onRetry={() => outline.mutate()} /> : null}
-      {scenes.error ? <ErrorBox error={scenes.error} compact onRetry={() => scenes.mutate()} /> : null}
+      {aiError ? <ErrorBox error={aiError} compact /> : null}
+      {aiOutline.dialog}
+      {aiScenes.dialog}
       {addChapter.error ? <ErrorBox error={addChapter.error} compact /> : null}
       <OutlineView version={version} editable={editable} projectId={projectId} />
 
@@ -569,7 +620,7 @@ export function VersionHeader({
         onOpenChange={setRegenAsk}
         title="Handlungsplan neu erzeugen?"
         confirmLabel="Neu erzeugen"
-        onConfirm={() => outline.mutateAsync()}
+        onConfirm={() => startOutline()}
       >
         <p>
           Der Handlungsplan wird ersetzt.{' '}

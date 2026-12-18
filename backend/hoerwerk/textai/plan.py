@@ -407,6 +407,7 @@ def compute_plan(
             except ProviderError as exc:
                 st["usable"], st["blocked_reason"], st["blocked_code"] = False, exc.message, exc.kind
                 st["blocked_hint"] = exc.hint
+                st["blocked_remedy"] = exc.remedy
             except UserFacingError as exc:
                 st["usable"], st["blocked_reason"], st["blocked_hint"] = False, exc.message, exc.hint
             if st["usable"] and eff.locality == "external":

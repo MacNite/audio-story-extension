@@ -931,10 +931,15 @@ class PlanIn(BaseModel):
 
 
 @router.post("/projects/{project_id}/textai/plan")
-def make_plan(project_id: str, body: PlanIn, _: AuthDep, db: DB) -> dict[str, Any]:
-    """Übertragungsvorschau: Ziele, Modelle, Datenarten, Umfang, Kosten, erste Anfrage. Kein Netzwerk."""
+def make_plan(project_id: str, body: PlanIn, _: AuthDep, db: DB, store_plan: bool = True) -> dict[str, Any]:
+    """Übertragungsvorschau: Ziele, Modelle, Datenarten, Umfang, Kosten, erste Anfrage. Kein Netzwerk.
+
+    ``store_plan=false``: nur Ziel- und Kostenzeile vor dem Button (ohne Textvorschau, ohne Plan-ID)."""
     get_project(db, project_id)
     params = {k: v for k, v in body.params.items() if not str(k).startswith("_")}
+    if not store_plan:
+        preview = ti_plan.compute_plan(db, project_id, body.job_kind, params, with_preview=False)
+        return {"plan_id": None, **preview}
     row, plan = ti_plan.store_plan(db, project_id, body.job_kind, params)
     return {"plan_id": row.id, **plan, "expires_at": row.expires_at.isoformat()}
 

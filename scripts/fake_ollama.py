@@ -101,6 +101,7 @@ def notes(system: str, user: str) -> dict[str, Any]:
     data = _data(user)
     sents = _sentences(data)
     names = [n for n in KNOWN_NAMES if n in data]
+
     # Wie ein echtes Modell: zusammenfassen statt wörtlich zitieren (nur kurze Anfänge übernehmen)
     def gist(s: str) -> str:
         return " ".join(s.split()[:5]) + " …"

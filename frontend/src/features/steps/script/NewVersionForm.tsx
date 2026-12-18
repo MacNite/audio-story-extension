@@ -93,7 +93,7 @@ export function NewVersionForm({
       {mode === 'template' ? (
         <div className="space-y-4">
           <p className="flex items-start gap-2 text-sm text-muted">
-            <LayoutTemplate className="mt-0.5 size-4 shrink-0" aria-hidden /> Der lokale Sprachassistent schreibt anhand der Serienbibel
+            <LayoutTemplate className="mt-0.5 size-4 shrink-0" aria-hidden /> Die Text-KI (Ziel je Aufgabe unter Projekt → KI-Einstellungen) schreibt anhand der Serienbibel
             zuerst einen Handlungsplan und danach Szene für Szene.
           </p>
           <Field label="Handlung der Fortsetzung" help="Was soll passieren? Stichpunkte reichen.">

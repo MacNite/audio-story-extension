@@ -287,6 +287,7 @@ class Effective:
     target_fp: str | None = None
     usable: bool = False
     blocked_reason: str | None = None
+    blocked_remedy: str | None = None  # konkrete Abhilfe (siehe errors.REMEDY)
     overrides: dict[str, bool] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -343,6 +344,7 @@ def effective(db: Session, project_id: str | None, task: str) -> Effective:
         eff.profile_id = None
         eff.origin = "keine"
         eff.blocked_reason = "Keine Text-KI zugeordnet."
+        eff.blocked_remedy = "verbindung_pruefen"
         return eff
     eff.model, eff.model_origin = model_cand if model_cand else (p.default_model, "verbindung")
     eff.kind, eff.profile_name, eff.revision = p.kind, p.name, p.revision
@@ -351,14 +353,21 @@ def effective(db: Session, project_id: str | None, task: str) -> Effective:
     if tgt:
         eff.target, eff.target_fp = tgt
     ok, reason = profile_status(db, p)
+    remedy: str | None = None
+    if not ok:
+        ks = key_status(db, p)
+        key_problem = ks["state"] != "ok" and (ks["required"] or p.key_source != "none")
+        remedy = "schluessel_ersetzen" if key_problem else "verbindung_pruefen"
     if ok and not eff.model:
-        ok, reason = False, "Kein Modell gewählt."
+        ok, reason, remedy = False, "Kein Modell gewählt.", "modell_wechseln"
     if ok and eff.locality == "external":
         if not external_allowed(db):
             ok, reason = False, "Betriebsart „Nur lokal“ – externe Übertragung gesperrt."
+            remedy = "lokal_fortsetzen"
         elif project_id and DATA_SCOPES[data_scope(db, project_id)][0] < TASKS[task].level:
             ok, reason = False, "Der Datenumfang des Projekts erlaubt diese Übertragung nicht."
-    eff.usable, eff.blocked_reason = ok, reason
+            remedy = "datenumfang_pruefen"
+    eff.usable, eff.blocked_reason, eff.blocked_remedy = ok, reason, remedy
     return eff
 
 

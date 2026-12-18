@@ -1,17 +1,19 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import { BookOpen, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { scriptApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
 import type { Bible, BibleContent, Job } from '../../../api/types'
 import { InlineJob } from '../../../components/jobs/JobCard'
+import { AiTargetLine } from '../../../components/textai/AiStart'
+import { useAiStart } from '../../../components/textai/useAiStart'
 import { Badge } from '../../../components/ui/Badge'
 import { Button, IconButton } from '../../../components/ui/Button'
 import { ConfirmDialog } from '../../../components/ui/ConfirmDialog'
 import { EmptyState } from '../../../components/ui/EmptyState'
 import { ErrorBox, Notice } from '../../../components/ui/ErrorBox'
 import { Input, Textarea } from '../../../components/ui/Field'
-import { isActive, upsertJob } from '../../../hooks/useJobs'
+import { isActive } from '../../../hooks/useJobs'
 import { useSave } from '../../../hooks/useSave'
 import { formatDateTime } from '../../../lib/format'
 
@@ -148,16 +150,24 @@ function BibleEditor({ projectId, initial, onClose }: { projectId: string; initi
 }
 
 export function BibleView({ projectId, bible, job }: { projectId: string; bible: Bible | undefined; job: Job | null }) {
-  const qc = useQueryClient()
   const [editing, setEditing] = useState(false)
   const [forceAsk, setForceAsk] = useState(false)
-  const generate = useMutation({
-    mutationFn: (force: boolean) => scriptApi.generateBible(projectId, force),
-    onSuccess: (j) => upsertJob(qc, j),
-  })
+  const [genError, setGenError] = useState<unknown>(null)
+  const ai = useAiStart()
+  const generate = (force: boolean) => {
+    setGenError(null)
+    // Parameter exakt wie beim Start, damit die Freigabe zum geprüften Plan passt
+    return ai.start({
+      projectId,
+      kind: 'bible',
+      params: force ? { force: true } : {},
+      start: (planId) => scriptApi.generateBible(projectId, force, planId),
+      onError: setGenError,
+    })
+  }
   const running = isActive(job)
   const c = bible?.content
-  const start = () => (bible?.edited ? setForceAsk(true) : generate.mutate(false))
+  const start = () => (bible?.edited ? setForceAsk(true) : void generate(false))
 
   return (
     <section className="space-y-4" aria-labelledby="bible-title" data-testid="bible-view">
@@ -177,23 +187,26 @@ export function BibleView({ projectId, bible, job }: { projectId: string; bible:
           size="sm"
           variant={c ? 'secondary' : 'primary'}
           icon={<RefreshCw className="size-3.5" aria-hidden />}
-          loading={generate.isPending || running}
+          loading={ai.isPending || running}
           onClick={start}
+          data-testid="bible-generate"
         >
           {c ? 'Neu erzeugen' : 'Serienbibel erzeugen'}
         </Button>
       </div>
       <p className="text-sm text-muted">
         Die Serienbibel fasst Figuren, Beziehungen, Ereignisse und offene Fäden aus den freigegebenen Transkripten zusammen. Sie ist die Grundlage
-        für Handlungsplan und Szenen.
+        für Handlungsplan und Szenen. Zwei Teilaufgaben: Kapitel analysieren und Serienbibel zusammenführen – jede mit eigenem Ziel.
       </p>
+      <AiTargetLine projectId={projectId} kind="bible" />
       {bible?.stale ? (
         <Notice tone="warning" title="Die Transkripte haben sich seit der Erstellung geändert">
           Erzeuge die Serienbibel neu, damit neue Korrekturen berücksichtigt werden.
         </Notice>
       ) : null}
       {job && (running || job.status === 'failed') ? <InlineJob job={job} /> : null}
-      {generate.error ? <ErrorBox error={generate.error} onRetry={start} /> : null}
+      {genError ? <ErrorBox error={genError} onRetry={start} /> : null}
+      {ai.dialog}
 
       {editing ? (
         <BibleEditor projectId={projectId} initial={c ?? EMPTY} onClose={() => setEditing(false)} />
@@ -271,7 +284,7 @@ export function BibleView({ projectId, bible, job }: { projectId: string; bible:
         title="Manuell bearbeitete Serienbibel überschreiben?"
         confirmLabel="Überschreiben und neu erzeugen"
         danger
-        onConfirm={() => generate.mutateAsync(true)}
+        onConfirm={() => generate(true)}
       >
         <p>Du hast die Serienbibel selbst bearbeitet. Eine neue Erzeugung ersetzt deine Änderungen vollständig.</p>
       </ConfirmDialog>

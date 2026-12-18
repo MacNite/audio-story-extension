@@ -1,12 +1,14 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle } from 'lucide-react'
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { jobApi } from '../../api/endpoints'
 import type { StepInfo } from '../../api/types'
 import { StepStatusBadge } from '../../components/ui/Badge'
 import { ErrorBox } from '../../components/ui/ErrorBox'
 import { SaveStatus } from '../../components/ui/SaveStatus'
 import { upsertJob } from '../../hooks/useJobs'
+import { isAiJobKind } from '../../components/textai/aiLogic'
+import { useAiRetry } from '../../components/textai/useAiStart'
 import { STEP_DEFS } from './steps'
 
 export function StepHeader({
@@ -31,6 +33,18 @@ export function StepHeader({
       void qc.invalidateQueries({ queryKey: ['p', projectId] })
     },
   })
+  const aiRetry = useAiRetry()
+  const [aiError, setAiError] = useState<unknown>(null)
+  const doRetry = async (jobId: string) => {
+    setAiError(null)
+    try {
+      const job = await jobApi.get(jobId)
+      if (isAiJobKind(job.kind) && job.project_id) await aiRetry.retry(job, setAiError)
+      else retry.mutate(jobId)
+    } catch (err) {
+      setAiError(err)
+    }
+  }
   return (
     <header className="space-y-4 border-b border-line pb-5">
       <div className="flex flex-wrap items-start gap-x-6 gap-y-3">
@@ -66,10 +80,12 @@ export function StepHeader({
         <ErrorBox
           message={info.last_error.message ?? 'Der letzte Auftrag ist fehlgeschlagen.'}
           hint={info.last_error.hint}
-          onRetry={() => retry.mutate(info.last_error!.job_id)}
+          onRetry={() => void doRetry(info.last_error!.job_id)}
         />
       ) : null}
       {retry.error ? <ErrorBox error={retry.error} compact /> : null}
+      {aiError ? <ErrorBox error={aiError} compact /> : null}
+      {aiRetry.dialog}
     </header>
   )
 }
