@@ -7,11 +7,22 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e"))
 
 
-def test_full_flow(client: Any, fake_ollama: str, test_audio: Path) -> None:
+def test_full_flow(
+    client: Any, fake_ollama: str, fake_sound: str, test_audio: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import api_flow  # type: ignore[import-not-found]
+
+    from hoerwerk.config import get_settings
+
+    # Hörspielteil: Freesound-Testschlüssel (nur Testserver) und Anbieterstatistik direkt abfragbar
+    monkeypatch.setenv("HOERWERK_SOUND_KEY_FREESOUND", "test-freesound-key")
+    monkeypatch.setenv("E2E_SOUND_FAKE_URL", fake_sound)
+    get_settings.cache_clear()
 
     r = client.post(
         "/api/auth/login", json={"username": "admin", "password": os.environ["HOERWERK_ADMIN_PASSWORD"]}

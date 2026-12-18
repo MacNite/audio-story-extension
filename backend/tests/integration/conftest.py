@@ -131,6 +131,37 @@ def fake_ollama() -> Iterator[str]:
 
 
 @pytest.fixture(scope="session")
+def _fake_sound_server() -> Iterator[str]:
+    """Freesound-/Openverse-Testserver aus scripts/ im Testprozess (nur Standardbibliothek)."""
+    port = _free_port()
+    spec = importlib.util.spec_from_file_location(
+        "fake_sound_providers", ROOT / "scripts" / "fake_sound_providers.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fake_sound_providers"] = mod
+    spec.loader.exec_module(mod)
+    from http.server import ThreadingHTTPServer
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), mod.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{port}"
+    srv.shutdown()
+
+
+@pytest.fixture()
+def fake_sound(_fake_sound_server: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """Leitet Geräuschanbieter nur für einen Test auf den Testserver um (Testmodus)."""
+    from hoerwerk.config import get_settings
+
+    monkeypatch.setenv("HOERWERK_SOUND_TEST_BASE", _fake_sound_server)
+    get_settings.cache_clear()
+    yield _fake_sound_server
+    monkeypatch.delenv("HOERWERK_SOUND_TEST_BASE", raising=False)
+    get_settings.cache_clear()
+
+
+@pytest.fixture(scope="session")
 def test_audio(tmp_path_factory: pytest.TempPathFactory) -> Path:
     if shutil.which("espeak-ng") is None:
         pytest.skip("espeak-ng fehlt – Testaudio kann nicht erzeugt werden")

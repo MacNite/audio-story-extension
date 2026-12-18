@@ -120,15 +120,24 @@ def retry_job(job_id: str, auth: AuthDep, db: DB, body: RetryIn | None = None) -
         )
         return job_to_dict(new)
     if is_text_job(j.kind) and j.project_id:
+        params = jobs.user_params(j)
+        # Serverseitige Steuerangaben des Soundstudios gehören nicht zum Freigabeumfang
+        extra = {k: params.pop(k) for k in list(params) if k.startswith("sound_")}
+        if extra.get("sound_method") == "directions":
+            new_job = jobs.create_job(
+                db, j.kind, j.project_id, {**params, **extra}, dedupe=j.dedupe_key.split(":", 2)[2] or None
+            )
+            return job_to_dict(new_job)
         # Gleicher Weg wie der direkte Start: aktuelle Zuordnung, Freigabe- und Budgetprüfung
         return job_to_dict(
             start_text_job(
                 db,
                 j.project_id,
                 j.kind,
-                jobs.user_params(j),
+                params,
                 dedupe=j.dedupe_key.split(":", 2)[2] or None,
                 plan_id=body.plan_id if body else None,
+                extra=extra or None,
             )
         )
     new = jobs.create_job(

@@ -39,6 +39,9 @@ MEDIA_TYPES = {
     ".ogg": "audio/ogg",
     ".oga": "audio/ogg",
     ".json": "application/json",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
     ".jpg": "image/jpeg",
     ".png": "image/png",
     ".webp": "image/webp",
@@ -118,13 +121,21 @@ def export(export_id: str, _: AuthDep, db: DB, download: bool = False) -> FileRe
     if e is None:
         raise NotFound("Export")
     name = None
-    if download:
+    document = e.kind in DOCUMENT_KINDS
+    # Lizenznachweise als HTML werden nie im App-Ursprung angezeigt, sondern heruntergeladen
+    if download or e.kind == "licenses_html":
         p = db.get(Production, e.production_id)
         proj = get_project(db, p.project_id) if p else None
         base = (proj.title if proj else "hoerbuch")[:80]
         suffix = Path(e.path).suffix
-        name = f"{base} - {e.title}{suffix}" if e.chapter_idx is not None else f"{base}{suffix}"
+        if document:
+            name = f"{base} - {e.title}"
+        else:
+            name = f"{base} - {e.title}{suffix}" if e.chapter_idx is not None else f"{base}{suffix}"
     return _send(e.path, name)
+
+
+DOCUMENT_KINDS = ("credits_txt", "credits_json", "licenses_md", "licenses_html")
 
 
 @router.get("/assets/{asset_id}")

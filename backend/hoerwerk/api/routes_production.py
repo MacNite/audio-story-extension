@@ -208,6 +208,8 @@ class StartIn(BaseModel):
     confirm: bool = Field(
         default=False, description="Bestätigung nach Anzeige von Schätzung und Speicherbedarf"
     )
+    # Soundstudio aktiv, aber ausdrücklich ohne Geräusche produzieren
+    without_sound: bool = False
 
 
 @router.post("/projects/{project_id}/production/start")
@@ -234,6 +236,9 @@ def start_production(project_id: str, body: StartIn, _: AuthDep, db: DB) -> dict
             raise UserFacingError("Eine Stimmversion fehlt.")
         voice_svc.ensure_synthesis_allowed(db, vv)
     storage.require_free_space(prod.estimate(db, plans)["bytes_needed"])
+    from ..sound import plans as sound_plans
+
+    sound = sound_plans.production_sound(db, project, v, skip=body.without_sound)
     # bestehende Produktion derselben Version wiederverwenden (Fortsetzen, Cache)
     p = db.scalar(
         select(Production)
@@ -248,8 +253,10 @@ def start_production(project_id: str, body: StartIn, _: AuthDep, db: DB) -> dict
             )
     if p is not None and (p.plan or {}).get("chapters"):
         stored = prod.plan_from_json(p.plan)
-        if prod.plan_signature(stored) != prod.plan_signature(plans):
-            # Besetzung geändert: die bisherige Produktion bleibt reproduzierbar, es entsteht eine neue
+        if prod.plan_signature(stored) != prod.plan_signature(plans) or _sound_id(p.plan) != _sound_id(
+            {"sound": sound}
+        ):
+            # Besetzung oder Vertonungsplan geändert: die bisherige Produktion bleibt reproduzierbar
             p = None
     if p is None:
         p = Production(
@@ -257,13 +264,20 @@ def start_production(project_id: str, body: StartIn, _: AuthDep, db: DB) -> dict
             script_version_id=v.id,
             kind="full",
             status="planned",
-            plan=prod.plan_to_json(plans),
+            plan={**prod.plan_to_json(plans), "sound": sound},
         )
         db.add(p)
         db.flush()
     job = _queue_production_job(db, p)
-    project.last_step = 6
+    project.last_step = 7
     return {"production_id": p.id, "job": job_to_dict(job)}
+
+
+def _sound_id(plan: dict[str, Any] | None) -> Any:
+    snd = (plan or {}).get("sound")
+    if not snd:
+        return None
+    return [snd.get("plan_id"), [(e.get("stable_id"), e.get("asset_sha256")) for e in snd.get("events", [])]]
 
 
 def production_summary(db: Any, p: Production) -> dict[str, Any]:
@@ -284,6 +298,12 @@ def production_summary(db: Any, p: Production) -> dict[str, Any]:
         "job": job_to_dict(job) if job else None,
         "stale_reasons": production_stale(db, p) if p.kind == "full" else [],
         "exports": [export_to_dict(e) for e in exports],
+        "sound": {
+            "plan_number": ((p.plan or {}).get("sound") or {}).get("plan_number"),
+            "events": len(((p.plan or {}).get("sound") or {}).get("events", [])),
+        }
+        if (p.plan or {}).get("sound")
+        else None,
     }
 
 

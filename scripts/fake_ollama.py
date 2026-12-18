@@ -214,6 +214,84 @@ def scene(user: str) -> dict[str, Any]:
     return {"blocks": blocks, "scene_summary": f"Szene {sid}: Das Licht flackert, die Figuren brechen auf."}
 
 
+# Geräuschwörter → (Typ, englischer Suchbegriff, Kategorie). Nur für Tests, bewusst klein gehalten.
+SOUND_WORDS: list[tuple[str, str, str, str]] = [
+    ("donner", "effect", "thunder rumble", "weather"),
+    ("gewitter", "effect", "thunder storm", "weather"),
+    ("tür", "effect", "wooden door creak", "door"),
+    ("klopf", "foley", "knock on wooden door", "door"),
+    ("schritte", "foley", "footsteps wooden floor", "footsteps"),
+    ("möwe", "effect", "seagull call", "animals"),
+    ("nebelhorn", "effect", "distant foghorn", "harbor"),
+    ("glocke", "effect", "church bell", "bells"),
+    ("regen", "ambience", "rain on roof", "weather"),
+    ("wind", "ambience", "wind howling", "weather"),
+    ("wasser", "ambience", "calm sea waves", "water"),
+    ("hafen", "ambience", "harbor ambience", "harbor"),
+    ("meer", "ambience", "calm sea waves", "water"),
+]
+MEMORY_WORDS = ("erinnerte", "erinnerung", "damals", "früher", "träumte")
+
+
+def sound_plan(user: str) -> dict[str, Any]:
+    """Antwort für „Vertonungsplan“: Zeilen ``Bn | Rolle | Text | Regie: …`` auswerten."""
+    lines = [ln for ln in _data(user).splitlines() if re.match(r"^B\d+ \| ", ln)]
+    refs = [ln.split(" | ", 1)[0] for ln in lines]
+    events: list[dict[str, Any]] = []
+    ambience_done = False
+    for ln in lines:
+        parts = ln.split(" | ")
+        ref, text = parts[0], parts[2] if len(parts) > 2 else ""
+        direction = parts[3][len("Regie: ") :] if len(parts) > 3 and parts[3].startswith("Regie: ") else ""
+        for sent in _sentences(text) + ([direction] if direction else []):
+            low = sent.lower()
+            for word, etype, query, cat in SOUND_WORDS:
+                if word not in low:
+                    continue
+                remembered = any(m in low for m in MEMORY_WORDS)
+                if etype == "ambience":
+                    if ambience_done or remembered:
+                        continue
+                    ambience_done = True
+                    events.append(
+                        {
+                            "block": refs[0],
+                            "end_block": refs[-1],
+                            "type": "ambience",
+                            "reality": "actual",
+                            "description_de": f"Atmosphäre: {word.capitalize()}",
+                            "query_en": query,
+                            "alternatives_en": [query.split()[-1] + " ambience"],
+                            "category": cat,
+                            "occurrence": "continuous",
+                            "anchor": "scene_start",
+                            "priority": "normal",
+                            "confidence": 0.8,
+                            "rationale": "Ort der Szene",
+                            "quote": sent[:180],
+                        }
+                    )
+                    continue
+                events.append(
+                    {
+                        "block": ref,
+                        "type": etype,
+                        "reality": "remembered" if remembered else "actual",
+                        "description_de": f"Geräusch: {word.capitalize()}",
+                        "query_en": query,
+                        "alternatives_en": [query.split()[0]],
+                        "category": cat,
+                        "occurrence": "once",
+                        "anchor": "after_block",
+                        "priority": "normal",
+                        "confidence": 0.85,
+                        "rationale": "Im Text hörbar" if not remembered else "Nur erinnert",
+                        "quote": sent[:180],
+                    }
+                )
+    return {"events": events[:12], "silent_scene": not events}
+
+
 def answer(title: str, system: str, user: str) -> str:
     with _lock:
         CALLS[title] = CALLS.get(title, 0) + 1
@@ -232,6 +310,8 @@ def answer(title: str, system: str, user: str) -> str:
         return json.dumps(outline(system, user), ensure_ascii=False)
     if title == "Szene":
         return json.dumps(scene(user), ensure_ascii=False)
+    if title == "Vertonungsplan":
+        return json.dumps(sound_plan(user), ensure_ascii=False)
     if title == "SchemaTest":
         return json.dumps({"ort": "Möwenhausen", "figuren": ["Frieda", "Jonte"], "stimmung": "heiter"})
     return "{}"

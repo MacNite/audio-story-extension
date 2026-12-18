@@ -51,6 +51,7 @@ def me_dict(user: User, csrf: str) -> dict[str, object]:
         "csrf_token": csrf,
         "is_admin": bool(user.is_admin),
         "allow_external_ai": bool(user.is_admin or user.allow_external_ai),
+        "allow_online_sound": bool(user.is_admin or user.allow_online_sound),
         "must_change_password": bool(user.must_change_password),
     }
 

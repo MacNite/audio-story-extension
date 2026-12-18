@@ -67,10 +67,14 @@ class User(Base):
     must_change_password: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     # Darf Übertragungen an externe Text-KI freigeben und starten (Administration immer)
     allow_external_ai: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    # Darf Online-Geräuschsuchen (Freesound, Openverse) freigeben und auslösen (Administration immer)
+    allow_online_sound: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 PROJECT_VISIBILITY = ("private", "shared")
+# Hörbuch: bisheriger Ablauf (Soundstudio standardmäßig aus); Hörspiel: Szenen, Geräusche, Atmosphäre
+PROJECT_KINDS = ("audiobook", "radio_play")
 
 
 class AuthSession(Base):
@@ -108,6 +112,8 @@ class Project(Base):
     )
     # "private": nur der Eigentümer; "shared": alle angemeldeten Benutzer
     visibility: Mapped[str] = mapped_column(String(16), default="private", server_default="private")
+    # "audiobook" | "radio_play" – Altprojekte sind Hörbücher
+    kind: Mapped[str] = mapped_column(String(16), default="audiobook", server_default="audiobook")
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = _ts()
 
@@ -745,3 +751,202 @@ class TextAIPrice(Base):
     version: Mapped[int] = mapped_column(Integer, default=1)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = _ts()
+
+
+# ---------------------------------------------------------------------------
+# Soundstudio (Schritt 6, optional): Einstellungen, Bibliothek, Vertonungsplan
+# ---------------------------------------------------------------------------
+SOUND_INTENSITIES = ("minimal", "balanced", "atmospheric", "cinematic")
+SOUND_AUTOMATION = ("manual", "assisted", "automatic")
+SOUND_EVENT_TYPES = ("effect", "foley", "ambience", "transition", "music", "silence")
+SOUND_ANCHORS = (
+    "before_block",
+    "block_start",
+    "during_block",
+    "after_block",
+    "sentence_start",
+    "sentence_end",
+    "scene_start",
+    "scene_end",
+    "absolute",
+)
+SOUND_EVENT_STATES = ("open", "candidates", "assigned", "missing", "skipped", "discarded")
+SOUND_PRIORITIES = ("required", "normal", "optional")
+SOUND_PLAN_STATES = ("draft", "reviewed", "approved", "archived")
+
+
+class SoundSettings(Base):
+    """Soundstudio-Einstellungen je Projekt. Online-Zugriffe nur nach ausdrücklicher Projektfreigabe."""
+
+    __tablename__ = "sound_settings"
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    use_sfx: Mapped[bool] = mapped_column(Boolean, default=True)
+    use_ambience: Mapped[bool] = mapped_column(Boolean, default=True)
+    use_music: Mapped[bool] = mapped_column(Boolean, default=False)
+    auto_plan: Mapped[bool] = mapped_column(Boolean, default=True)
+    auto_search: Mapped[bool] = mapped_column(Boolean, default=True)
+    auto_import: Mapped[bool] = mapped_column(Boolean, default=False)
+    require_confirmation: Mapped[bool] = mapped_column(Boolean, default=True)
+    intensity: Mapped[str] = mapped_column(String(16), default="balanced")
+    automation: Mapped[str] = mapped_column(String(12), default="assisted")
+    min_confidence: Mapped[float] = mapped_column(Float, default=0.75)
+    # Lizenzrichtlinie: kommerzielle Absicht schließt NC aus; ND ist nie zulässig (Bearbeitung im Mix)
+    commercial_use: Mapped[bool] = mapped_column(Boolean, default=False)
+    allow_nc: Mapped[bool] = mapped_column(Boolean, default=False)
+    allow_by_sa: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Projektfreigabe für Online-Suchen (nur Suchbegriffe werden übertragen)
+    online_consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    online_consent_by: Mapped[str | None] = mapped_column(String(32))
+    updated_at: Mapped[datetime] = _ts()
+
+
+class SoundLibraryAsset(Base):
+    """Geräusch in der lokalen Bibliothek. Dateien liegen inhaltsadressiert (SHA-256) unter
+    ``sound-library/`` und werden projektübergreifend wiederverwendet."""
+
+    __tablename__ = "sound_library"
+    __table_args__ = (UniqueConstraint("provider", "provider_item_id", "quality"),)
+    id: Mapped[str] = _id()
+    owner_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
+    # "shared": für alle angemeldeten Benutzer; "private": Eigentümer (und Projekte, die es verwenden)
+    visibility: Mapped[str] = mapped_column(String(16), default="shared")
+    provider: Mapped[str] = mapped_column(String(16))  # local|freesound|openverse
+    provider_item_id: Mapped[str] = mapped_column(String(120))
+    quality: Mapped[str] = mapped_column(String(12), default="original")  # original|preview
+    upstream_source: Mapped[str] = mapped_column(String(60), default="")  # z. B. Openverse-Quelle
+    title: Mapped[str] = mapped_column(String(300))
+    description: Mapped[str] = mapped_column(Text, default="")
+    author: Mapped[str] = mapped_column(String(200), default="")
+    author_url: Mapped[str] = mapped_column(String(500), default="")
+    source_url: Mapped[str] = mapped_column(String(500), default="")
+    license_code: Mapped[str] = mapped_column(String(20))  # cc0|pdm|by|by-sa|by-nc|…|own|other
+    license_version: Mapped[str] = mapped_column(String(10), default="")
+    license_url: Mapped[str] = mapped_column(String(500), default="")
+    license_confirmed_by: Mapped[str | None] = mapped_column(String(32))
+    license_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attribution: Mapped[str] = mapped_column(Text, default="")
+    tags: Mapped[list[Any]] = mapped_column(JSONType, default=list)
+    category: Mapped[str] = mapped_column(String(40), default="")
+    kind: Mapped[str] = mapped_column(String(12), default="effect")  # effect|foley|ambience|music
+    loopable: Mapped[bool] = mapped_column(Boolean, default=False)
+    duration_s: Mapped[float] = mapped_column(Float, default=0.0)
+    sample_rate: Mapped[int] = mapped_column(Integer, default=0)
+    channels: Mapped[int] = mapped_column(Integer, default=0)
+    format: Mapped[str] = mapped_column(String(20), default="")
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), index=True)
+    path: Mapped[str] = mapped_column(String(500))
+    status: Mapped[str] = mapped_column(String(12), default="ok")  # ok|missing|damaged
+    edit_notes: Mapped[str] = mapped_column(Text, default="")
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    imported_by: Mapped[str | None] = mapped_column(String(32))
+    imported_at: Mapped[datetime] = _ts()
+
+
+class SoundPlan(Base):
+    """Vertonungsplan zu einer Skriptfassung: Entwurf → geprüft → freigegeben."""
+
+    __tablename__ = "sound_plans"
+    __table_args__ = (UniqueConstraint("project_id", "number"),)
+    id: Mapped[str] = _id()
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    script_version_id: Mapped[str] = mapped_column(
+        ForeignKey("script_versions.id", ondelete="CASCADE"), index=True
+    )
+    number: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(12), default="draft")
+    intensity: Mapped[str] = mapped_column(String(16), default="balanced")
+    # Szenen-Fingerabdrücke der letzten Analyse (nur fehlende/veraltete Szenen neu analysieren)
+    analysis: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    # Bei Freigabe eingefroren: Ereignisse und Datei-Prüfsummen (reproduzierbare Produktion)
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    skip_unresolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_by: Mapped[str | None] = mapped_column(String(32))
+
+
+class SoundEvent(Base):
+    """Ein geplantes Geräusch-, Atmosphären-, Musik- oder Stille-Ereignis, verankert an stabilen Blöcken."""
+
+    __tablename__ = "sound_events"
+    __table_args__ = (
+        UniqueConstraint("plan_id", "stable_id"),
+        Index("ix_sound_events_plan_pos", "plan_id", "chapter_sid", "position"),
+    )
+    id: Mapped[str] = _id()
+    plan_id: Mapped[str] = mapped_column(ForeignKey("sound_plans.id", ondelete="CASCADE"))
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    stable_id: Mapped[str] = mapped_column(String(32), default=new_id)
+    chapter_sid: Mapped[str] = mapped_column(String(32))
+    scene_id: Mapped[str] = mapped_column(String(64), default="")
+    block_sid: Mapped[str | None] = mapped_column(String(32))
+    end_block_sid: Mapped[str | None] = mapped_column(String(32))
+    sentence_index: Mapped[int | None] = mapped_column(Integer)
+    text_ref: Mapped[str] = mapped_column(Text, default="")
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    description: Mapped[str] = mapped_column(Text, default="")
+    query_en: Mapped[str] = mapped_column(String(200), default="")
+    alt_queries: Mapped[list[Any]] = mapped_column(JSONType, default=list)
+    event_type: Mapped[str] = mapped_column(String(12), default="effect")
+    category: Mapped[str] = mapped_column(String(40), default="")
+    occurrence: Mapped[str] = mapped_column(String(12), default="once")  # once|recurring|continuous
+    rationale: Mapped[str] = mapped_column(Text, default="")
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    anchor: Mapped[str] = mapped_column(String(16), default="block_start")
+    offset_ms: Mapped[int] = mapped_column(Integer, default=0)
+    absolute_ms: Mapped[int | None] = mapped_column(Integer)
+    gain_db: Mapped[float] = mapped_column(Float, default=-6.0)
+    pan: Mapped[float] = mapped_column(Float, default=0.0)
+    fade_in_ms: Mapped[int] = mapped_column(Integer, default=0)
+    fade_out_ms: Mapped[int] = mapped_column(Integer, default=0)
+    loop: Mapped[bool] = mapped_column(Boolean, default=False)
+    trim_start_ms: Mapped[int] = mapped_column(Integer, default=0)
+    trim_end_ms: Mapped[int | None] = mapped_column(Integer)
+    reverb: Mapped[str] = mapped_column(String(12), default="none")  # none|room|hall|outdoor
+    duck: Mapped[bool] = mapped_column(Boolean, default=True)
+    muted: Mapped[bool] = mapped_column(Boolean, default=False)
+    priority: Mapped[str] = mapped_column(String(10), default="normal")
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    state: Mapped[str] = mapped_column(String(12), default="open")
+    confirmed: Mapped[bool] = mapped_column(Boolean, default=False)  # bestätigt → bei Neuanalyse geschützt
+    manual: Mapped[bool] = mapped_column(Boolean, default=False)  # von Hand bearbeitet → nie überschrieben
+    stale: Mapped[bool] = mapped_column(Boolean, default=False)  # Skript hat sich geändert
+    origin: Mapped[str] = mapped_column(String(12), default="ai")  # ai|manual|legacy
+    library_asset_id: Mapped[str | None] = mapped_column(
+        ForeignKey("sound_library.id", ondelete="SET NULL"), index=True
+    )
+    asset_sha256: Mapped[str] = mapped_column(String(64), default="")
+    block_fp: Mapped[str] = mapped_column(String(64), default="")
+    candidates: Mapped[list[Any]] = mapped_column(JSONType, default=list)
+    search_log: Mapped[list[Any]] = mapped_column(JSONType, default=list)
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+
+
+class SoundSearchCache(Base):
+    """Zwischengespeicherte Anbieter-Trefferlisten (nur Metadaten, keine Dateien)."""
+
+    __tablename__ = "sound_search_cache"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(16))
+    results: Mapped[list[Any]] = mapped_column(JSONType, default=list)
+    created_at: Mapped[datetime] = _ts()
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class SoundSecret(Base):
+    """Verschlüsselte Zugangsdaten der Geräuschanbieter (Fernet über den vorhandenen Master-Schlüssel)."""
+
+    __tablename__ = "sound_secrets"
+    name: Mapped[str] = mapped_column(String(40), primary_key=True)  # freesound_key|freesound_oauth|…
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+    key_id: Mapped[str] = mapped_column(String(20))
+    target_fp: Mapped[str] = mapped_column(String(64))
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)  # nie geheim (z. B. Ablaufzeit)
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()

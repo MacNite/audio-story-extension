@@ -3,7 +3,12 @@
 
 Prüft den ganzen Datenfluss bis zum abspielbaren Export: Upload (fortsetzbar), Analyse, Transkription,
 Korrektur, Sprecher, Rollen (Ollama-Schnittstelle), Stimmen inkl. Einwilligung/Widerruf, Skript,
-Freigabe, Vorschau, Produktion, Exportprüfung, Range-Anfragen, Cache-Wiederverwendung, Satzkorrektur.
+Freigabe, Vorschau, Produktion, Exportprüfung, Range-Anfragen, Cache-Wiederverwendung, Satzkorrektur
+sowie das Hörspiel-Soundstudio (KI-Vertonung, Freigaben, Mock-Freesound/Openverse mit Ausweichen,
+Mehrspur-Mischung mit echtem FFmpeg, Credits/Lizenzen).
+
+Optional für Anbieter-Statistiken (nur Testserver): ``E2E_SOUND_FAKE_URL`` (direkt erreichbar) oder
+``E2E_SOUND_STATS_CMD`` (Befehl, der ``/_stats`` des Testservers als JSON ausgibt).
 
 Aufruf:
   E2E_BASE_URL=http://127.0.0.1:8000 E2E_PASSWORD=... E2E_AUDIO_DIR=testdata/generated \
@@ -12,14 +17,19 @@ Aufruf:
 
 from __future__ import annotations
 
+import io
 import json
+import math
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import wave
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -559,11 +569,348 @@ def run(api: Api) -> None:
             res3["result"],
         )
 
+    # ---- Schritt 6 (Hörspiel): Soundstudio -----------------------------------------------------
+    radio_play(api, pid)
+
     # Löschen inkl. abgeleiteter Dateien
     api.req("DELETE", f"/api/projects/{pid}")
     r = api.c.get(f"/api/projects/{pid}")
     ok("Projekt gelöscht", r.status_code == 404)
     print(f"\nAlle {len(REPORT['checks'])} Prüfungen bestanden.")
+
+
+def _wav(seconds: float, freq: float) -> bytes:
+    """Kleines synthetisches Testgeräusch (selbst erzeugt, keine fremden Inhalte)."""
+    rate = 22050
+    frames = b"".join(
+        struct.pack("<h", int(9000 * math.exp(-4 * (i / rate)) * math.sin(2 * math.pi * freq * i / rate)))
+        for i in range(int(rate * seconds))
+    )
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(frames)
+    return buf.getvalue()
+
+
+def sound_stats() -> dict[str, Any] | None:
+    url = os.environ.get("E2E_SOUND_FAKE_URL")
+    if url:
+        return httpx.get(url.rstrip("/") + "/_stats", timeout=10, trust_env=False).json()
+    cmd = os.environ.get("E2E_SOUND_STATS_CMD")
+    if cmd:
+        out = subprocess.run(cmd, shell=True, check=True, capture_output=True, text=True)  # noqa: S602 – Testbefehl
+        return json.loads(out.stdout)
+    return None
+
+
+def radio_play(api: Api, pid: str) -> None:
+    """Hörspiel: Projekttyp, KI-Vertonung, Schutz manueller Änderungen, Online-Freigaben, Anbieter mit
+    Ausweichen, Import, Zeitleiste, Szenenvorschau, Freigabe, Mehrspur-Produktion, Credits."""
+    csrf = {"X-CSRF-Token": api.csrf}
+    cfg = api.get("/api/sound/config")
+    if cfg["mode"] != "local":  # wiederholter Lauf gegen denselben Stack: Ausgangszustand herstellen
+        cfg = api.req("PUT", "/api/sound/config", json={"mode": "local"})
+    ok("Soundstudio: Betriebsart „Nur lokal“", cfg["mode"] == "local", cfg["mode"])
+    secret = os.environ.get("E2E_FREESOUND_KEY", "test-freesound-key")
+    ok("Soundstudio: Schlüssel nie in Antworten", secret not in json.dumps(cfg), cfg["freesound"])
+    ov = api.get(f"/api/projects/{pid}/sound")
+    ok(
+        "Hörbuch: Soundstudio standardmäßig aus",
+        ov["project_kind"] == "audiobook" and ov["settings"]["enabled"] is False,
+        ov["settings"],
+    )
+    api.req("PATCH", f"/api/projects/{pid}", json={"kind": "radio_play"})
+    ov = api.get(f"/api/projects/{pid}/sound")
+    ok("Hörspiel: Soundstudio aktiv", ov["project_kind"] == "radio_play" and ov["settings"]["enabled"])
+    proj = api.get(f"/api/projects/{pid}")
+    titles = [st["title"] for st in proj.get("steps", [])]
+    ok("Sieben Schritte mit Soundstudio", len(titles) == 7 and titles[5] == "Soundstudio", titles)
+
+    # Skriptfassung mit tatsächlichem und nur erinnertem Geräusch
+    base_vid = ov["version"]["id"]
+    fork = api.post(f"/api/script-versions/{base_vid}/fork")
+    b_thunder, b_knock, b_memory = fork["blocks"][0], fork["blocks"][1], fork["blocks"][2]
+    api.req(
+        "PATCH", f"/api/blocks/{b_thunder['id']}", json={"text": "Draußen krachte ein Donner über dem Hafen."}
+    )
+    api.req(
+        "PATCH",
+        f"/api/blocks/{b_memory['id']}",
+        json={"text": "Sie erinnerte sich an das Gewitter von damals."},
+    )
+    api.post(f"/api/script-versions/{fork['id']}/approve")
+    vid = fork["id"]
+    r = api.c.post(
+        f"/api/projects/{pid}/production/start", json={"version_id": vid, "confirm": True}, headers=csrf
+    )
+    ok("Produktion ohne freigegebenen Vertonungsplan gesperrt", r.status_code == 409, r.text)
+
+    # KI-Vertonung (lokal über die Text-KI-Architektur)
+    params = {"version_id": vid, "only_missing": True}
+    tp = api.post(
+        f"/api/projects/{pid}/textai/plan?store_plan=false", {"job_kind": "sound_design", "params": params}
+    )
+    ok("Text-KI-Plan für „Vertonung planen“ (lokal)", tp["external"] is False and tp["subtasks"], tp)
+    job = api.wait(
+        api.post(f"/api/projects/{pid}/sound/analyze", {"version_id": vid, "method": "ai"}),
+        "Vertonung planen",
+    )
+    plan_id = job["result"]["plan_id"]
+    plan = api.get(f"/api/sound/plans/{plan_id}")
+    live = [e for e in plan["events"] if e["state"] != "discarded"]
+    queries = [e["query_en"] for e in live]
+    ok("KI plant den tatsächlichen Donner", "thunder rumble" in queries, queries)
+    ok("Erinnertes Gewitter wird nicht vertont", "thunder storm" not in queries, queries)
+    ok(
+        "Verworfenes mit Begründung protokolliert",
+        "thunder storm" in json.dumps(plan["analysis"]["dropped"]),
+        plan["analysis"]["dropped"],
+    )
+    ok(
+        "Atmosphäre als durchgehende Fläche",
+        any(e["event_type"] == "ambience" and e["end_block_sid"] for e in live),
+        [(e["event_type"], e["anchor"]) for e in live],
+    )
+    ok("KI vergibt keine Geräuschdateien", all(e["library_asset_id"] is None for e in live))
+
+    thunder = next(e for e in live if e["query_en"] == "thunder rumble")
+    api.req(
+        "PATCH", f"/api/sound/events/{thunder['id']}", json={"gain_db": -3.0, "pan": -0.4, "fade_out_ms": 300}
+    )
+    api.wait(
+        api.post(
+            f"/api/projects/{pid}/sound/analyze", {"version_id": vid, "method": "ai", "only_missing": False}
+        ),
+        "Neuanalyse",
+    )
+    plan = api.get(f"/api/sound/plans/{plan_id}")
+    t2 = next((e for e in plan["events"] if e["id"] == thunder["id"]), None)
+    ok(
+        "Manuell bearbeitetes Ereignis übersteht Neuanalyse",
+        t2 is not None and t2["gain_db"] == -3.0 and t2["manual"],
+        t2,
+    )
+
+    # Eigene Geräusche: Rechtebestätigung wird serverseitig erzwungen
+    form = {
+        "title": "Klopfen (eigene Aufnahme)",
+        "license_code": "own",
+        "kind": "foley",
+        "tags": "knock,door",
+    }
+    files = {"file": ("klopfen.wav", _wav(0.8, 320.0), "audio/wav")}
+    r = api.c.post(
+        "/api/sound/library/upload", data={**form, "rights_confirmed": "false"}, files=files, headers=csrf
+    )
+    ok("Upload ohne Rechtebestätigung abgelehnt", r.status_code == 403, r.text)
+    own = api.req(
+        "POST",
+        "/api/sound/library/upload",
+        data={**form, "rights_confirmed": "true", "visibility": "shared"},
+        files={"file": ("klopfen.wav", _wav(0.8, 320.0), "audio/wav")},
+    )
+    ok(
+        "Eigenes Geräusch geprüft und gespeichert",
+        own["status"] == "ok" and own["license_code"] == "own",
+        own,
+    )
+
+    # Online-Zugriffe: global, Konto und Projekt
+    s = api.post("/api/sound/search", {"project_id": pid, "query_en": "seagull call", "online": True})
+    ok("„Nur lokal“ sperrt Online-Suchen", not s["online"]["allowed"], s["online"])
+    api.req(
+        "PUT",
+        "/api/sound/config",
+        json={"mode": "hybrid", "freesound": {"enabled": True}, "openverse": {"enabled": True}},
+    )
+    s = api.post("/api/sound/search", {"project_id": pid, "query_en": "seagull call", "online": True})
+    ok(
+        "Ohne Projektfreigabe keine Online-Suche",
+        not s["online"]["allowed"] and "Projekt" in s["online"]["reason"],
+    )
+    ok("Übertragungshinweis vorhanden", "Geräuschsuchbegriffe" in s["online"]["transfer_notice"])
+    t = api.post("/api/sound/providers/freesound/test")
+    ok("Freesound-Verbindungstest (Testserver)", t.get("ok") is True, t)
+    api.post(f"/api/projects/{pid}/sound/online-consent", {"confirm": True})
+
+    api.wait(api.post(f"/api/sound/plans/{plan_id}/search", {"online": True}), "Geräusche suchen")
+    plan = api.get(f"/api/sound/plans/{plan_id}")
+    with_c = [e for e in plan["events"] if e["state"] != "discarded" and e["candidates"]]
+    ok("Kandidaten gefunden", len(with_c) >= 2, [(e["query_en"], e["state"]) for e in plan["events"]])
+    dumped = json.dumps(plan)
+    ok("Keine Anbieter-Dateiadressen im Browser", "preview_url" not in dumped and "/files/" not in dumped)
+    ok(
+        "NC-Lizenzen bei Standardrichtlinie ausgeschlossen",
+        all(c["license_code"] not in ("by-nc", "by-nc-sa") for e in with_c for c in e["candidates"]),
+    )
+    fb = api.post("/api/sound/search", {"project_id": pid, "query_en": "seagull call fsdown", "online": True})
+    ok(
+        "Ausweichen auf Openverse bei Freesound-Ausfall",
+        fb["used_provider"] == "openverse" and "Freesound" in (fb["fallback_reason"] or ""),
+        {k: fb[k] for k in ("used_provider", "fallback_reason", "log")},
+    )
+    c0 = fb["candidates"][0]
+    r = api.c.get(f"/api/sound/preview/{c0['provider']}/{c0['item_id']}?project_id={pid}")
+    ok(
+        "Vorschau über den Server",
+        r.status_code == 200 and r.headers["content-type"].startswith("audio/"),
+        r.status_code,
+    )
+    stats = sound_stats()
+    if stats is not None:
+        sent = stats["queries"]["freesound"] + stats["queries"]["openverse"]
+        ok("An Anbieter gingen nur englische Suchbegriffe", all(q.isascii() for q in sent) and sent, sent)
+        names = set(stats["param_names"]["freesound"]) | set(stats["param_names"]["openverse"])
+        allowed = {
+            "query",
+            "fields",
+            "page_size",
+            "sort",
+            "filter",
+            "q",
+            "filter_dead",
+            "mature",
+            "category",
+            "license",
+        }
+        ok("Keine weiteren Parameter an Anbieter", names <= allowed, sorted(names))
+    else:
+        print("  (Anbieter-Statistik übersprungen: E2E_SOUND_FAKE_URL/E2E_SOUND_STATS_CMD nicht gesetzt)")
+
+    # Übernehmen: beste zulässige Treffer laden, prüfen, importieren und zuweisen
+    res = api.post(
+        f"/api/sound/plans/{plan_id}/bulk", {"event_ids": [e["id"] for e in with_c], "action": "accept_best"}
+    )
+    if res.get("job"):
+        api.wait(res["job"], "Geräusche übernehmen")
+    plan = api.get(f"/api/sound/plans/{plan_id}")
+    assigned = [e for e in plan["events"] if e["state"] == "assigned"]
+    ok(
+        "Geräusche importiert und zugewiesen",
+        len(assigned) >= 2,
+        [(e["query_en"], e["state"]) for e in plan["events"]],
+    )
+    ok(
+        "Herkunft und Lizenz je Geräusch",
+        all(e["asset"]["license_code"] and e["asset"]["provider"] for e in assigned),
+    )
+    ev = api.post(
+        f"/api/sound/plans/{plan_id}/events",
+        {
+            "description": "Klopfen an der Tür",
+            "query_en": "knock on wooden door",
+            "event_type": "foley",
+            "block_sid": b_knock["stable_id"],
+            "anchor": "before_block",
+        },
+    )
+    api.post(f"/api/sound/events/{ev['id']}/assign", {"asset_id": own["id"]})
+    unused = api.post(
+        f"/api/sound/plans/{plan_id}/events",
+        {"description": "Nicht verwendet", "query_en": "church bell", "block_sid": b_knock["stable_id"]},
+    )
+    api.req("DELETE", f"/api/sound/events/{unused['id']}")
+    lib = api.get("/api/sound/library")
+    r = api.c.request("DELETE", f"/api/sound/library/{own['id']}", headers=csrf)
+    ok("Verwendetes Geräusch ist vor dem Löschen geschützt", r.status_code == 409, r.text)
+
+    # Zeitleiste: zuerst geschätzt, nach der Szenenvorschau mit tatsächlichen Zeiten und Einzelspuren
+    scene_key = next(
+        sc["key"]
+        for c in plan["scenes"]
+        for sc in c["scenes"]
+        if b_knock["stable_id"] in [b["sid"] for b in sc["blocks"]]
+    )
+    tl = api.get(f"/api/sound/plans/{plan_id}/timeline?scene_key={quote(scene_key)}")
+    ok("Zeitleiste (geschätzt) mit Geräuschspur", tl["estimated"] and tl["lanes"]["fx"], tl["lanes"].keys())
+    api.wait(api.post(f"/api/sound/plans/{plan_id}/preview", {"scene_key": scene_key}), "Szenenvorschau")
+    tl = api.get(f"/api/sound/plans/{plan_id}/timeline?scene_key={quote(scene_key)}")
+    tracks = (tl.get("preview") or {}).get("tracks", {})
+    ok(
+        "Szenenvorschau mit tatsächlichen Zeiten und Einzelspuren",
+        not tl["estimated"] and {"mix", "geraeusche"} <= set(tracks),
+        tracks,
+    )
+    rng = api.c.get(
+        f"/api/sound/plans/{plan_id}/preview/{tl['preview']['key']}/mix", headers={"Range": "bytes=0-99"}
+    )
+    ok("Vorschau-Spur mit Range-Anfrage", rng.status_code == 206 and len(rng.content) == 100, rng.status_code)
+    stem = Path(tempfile.mkdtemp()) / "geraeusche.mp3"
+    stem.write_bytes(
+        api.c.get(f"/api/sound/plans/{plan_id}/preview/{tl['preview']['key']}/geraeusche").content
+    )
+    vd = subprocess.run(
+        ["ffmpeg", "-nostdin", "-hide_banner", "-i", str(stem), "-af", "volumedetect", "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    peak = float(vd.split("max_volume:")[1].split("dB")[0]) if "max_volume:" in vd else -999.0
+    ok("Geräuschspur im FFmpeg-Mix hörbar", peak > -40.0, peak)
+
+    # Freigabe: ungelöste optionale Ereignisse nur nach ausdrücklicher Bestätigung
+    pr = api.get(f"/api/sound/plans/{plan_id}/problems")
+    ok("Keine blockierenden Probleme", pr["blocking"] == [], pr["blocking"])
+    if pr["unresolved"]:
+        r = api.c.post(f"/api/sound/plans/{plan_id}/approve", json={}, headers=csrf)
+        ok("Freigabe mit ungelösten Ereignissen verlangt Bestätigung", r.status_code == 409, r.text)
+    appr = api.post(f"/api/sound/plans/{plan_id}/approve", {"skip_unresolved": True})
+    ok("Vertonungsplan freigegeben", appr["status"] == "approved", appr)
+
+    # Produktion mit Mehrspur-Mischung und Credits
+    st = api.post(f"/api/projects/{pid}/production/start", {"version_id": vid, "confirm": True})
+    api.wait(st["job"], "Hörspiel-Produktion")
+    det = api.get(f"/api/productions/{st['production_id']}")
+    kinds = {e["kind"] for e in det["exports"]}
+    ok(
+        "Exporte M4B/MP3/WAV und Credits",
+        {"m4b", "mp3_full", "wav_master", "credits_txt", "credits_json", "licenses_md", "licenses_html"}
+        <= kinds,
+        sorted(kinds),
+    )
+    cj = next(e for e in det["exports"] if e["kind"] == "credits_json")
+    credits = api.c.get(cj["download"]).json()
+    used_ids = {
+        e["asset"]["id"]
+        for e in api.get(f"/api/sound/plans/{plan_id}")["events"]
+        if e.get("asset") and e["state"] == "assigned" and not e["muted"]
+    }
+    got = {c["asset_id"] for c in credits["sounds"]}
+    ok("Credits nur für verwendete Geräusche", got == used_ids and own["id"] in got, (got, used_ids))
+    ok(
+        "Namensnennung für CC BY vorhanden",
+        all(c["attribution"] for c in credits["sounds"] if c["attribution_required"]),
+    )
+    html = next(e for e in det["exports"] if e["kind"] == "licenses_html")
+    r = api.c.get(html["url"])
+    ok(
+        "Lizenzseite wird nur als Download ausgeliefert",
+        "attachment" in r.headers.get("content-disposition", ""),
+        r.headers.get("content-disposition"),
+    )
+    tmp = Path(tempfile.mkdtemp())
+    m4b = next(e for e in det["exports"] if e["kind"] == "m4b")
+    (tmp / "radio.m4b").write_bytes(api.c.get(m4b["download"]).content)
+    info = ffprobe(tmp / "radio.m4b")
+    ok(
+        "Hörspiel-M4B abspielbar mit Kapiteln",
+        float(info["format"]["duration"]) > 5 and len(info.get("chapters", [])) == 2,
+    )
+
+    # Skriptänderung am verankerten Block → Ereignis veraltet, Freigabe gesperrt
+    fork2 = api.post(f"/api/script-versions/{vid}/fork")
+    nb = next(b for b in fork2["blocks"] if b["stable_id"] == b_thunder["stable_id"])
+    api.req("PATCH", f"/api/blocks/{nb['id']}", json={"text": "Draußen war es nun ganz still."})
+    api.post(f"/api/script-versions/{fork2['id']}/approve")
+    p2 = api.post(f"/api/projects/{pid}/sound/plan", {"version_id": fork2["id"]})
+    ok("Veraltete Ereignisse erkannt", p2["stale"] >= 1, p2.get("stale"))
+    r = api.c.post(f"/api/sound/plans/{p2['id']}/approve", json={"skip_unresolved": True}, headers=csrf)
+    ok("Freigabe mit veralteten Ereignissen gesperrt", r.status_code == 409, r.text)
+    ok("Bibliothek listet Geräusche", lib["total"] >= 2, lib["total"])
+    api.req("PUT", "/api/sound/config", json={"mode": "local"})
 
 
 if __name__ == "__main__":

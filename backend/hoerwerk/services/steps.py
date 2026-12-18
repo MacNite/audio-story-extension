@@ -1,4 +1,7 @@
-"""Status der sechs Bearbeitungsschritte inkl. gezielter Veraltet-Markierungen."""
+"""Status der sieben Bearbeitungsschritte inkl. gezielter Veraltet-Markierungen.
+
+Schritt 6 (Soundstudio) ist optional: Für Hörbücher ist er standardmäßig aus und blockiert nichts.
+"""
 
 from __future__ import annotations
 
@@ -15,6 +18,9 @@ from ..models import (
     Role,
     ScriptVersion,
     SeriesBible,
+    SoundEvent,
+    SoundPlan,
+    SoundSettings,
     Source,
     Speaker,
     VoiceProfile,
@@ -27,8 +33,11 @@ STEP_TITLES = [
     (3, "sprecher", "Sprecher und Hörproben"),
     (4, "stimmen", "Stimmenstudio"),
     (5, "skript", "Fortsetzung schreiben"),
-    (6, "produktion", "Hörbuch produzieren"),
+    (6, "soundstudio", "Soundstudio"),
+    (7, "produktion", "Hörbuch produzieren"),
 ]
+STEP_KEYS = {key: n for n, key, _ in STEP_TITLES}
+PRODUCTION_STEP = 7
 JOB_STEP = {
     "analyze_source": 1,
     "transcribe": 2,
@@ -41,10 +50,14 @@ JOB_STEP = {
     "scenes": 5,
     "rewrite_scene": 5,
     "block_preview": 5,
-    "benchmark": 6,
-    "production": 6,
-    "preview": 6,
-    "rerender": 6,
+    "sound_design": 6,
+    "sound_search": 6,
+    "sound_download": 6,
+    "sound_preview": 6,
+    "benchmark": 7,
+    "production": 7,
+    "preview": 7,
+    "rerender": 7,
 }
 
 
@@ -92,6 +105,17 @@ def production_stale(db: Session, p: Production) -> list[str]:
             reasons.append("Geänderte Stimmversion: " + ", ".join(changed_voices))
     if p.status == "stale":
         reasons.append("Variantenauswahl geändert – neu zusammenstellen")
+    used_sound = ((p.plan or {}).get("sound") or {}).get("plan_id")
+    approved = db.scalar(
+        select(SoundPlan.id)
+        .where(SoundPlan.project_id == p.project_id, SoundPlan.status == "approved")
+        .order_by(SoundPlan.number.desc())
+        .limit(1)
+    )
+    if approved and approved != used_sound:
+        sound = db.get(SoundSettings, p.project_id)
+        if sound is not None and sound.enabled:
+            reasons.append("Neuer freigegebener Vertonungsplan")
     return reasons
 
 
@@ -111,6 +135,8 @@ def compute_steps(db: Session, project: Project) -> list[dict[str, Any]]:
 
     def step(n: int, status: str, detail: str, action: str, stale: list[str] | None = None) -> None:
         _, key, title = STEP_TITLES[n - 1]
+        if n == PRODUCTION_STEP and project.kind == "radio_play":
+            title = "Hörspiel produzieren"
         if n in running and status not in ("gesperrt",):
             status = "laeuft"
         out.append(
@@ -211,27 +237,70 @@ def compute_steps(db: Session, project: Project) -> list[dict[str, Any]]:
         step(5, "in_arbeit", "Entwurf in Bearbeitung.", "Skript freigeben", stale5)
     else:
         step(5, "offen", "Noch kein Skript.", "Fortsetzung beginnen", stale5)
-    # 6 Produktion
+    # 6 Soundstudio (optional)
+    sound = db.get(SoundSettings, pid)
+    sound_on = bool(sound and sound.enabled)
+    approved = [v for v in versions if v.status == "approved"]
+    latest_approved = max(approved, key=lambda v: v.number, default=None)
+    plan = db.scalar(
+        select(SoundPlan)
+        .where(SoundPlan.project_id == pid, SoundPlan.status != "archived")
+        .order_by(SoundPlan.number.desc())
+        .limit(1)
+    )
+    if not sound_on:
+        step(6, "optional", "Optional – Soundstudio ist für dieses Projekt aus.", "Soundstudio aktivieren")
+    elif latest_approved is None:
+        step(6, "gesperrt", "Erst das Skript freigeben.", "Zu Schritt 5")
+    elif plan is None:
+        step(6, "offen", "Noch keine Geräuschplanung.", "Hörspiel automatisch vertonen")
+    else:
+        evs = db.scalars(select(SoundEvent).where(SoundEvent.plan_id == plan.id)).all()
+        active = [e for e in evs if e.state not in ("discarded", "skipped")]
+        stale = [e for e in active if e.stale]
+        open_ = [e for e in active if e.event_type != "silence" and not e.library_asset_id]
+        reasons = [f"{len(stale)} Ereignis(se) veraltet – Skript geändert"] if stale else []
+        if plan.script_version_id != latest_approved.id:
+            reasons.append("Plan gehört zu einer älteren Skriptfassung")
+        if reasons:
+            step(6, "veraltet", f"Plan {plan.number}: bitte prüfen.", "Plan prüfen", reasons)
+        elif plan.status == "approved":
+            step(
+                6, "freigegeben", f"Plan {plan.number} freigegeben ({len(active)} Ereignisse).", "Produzieren"
+            )
+        else:
+            step(
+                6,
+                "in_arbeit",
+                f"Plan {plan.number}: {len(active)} Ereignisse, {len(open_)} ohne Geräusch.",
+                "Plan prüfen und freigeben",
+            )
+    # 7 Produktion
     p = db.scalar(
         select(Production)
         .where(Production.project_id == pid, Production.kind == "full")
         .order_by(Production.created_at.desc())
     )
     if not any(v.status == "approved" for v in versions):
-        step(6, "gesperrt", "Erst Skript freigeben.", "Zu Schritt 5")
+        step(7, "gesperrt", "Erst Skript freigeben.", "Zu Schritt 5")
     elif p is None:
-        step(6, "offen", "Noch nicht produziert.", "Hörbuch erzeugen")
+        hint = (
+            " Vertonungsplan noch nicht freigegeben."
+            if sound_on and (plan is None or plan.status != "approved")
+            else ""
+        )
+        step(7, "offen", "Noch nicht produziert." + hint, "Hörbuch erzeugen")
     elif p.status == "done":
         reasons = production_stale(db, p)
         step(
-            6,
+            7,
             "veraltet" if reasons else "fertig",
             "Exporte bereit." if not reasons else "Exporte veraltet.",
             "Neu erzeugen" if reasons else "Herunterladen",
             reasons,
         )
     else:
-        step(6, "in_arbeit", "Produktion unvollständig.", "Fortsetzen")
+        step(7, "in_arbeit", "Produktion unvollständig.", "Fortsetzen")
     for f in failed:
         n = JOB_STEP.get(f.kind)
         if n:

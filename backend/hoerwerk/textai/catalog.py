@@ -66,6 +66,15 @@ TASKS: dict[str, TaskDef] = {
             ("zusammenfassungen", "schreibvorgaben", "skripttext"),
             "Wie „Szenen schreiben“, zusätzlich manuell bearbeitete Blöcke und deine Anweisung.",
         ),
+        TaskDef(
+            "sound_design",
+            "Vertonung planen",
+            "sound_design",
+            1,
+            ("skripttext",),
+            "Skripttext je Szene (Rolle, Text, Regieanweisung) mit neutralen Blockbezügen – keine "
+            "Quelltranskripte, keine Audiodateien.",
+        ),
     )
 }
 TASK_IDS = list(TASKS)
@@ -77,6 +86,7 @@ JOB_TASKS: dict[str, list[str]] = {
     "outline": ["outline"],
     "scenes": ["scenes"],
     "rewrite_scene": ["rewrite_scene"],
+    "sound_design": ["sound_design"],
 }
 TEXT_JOB_KINDS = frozenset(JOB_TASKS)
 
@@ -106,7 +116,7 @@ TEMPLATES = {
     "external": "Text-KI extern",
 }
 # Vorlage „Lokal analysieren, extern schreiben“
-HYBRID_LOCAL_TASKS = ("suggest_roles", "chapter_notes", "series_bible")
+HYBRID_LOCAL_TASKS = ("suggest_roles", "chapter_notes", "series_bible", "sound_design")
 HYBRID_EXTERNAL_TASKS = ("outline", "scenes", "rewrite_scene")
 
 # Prompt- und Schemaversion für Cache-Schlüssel (bei inhaltlichen Prompt-Änderungen erhöhen)
