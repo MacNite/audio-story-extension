@@ -55,6 +55,8 @@ x-env: &env
   HOERWERK_OLLAMA_URL: "{ollama_url}"
   HOERWERK_LLM_MODEL: "qwen3:4b"
   HOERWERK_CPU_THREADS: "4"
+  # Whisper-Größe: gilt für api (Einrichtung) und worker-asr gemeinsam
+  HOERWERK_ASR_MODEL: "small"
   HOERWERK_MAX_HEAVY_JOBS: "1"
   # Haltezeiten (wenig RAM: "0" bzw. "60", siehe docs/truenas.md)
   HOERWERK_LLM_KEEP_ALIVE: "10m"
@@ -166,7 +168,6 @@ services:
     environment:
       <<: *env
       HOERWERK_ROLE: worker-asr
-      HOERWERK_ASR_MODEL: small
     volumes: *volumes
     depends_on:
       <<: *depends

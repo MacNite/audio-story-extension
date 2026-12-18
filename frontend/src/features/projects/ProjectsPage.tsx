@@ -1,22 +1,24 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowRight, BookAudio, Clock, ImagePlus, Loader2, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react'
+import { ArrowRight, BookAudio, Clock, ImagePlus, Loader2, Lock, MoreHorizontal, Pencil, Plus, Trash2, UsersRound } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { errorMessage } from '../../api/client'
 import { media, projectApi } from '../../api/endpoints'
 import { qk } from '../../api/keys'
-import type { Project } from '../../api/types'
+import type { Project, ProjectVisibility } from '../../api/types'
 import { StepStatusBadge } from '../../components/ui/Badge'
 import { Button, IconButton } from '../../components/ui/Button'
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog'
 import { Dialog } from '../../components/ui/Dialog'
 import { EmptyState } from '../../components/ui/EmptyState'
 import { ErrorBox } from '../../components/ui/ErrorBox'
-import { Field, Input, Textarea } from '../../components/ui/Field'
+import { Field, Input, Segmented, Textarea } from '../../components/ui/Field'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '../../components/ui/Menu'
 import { PageSpinner } from '../../components/ui/Spinner'
 import { useToast } from '../../components/ui/Toast'
 import { useLiveEvents } from '../../hooks/useLiveEvents'
+import { VisibilityBadge } from './VisibilityBadge'
+import { VISIBILITY_OPTIONS } from './visibility'
 import { formatBytes, formatDuration, formatRelative, plural } from '../../lib/format'
 
 function initials(title: string): string {
@@ -86,6 +88,18 @@ function ProjectCard({
       toast.error(e.message, e.hint)
     },
   })
+  const visibility = useMutation({
+    mutationFn: (v: ProjectVisibility) => projectApi.patch(project.id, { visibility: v }),
+    onSuccess: (p) => {
+      void qc.invalidateQueries({ queryKey: qk.projects })
+      void qc.invalidateQueries({ queryKey: qk.project(project.id) })
+      toast.success(p.visibility === 'shared' ? 'Projekt für alle Benutzer freigegeben' : 'Projekt ist jetzt privat')
+    },
+    onError: (err) => {
+      const e = errorMessage(err)
+      toast.error(e.message, e.hint)
+    },
+  })
   const step = project.current_step
   const target = `/projekte/${project.id}/schritt/${step?.n ?? project.last_step ?? 1}`
   return (
@@ -112,10 +126,24 @@ function ProjectCard({
               <MenuItem icon={<ImagePlus className="size-4" aria-hidden />} onSelect={() => fileRef.current?.click()}>
                 Cover hochladen …
               </MenuItem>
-              <MenuSeparator />
-              <MenuItem danger icon={<Trash2 className="size-4" aria-hidden />} onSelect={() => onDelete(project)}>
-                Projekt löschen …
-              </MenuItem>
+              {project.can_manage && project.visibility === 'private' ? (
+                <MenuItem icon={<UsersRound className="size-4" aria-hidden />} onSelect={() => visibility.mutate('shared')}>
+                  Für alle Benutzer freigeben
+                </MenuItem>
+              ) : null}
+              {project.is_owner && project.visibility === 'shared' ? (
+                <MenuItem icon={<Lock className="size-4" aria-hidden />} onSelect={() => visibility.mutate('private')}>
+                  Nur für mich sichtbar machen
+                </MenuItem>
+              ) : null}
+              {project.can_manage ? (
+                <>
+                  <MenuSeparator />
+                  <MenuItem danger icon={<Trash2 className="size-4" aria-hidden />} onSelect={() => onDelete(project)}>
+                    Projekt löschen …
+                  </MenuItem>
+                </>
+              ) : null}
             </MenuContent>
           </Menu>
           <input
@@ -135,6 +163,9 @@ function ProjectCard({
       <div className="flex flex-1 flex-col gap-3 p-4">
         <div>
           <h2 className="line-clamp-2 font-display text-xl font-semibold">{project.title}</h2>
+          <div className="mt-1.5">
+            <VisibilityBadge project={project} />
+          </div>
           {project.description ? <p className="mt-1 line-clamp-2 text-sm text-muted">{project.description}</p> : null}
         </div>
         <dl className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted">
@@ -180,15 +211,17 @@ function ProjectCard({
 function CreateProjectDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
+  const [visibility, setVisibility] = useState<ProjectVisibility>('private')
   const navigate = useNavigate()
   const qc = useQueryClient()
   const m = useMutation({
-    mutationFn: () => projectApi.create(title.trim(), description.trim()),
+    mutationFn: () => projectApi.create(title.trim(), description.trim(), visibility),
     onSuccess: (p) => {
       void qc.invalidateQueries({ queryKey: qk.projects })
       onOpenChange(false)
       setTitle('')
       setDescription('')
+      setVisibility('private')
       navigate(`/projekte/${p.id}/schritt/1`)
     },
   })
@@ -225,6 +258,15 @@ function CreateProjectDialog({ open, onOpenChange }: { open: boolean; onOpenChan
         <Field label="Beschreibung (optional)">
           {({ id }) => <Textarea id={id} value={description} maxLength={4000} onChange={(e) => setDescription(e.target.value)} rows={3} />}
         </Field>
+        <div className="space-y-1.5">
+          <span className="hw-label">Sichtbarkeit</span>
+          <Segmented label="Sichtbarkeit" value={visibility} options={VISIBILITY_OPTIONS} onChange={setVisibility} />
+          <p className="text-sm text-muted">
+            {visibility === 'private'
+              ? 'Nur du siehst dieses Projekt. Du kannst es später für alle freigeben.'
+              : 'Alle angemeldeten Benutzer sehen und bearbeiten dieses Projekt. Löschen und Sichtbarkeit ändern nur du und die Administration.'}
+          </p>
+        </div>
         {m.error ? <ErrorBox error={m.error} compact /> : null}
       </form>
     </Dialog>

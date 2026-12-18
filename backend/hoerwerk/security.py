@@ -61,7 +61,7 @@ def lookup_session(db: Session, token: str | None) -> tuple[User, AuthSession] |
     if sess is None or sess.expires_at < utcnow():
         return None
     user = db.get(User, sess.user_id)
-    if user is None:
+    if user is None or user.disabled:
         return None
     return user, sess
 
@@ -79,8 +79,20 @@ def bootstrap_admin(db: Session) -> None:
     s = get_settings()
     if db.scalar(select(User).limit(1)) is not None:
         return
-    db.add(User(username=s.admin_user, password_hash=hash_password(s.admin_password)))
+    db.add(
+        User(
+            username=s.admin_user,
+            password_hash=hash_password(s.admin_password),
+            is_admin=True,
+            allow_external_ai=True,
+        )
+    )
     db.flush()
+
+
+def end_sessions(db: Session, user_id: str) -> None:
+    """Meldet ein Konto auf allen Geräten ab (Sperren, Rollenwechsel, Passwort zurücksetzen, Löschen)."""
+    db.execute(delete(AuthSession).where(AuthSession.user_id == user_id))
 
 
 # --- Login-Bremse (Valkey, mit lokaler Ersatzzählung) --------------------------

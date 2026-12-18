@@ -1,7 +1,7 @@
 # Stand und offene Punkte
 
-Stand: 18.12.2026 · Zweig `claude/peaceful-ptolemy-lk8agw` · Version 0.1.0 · Text-KI lokal, hybrid
-oder extern ([text-ki.md](text-ki.md)); davor Umsetzung der [Codeprüfung Dezember 2026](audit-2026-12.md)
+Stand: 18.12.2026 · Zweig `claude/festive-cray-31igih` · Version 0.1.0 · Benutzerverwaltung mit privaten
+und geteilten Projekten ([benutzer.md](benutzer.md)); davor Text-KI lokal, hybrid oder extern ([text-ki.md](text-ki.md)); davor Umsetzung der [Codeprüfung Dezember 2026](audit-2026-12.md)
 
 Diese Datei trennt strikt zwischen **geprüft** (mit Ort und Art der Prüfung) und **offen**. Was hier nicht
 als geprüft steht, gilt als nicht geprüft.
@@ -21,8 +21,20 @@ als geprüft steht, gilt als nicht geprüft.
 | Bereitstellung | Vier Images (web, api, worker-asr, worker-tts), Compose für lokalen Build, TrueNAS-YAML mit Registry-Images (intern/extern/ohne Ollama), nur `web` veröffentlicht, UID 568, `read_only`, `cap_drop: ALL`; Secrets-Verzeichnis schreibgeschützt nur in `api`/`worker`; `deploy/compose.offline.yaml` sperrt per Netzwerkregel jeden Internetzugang außer `web` |
 | Text-KI-Anbieter | Betriebsarten „Nur lokal“ (Standard nach Installation/Update), „Hybrid“, „Text-KI extern“; fünf Adapter: Ollama, OpenAI (Responses API, `store: false`, strikte Schemata), Anthropic (Messages API), Google Gemini, OpenAI-kompatibel. Einrichtung → KI-Anbieter (Verbindungen, Verbindungstest, Modelle abrufen/suchen/manuell, Ollama-Download nur lokal, Schematest mit Kostenvorschau nach Bestätigung, Bearbeiten/Deaktivieren/Löschen mit Liste der Betroffenen, Schlüssel ersetzen/entfernen) · Aufgabenzuordnung für sechs Aufgaben (Standard, „Für alle übernehmen“ mit Vorschau, Vorlagen erst nach Vorschau und Speichern, nie mit Freigabe) · Projekt → KI-Einstellungen (Erben/Überschreiben/Zurücksetzen, Herkunft, Datenumfang, Projektlimit) · Zielzeile mit Kosten vor jedem KI-Knopf · Übertragungsvorschau mit „Abbrechen“, „Nur diesen Auftrag freigeben“, „Für diese Aufgabe im Projekt merken“ · Widerruf · Abhilfen („Schlüssel ersetzen“, „Modell wechseln“, „Lokal fortsetzen“ u. a.) · Verbrauch und Preise mit getrennter Schätzung/Meldung/„nicht verfügbar“ und versionierter Preistabelle · Übernahme der bisherigen Ollama-Einstellung · Betrieb ohne Ollama |
 | Text-KI-Sicherheit | Serverseitig erzwungene Betriebsart, Datenumfang und Freigabe (an den serverseitig berechneten Plan gebunden, Prüfung vor jeder Einzelanfrage), Ausgangswächter (kein Audio, keine Stimmprofile, Pfade oder Zugangsdaten, keine „nur Stimme“-Quellen), Zielschutz (feste HTTPS-Cloud-Ziele, Freigabeliste für eigene Server mit Host und Port, Prüfung der tatsächlich aufgelösten Adresse, keine Weiterleitungen, keine Proxy-Umgebung), Schlüssel als Secret-Datei/Umgebungsvariable mit festem Präfix oder verschlüsselte Webeingabe (Fernet + HKDF, Schlüssel-ID, gebunden an Profil und Ziel; Eingabe nur mit Master-Schlüssel und HTTPS bzw. Loopback), Bereinigung fremder Fehlertexte, Rotation `python -m hoerwerk textai-rotate-key` |
+| Benutzerverwaltung | Rollen Administration/Bearbeitung, Berechtigung „Externe Text-KI“ je Konto, eigenes Passwort beim ersten Anmelden, Sperren (beendet Sitzungen und Live-Verbindungen), Passwort zurücksetzen, Löschen mit Übertragung der Projekte, immer mindestens ein aktives Admin-Konto; Projekte privat (Standard für neue) oder geteilt, Verwalten durch Eigentum oder Administration; zentrale Sichtbarkeitsprüfung je geladener Zeile (`access.py`), Einrichtung/KI-Anbieter/Benutzer nur für Administration; Migration `0003` (bestehende Konten → Administration, bestehende Projekte → geteilt); `reset-password --admin` |
 
 ## Geprüft
+
+### Benutzerverwaltung (dieser Zweig, ohne Docker-Stack)
+
+| Prüfung | Ergebnis |
+|---|---|
+| `pytest` gegen PostgreSQL 16 + Redis (mit espeak-ng/ffmpeg) | 194 bestanden, 0 übersprungen (neu: `test_users.py` mit 6 Tests – Passwortwechsel-Pflicht, verbotene Admin-Endpunkte, Isolation privater Projekte inkl. Elternketten und Audio, Teilen/Privatstellen, Sperren/Zurücksetzen, Admin-Regeln und Löschen mit Übertragung, Live-Ereignisse; `test_external_ai_needs_account_permission`) |
+| `scripts/validate_compose.sh` (neu: gleiche Modell-/Thread-Einstellungen für api und Worker; `HOERWERK_ASR_MODEL` lag nur bei `worker-asr`, die Einrichtung prüfte deshalb immer `small`) | ohne Befund |
+| Ruff, Ruff-Format, Mypy (`hoerwerk`, 75 Dateien), `alembic check`, Migration 0002 → 0003 → 0002 → 0003 mit Daten | ohne Befund |
+| Frontend: Lint, Typecheck, Vitest, Build | ohne Befund, 84 Unit-Tests |
+| Playwright gegen `dev-local.sh` + Vite-Vorschau (Desktop + Pixel 7) | 32 bestanden (neu: 4 Desktop-Tests – Konto anlegen, eigenes Passwort beim ersten Anmelden, keine Einrichtung für Bearbeitung, privates Projekt für Administration unsichtbar und nach Teilen sichtbar, gesperrtes Konto) |
+| API-Gesamtablauf `tests/e2e/api_flow.py` gegen denselben Stack | 78 Prüfungen bestanden |
 
 ### Text-KI-Anbieter (dieser Zweig, ohne Docker-Stack)
 

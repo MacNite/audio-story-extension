@@ -7,7 +7,7 @@ import { ToastProvider } from './components/ui/Toast'
 import { TooltipProvider } from './components/ui/Tooltip'
 import { PageSpinner } from './components/ui/Spinner'
 import { LoginPage } from './features/auth/LoginPage'
-import { RequireAuth, UnauthorizedRedirect } from './features/auth/RequireAuth'
+import { RequireAdmin, RequireAuth, UnauthorizedRedirect } from './features/auth/RequireAuth'
 import { ProjectsPage } from './features/projects/ProjectsPage'
 import { NotFoundPage } from './features/projects/NotFoundPage'
 import { ThemeProvider } from './hooks/useTheme'
@@ -17,6 +17,7 @@ const ProjectWorkspace = lazy(() => import('./features/project/ProjectWorkspace'
 const ProjectRedirect = lazy(() => import('./features/project/ProjectRedirect'))
 const SetupPage = lazy(() => import('./features/setup/SetupPage'))
 const ProjectTextAIPage = lazy(() => import('./features/project/ProjectTextAIPage'))
+const UsersPage = lazy(() => import('./features/users/UsersPage'))
 
 export function App() {
   const [client] = useState(createQueryClient)
@@ -67,9 +68,21 @@ export function App() {
                   <Route
                     path="/einrichtung"
                     element={
-                      <Suspense fallback={<PageSpinner />}>
-                        <SetupPage />
-                      </Suspense>
+                      <RequireAdmin>
+                        <Suspense fallback={<PageSpinner />}>
+                          <SetupPage />
+                        </Suspense>
+                      </RequireAdmin>
+                    }
+                  />
+                  <Route
+                    path="/benutzer"
+                    element={
+                      <RequireAdmin>
+                        <Suspense fallback={<PageSpinner />}>
+                          <UsersPage />
+                        </Suspense>
+                      </RequireAdmin>
                     }
                   />
                   <Route path="*" element={<NotFoundPage />} />

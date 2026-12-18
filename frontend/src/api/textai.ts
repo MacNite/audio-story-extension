@@ -259,6 +259,7 @@ export interface ProjectTextAI {
 export interface UsageEntry {
   id: string
   project_id: string | null
+  project_hidden?: boolean
   job_id: string | null
   task: string
   profile_name: string
@@ -278,6 +279,8 @@ export interface UsageEntry {
 
 export interface UsageGroup {
   project_id: string | null
+  /** Privates Projekt eines anderen Kontos: Kosten sichtbar, Projekt anonym */
+  project_hidden?: boolean
   task: string
   task_label: string
   profile_name: string

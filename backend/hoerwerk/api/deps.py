@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
+from ..access import bind_actor, visible_ids
 from ..config import get_settings
 from ..db import get_db
 from ..errors import NotFound
@@ -16,6 +17,8 @@ from ..security import CSRF_HEADER, SESSION_COOKIE, lookup_session
 
 DB = Annotated[Session, Depends(get_db, scope="function")]
 UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
+# Solange ein neues Passwort fällig ist, sind nur diese Endpunkte erlaubt
+PASSWORD_CHANGE_PATHS = {"/api/auth/password", "/api/auth/logout", "/api/auth/me"}
 
 
 @dataclass
@@ -48,13 +51,42 @@ def require_auth(request: Request, db: DB) -> Auth:
                 status_code=403,
                 detail={"message": "Sicherheitsprüfung fehlgeschlagen (CSRF).", "hint": "Seite neu laden."},
             )
+    if user.must_change_password and request.url.path not in PASSWORD_CHANGE_PATHS:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "message": "Bitte zuerst ein eigenes Passwort festlegen.",
+                "hint": "Benutzermenü → „Passwort ändern“.",
+            },
+        )
+    # Ab hier prüft jede geladene Projektzeile die Sichtbarkeit für diesen Benutzer (access.py)
+    bind_actor(db, user)
     return Auth(user, sess)
 
 
 AuthDep = Annotated[Auth, Depends(require_auth)]
 
 
+def require_admin(auth: AuthDep) -> Auth:
+    if not auth.user.is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "message": "Nur die Administration darf das.",
+                "hint": "Bitte eine Person mit Administrationsrechten fragen.",
+            },
+        )
+    return auth
+
+
+AdminDep = Annotated[Auth, Depends(require_admin)]
+
+
 def get_project(db: Session, project_id: str) -> Project:
+    """Projekt laden – nur, wenn es für den angemeldeten Benutzer sichtbar ist (sonst 404)."""
+    allowed = visible_ids(db)
+    if allowed is not None and project_id not in allowed:
+        raise NotFound("Projekt")
     p = db.get(Project, project_id)
     if p is None:
         raise NotFound("Projekt")

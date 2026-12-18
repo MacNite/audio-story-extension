@@ -17,6 +17,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from .. import jobs
+from ..access import require_manage, unguarded, visible_ids
 from ..config import get_settings
 from ..errors import Conflict, NotFound, UserFacingError
 from ..models import (
@@ -62,7 +63,7 @@ from ..textai.probe import (
 )
 from ..textai.structured import TextClient
 from ..textai.types import CLOUD_BASE_URL, CLOUD_KINDS, KIND_LABEL
-from .deps import DB, AuthDep, get_project
+from .deps import DB, AdminDep, AuthDep, get_project
 
 router = APIRouter(prefix="/api", tags=["Text-KI"])
 
@@ -264,7 +265,7 @@ class ModeIn(BaseModel):
 
 
 @router.put("/textai/mode")
-def set_mode(body: ModeIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def set_mode(body: ModeIn, _: AdminDep, db: DB) -> dict[str, Any]:
     store.set_global(db, mode=body.mode)
     return {"mode": body.mode}
 
@@ -273,7 +274,7 @@ def set_mode(body: ModeIn, _: AuthDep, db: DB) -> dict[str, Any]:
 # Profile
 # ---------------------------------------------------------------------------
 @router.post("/textai/profiles")
-def create_profile(body: ProfileIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def create_profile(body: ProfileIn, _: AdminDep, db: DB) -> dict[str, Any]:
     base = _validate_target(body.kind, body.base_url)
     p = TextAIProfile(
         name=body.name.strip(),
@@ -290,7 +291,7 @@ def create_profile(body: ProfileIn, _: AuthDep, db: DB) -> dict[str, Any]:
 
 
 @router.patch("/textai/profiles/{profile_id}")
-def update_profile(profile_id: str, body: ProfilePatch, _: AuthDep, db: DB) -> dict[str, Any]:
+def update_profile(profile_id: str, body: ProfilePatch, _: AdminDep, db: DB) -> dict[str, Any]:
     p = store.get_profile(db, profile_id)
     functional = False
     if body.name is not None:
@@ -331,6 +332,13 @@ def update_profile(profile_id: str, body: ProfilePatch, _: AuthDep, db: DB) -> d
 
 
 def _affected(db: Session, profile_id: str) -> dict[str, Any]:
+    # Projektübergreifend (nur Administration): fremde private Projekte erscheinen nur als Anzahl
+    visible = visible_ids(db)
+    with unguarded(db):
+        return _affected_all(db, profile_id, visible)
+
+
+def _affected_all(db: Session, profile_id: str, visible: set[str] | None) -> dict[str, Any]:
     rows = db.scalars(
         select(TextAITaskSetting).where(
             (TextAITaskSetting.profile_id == profile_id)
@@ -353,19 +361,24 @@ def _affected(db: Session, profile_id: str) -> dict[str, Any]:
         "global_tasks": [
             TASKS[r.task].label if r.task in TASKS else "Standard" for r in rows if r.scope_key == "global"
         ],
-        "projects": [{"id": pid, "title": getattr(db.get(Project, pid), "title", pid)} for pid in projects],
+        "projects": [
+            {"id": pid, "title": getattr(db.get(Project, pid), "title", pid)}
+            for pid in projects
+            if visible is None or pid in visible
+        ],
+        "hidden_projects": sum(1 for pid in projects if visible is not None and pid not in visible),
         "active_jobs": running,
     }
 
 
 @router.get("/textai/profiles/{profile_id}/affected")
-def affected(profile_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def affected(profile_id: str, _: AdminDep, db: DB) -> dict[str, Any]:
     store.get_profile(db, profile_id)
     return _affected(db, profile_id)
 
 
 @router.delete("/textai/profiles/{profile_id}")
-def delete_profile(profile_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def delete_profile(profile_id: str, _: AdminDep, db: DB) -> dict[str, Any]:
     p = store.get_profile(db, profile_id)
     info = _affected(db, profile_id)
     # Keine automatische Umleitung: Zuordnungen werden geleert (Aufgaben zeigen „Keine Text-KI zugeordnet“)
@@ -375,7 +388,7 @@ def delete_profile(profile_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
 
 
 @router.post("/textai/profiles/{profile_id}/test")
-def test_profile(profile_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def test_profile(profile_id: str, _: AdminDep, db: DB) -> dict[str, Any]:
     """Verbindungstest ohne Generierung (Modellliste/Version). Ist keine Freigabe für Projektdaten."""
     p = store.get_profile(db, profile_id)
     store.ensure_network_allowed(db, p)
@@ -393,7 +406,7 @@ def test_profile(profile_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
 
 
 @router.get("/textai/profiles/{profile_id}/models")
-def list_models(profile_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def list_models(profile_id: str, _: AdminDep, db: DB) -> dict[str, Any]:
     p = store.get_profile(db, profile_id)
     store.ensure_network_allowed(db, p)
     adapter = store.adapter_for(db, p)
@@ -445,13 +458,13 @@ def _schema_test_info(db: Session, p: TextAIProfile, model: str) -> dict[str, An
 
 
 @router.post("/textai/profiles/{profile_id}/schema-test/preview")
-def schema_test_preview(profile_id: str, body: SchemaTestIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def schema_test_preview(profile_id: str, body: SchemaTestIn, _: AdminDep, db: DB) -> dict[str, Any]:
     p = store.get_profile(db, profile_id)
     return _schema_test_info(db, p, body.model)
 
 
 @router.post("/textai/profiles/{profile_id}/schema-test")
-def schema_test(profile_id: str, body: SchemaTestIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def schema_test(profile_id: str, body: SchemaTestIn, _: AdminDep, db: DB) -> dict[str, Any]:
     """Kurze strukturierte Generierung mit erfundenen Daten – nur nach ausdrücklicher Bestätigung."""
     p = store.get_profile(db, profile_id)
     if not body.confirm:
@@ -524,7 +537,7 @@ class PullIn(BaseModel):
 
 
 @router.post("/textai/profiles/{profile_id}/pull")
-def pull_model(profile_id: str, body: PullIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def pull_model(profile_id: str, body: PullIn, _: AdminDep, db: DB) -> dict[str, Any]:
     p = store.get_profile(db, profile_id)
     if p.kind != "ollama" or store.profile_locality(p) != "local":
         raise UserFacingError("Modelle können nur in eine lokale Ollama-Instanz geladen werden.")
@@ -548,7 +561,7 @@ class KeyIn(BaseModel):
 
 
 @router.put("/textai/profiles/{profile_id}/key")
-def store_key(profile_id: str, body: KeyIn, request: Request, _: AuthDep, db: DB) -> dict[str, Any]:
+def store_key(profile_id: str, body: KeyIn, request: Request, _: AdminDep, db: DB) -> dict[str, Any]:
     p = store.get_profile(db, profile_id)
     state = key_entry_state(request)
     if not state["allowed"]:
@@ -576,7 +589,7 @@ class SlotIn(BaseModel):
 
 
 @router.put("/textai/profiles/{profile_id}/key-slot")
-def assign_slot(profile_id: str, body: SlotIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def assign_slot(profile_id: str, body: SlotIn, _: AdminDep, db: DB) -> dict[str, Any]:
     p = store.get_profile(db, profile_id)
     names = {x.name for x in sec.available_slots()}
     if body.slot not in names:
@@ -596,7 +609,7 @@ def assign_slot(profile_id: str, body: SlotIn, _: AuthDep, db: DB) -> dict[str, 
 
 
 @router.delete("/textai/profiles/{profile_id}/key")
-def remove_key(profile_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def remove_key(profile_id: str, _: AdminDep, db: DB) -> dict[str, Any]:
     p = store.get_profile(db, profile_id)
     db.execute(delete(TextAISecret).where(TextAISecret.profile_id == p.id))
     p.key_source, p.secret_slot = "none", None
@@ -610,7 +623,7 @@ class ConfirmTargetIn(BaseModel):
 
 
 @router.post("/textai/profiles/{profile_id}/confirm-target")
-def confirm_target(profile_id: str, body: ConfirmTargetIn, auth: AuthDep, db: DB) -> dict[str, Any]:
+def confirm_target(profile_id: str, body: ConfirmTargetIn, auth: AdminDep, db: DB) -> dict[str, Any]:
     """Bisheriges (vor dem Update gespeichertes) Ollama-Ziel nach Passwortbestätigung weiter nutzen."""
     p = store.get_profile(db, profile_id)
     if not p.legacy_key:
@@ -641,13 +654,13 @@ class TaskIn(BaseModel):
 
 
 @router.put("/textai/tasks/{task}")
-def put_global_task(task: str, body: TaskIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def put_global_task(task: str, body: TaskIn, _: AdminDep, db: DB) -> dict[str, Any]:
     store.upsert_task_setting(db, "global", task, body.model_dump())
     return {"tasks": _global_tasks(db)}
 
 
 @router.post("/textai/tasks/reset")
-def reset_global_tasks(_: AuthDep, db: DB, task: str | None = None) -> dict[str, Any]:
+def reset_global_tasks(_: AdminDep, db: DB, task: str | None = None) -> dict[str, Any]:
     """„Auf Standard zurücksetzen“: Aufgaben erben wieder den globalen Standard."""
     q = delete(TextAITaskSetting).where(
         TextAITaskSetting.scope_key == "global", TextAITaskSetting.task != DEFAULT_TASK
@@ -670,7 +683,7 @@ def _describe(db: Session, task: str) -> dict[str, Any]:
 
 
 @router.post("/textai/tasks/apply-all")
-def apply_all(body: ApplyAllIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def apply_all(body: ApplyAllIn, _: AdminDep, db: DB) -> dict[str, Any]:
     """„Für alle übernehmen“ – mit Vorschau; Speicherung nur mit apply=true. Erteilt nie eine Freigabe."""
     p = store.get_profile(db, body.profile_id)
     after = {
@@ -695,7 +708,7 @@ class TemplateIn(BaseModel):
 
 
 @router.post("/textai/templates/{name}")
-def template(name: str, body: TemplateIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def template(name: str, body: TemplateIn, _: AdminDep, db: DB) -> dict[str, Any]:
     """Vorlagen „Nur lokal“, „Lokal analysieren, extern schreiben“, „Text-KI extern“.
 
     Erst Vorschau, dann aktives Speichern."""
@@ -856,8 +869,10 @@ class ProjectTaskIn(TaskIn):
 
 
 @router.put("/projects/{project_id}/textai/tasks/{task}")
-def put_project_task(project_id: str, task: str, body: ProjectTaskIn, _: AuthDep, db: DB) -> dict[str, Any]:
-    get_project(db, project_id)
+def put_project_task(
+    project_id: str, task: str, body: ProjectTaskIn, auth: AuthDep, db: DB
+) -> dict[str, Any]:
+    require_manage(auth.user, get_project(db, project_id))
     if task not in TASKS:
         raise UserFacingError("Unbekannte Aufgabe.")
     if body.reset:
@@ -879,8 +894,8 @@ class PolicyIn(BaseModel):
 
 
 @router.put("/projects/{project_id}/textai/policy")
-def put_policy(project_id: str, body: PolicyIn, _: AuthDep, db: DB) -> dict[str, Any]:
-    get_project(db, project_id)
+def put_policy(project_id: str, body: PolicyIn, auth: AuthDep, db: DB) -> dict[str, Any]:
+    require_manage(auth.user, get_project(db, project_id))
     pol = store.project_policy(db, project_id)
     if body.data_scope:
         pol.data_scope = body.data_scope
@@ -1004,20 +1019,36 @@ def reset_release_bible(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
 # Verbrauch und Preise
 # ---------------------------------------------------------------------------
 @router.get("/textai/usage")
-def usage(_: AuthDep, db: DB, project_id: str | None = None) -> dict[str, Any]:
+def usage(auth: AuthDep, db: DB, project_id: str | None = None) -> dict[str, Any]:
+    visible = visible_ids(db) or set()
     q = select(TextAIUsage).order_by(TextAIUsage.created_at.desc()).limit(300)
     if project_id:
+        get_project(db, project_id)
         q = q.where(TextAIUsage.project_id == project_id)
-    rows = db.scalars(q).all()
+    elif not auth.user.is_admin:
+        q = q.where(TextAIUsage.project_id.in_(visible))
+    if auth.user.is_admin and not project_id:
+        # Die Administration sieht alle Kosten; fremde private Projekte bleiben anonym
+        with unguarded(db):
+            rows = list(db.scalars(q).all())
+    else:
+        rows = list(db.scalars(q).all())
+
+    def hidden(u: TextAIUsage) -> bool:
+        return bool(u.project_id and u.project_id not in visible)
+
     groups: dict[tuple[Any, ...], dict[str, Any]] = {}
     for u in rows:
         if u.status in ("failed", "released"):
             continue
-        k = (u.project_id, u.task, u.profile_name, u.model, u.locality, u.currency)
+        pid = None if hidden(u) else u.project_id
+        k = (pid, hidden(u), u.task, u.profile_name, u.model, u.locality, u.currency)
         g = groups.setdefault(
             k,
             {
-                "project_id": u.project_id,
+                "project_id": pid,
+                # Fremdes privates Projekt: Kosten sichtbar, Projekt bleibt anonym
+                "project_hidden": hidden(u),
                 "task": u.task,
                 "task_label": TASKS[u.task].label if u.task in TASKS else u.task,
                 "profile_name": u.profile_name,
@@ -1051,7 +1082,12 @@ def usage(_: AuthDep, db: DB, project_id: str | None = None) -> dict[str, Any]:
         summary.append(g)
     return {
         "summary": summary,
-        "entries": [costs.usage_to_dict(u) for u in rows],
+        "entries": [
+            {**costs.usage_to_dict(u), "project_id": None, "project_hidden": True}
+            if hidden(u)
+            else {**costs.usage_to_dict(u), "project_hidden": False}
+            for u in rows
+        ],
         "note": "API-Schätzung bzw. vom Anbieter gemeldeter Verbrauch – keine verbindliche Rechnung.",
     }
 
@@ -1061,8 +1097,11 @@ class ResolveIn(BaseModel):
 
 
 @router.post("/textai/usage/{usage_id}/resolve")
-def resolve_usage(usage_id: str, body: ResolveIn, _: AuthDep, db: DB) -> dict[str, Any]:
-    return costs.usage_to_dict(costs.resolve_unclear(db, usage_id, body.decision))
+def resolve_usage(usage_id: str, body: ResolveIn, _: AdminDep, db: DB) -> dict[str, Any]:
+    # Kostenklärung ist Verwaltung (auch für fremde private Projekte); zurück gehen keine Projektdaten
+    with unguarded(db):
+        row = costs.resolve_unclear(db, usage_id, body.decision)
+    return {**costs.usage_to_dict(row), "project_id": None}
 
 
 @router.get("/textai/prices")
@@ -1088,7 +1127,7 @@ class PriceIn(BaseModel):
 
 
 @router.post("/textai/prices")
-def add_price(body: PriceIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def add_price(body: PriceIn, _: AdminDep, db: DB) -> dict[str, Any]:
     def dec(v: str | None) -> Decimal | None:
         if v in (None, ""):
             return None
@@ -1133,7 +1172,7 @@ def add_price(body: PriceIn, _: AuthDep, db: DB) -> dict[str, Any]:
 
 
 @router.delete("/textai/prices/{price_id}")
-def deactivate_price(price_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def deactivate_price(price_id: str, _: AdminDep, db: DB) -> dict[str, Any]:
     p = db.get(TextAIPrice, price_id)
     if p is None:
         raise NotFound("Preis")

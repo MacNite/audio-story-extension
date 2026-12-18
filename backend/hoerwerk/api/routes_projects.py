@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from .. import storage
+from ..access import allow_project, can_manage, require_manage, visible_clause
 from ..config import get_settings
 from ..errors import Conflict, UserFacingError
 from ..jobs import request_control
-from ..models import ACTIVE_JOB_STATES, Job, Project, Source, Upload, utcnow
+from ..models import ACTIVE_JOB_STATES, Job, Project, Source, Upload, User, utcnow
 from ..services.steps import compute_steps
 from .deps import DB, AuthDep, get_project
 
@@ -22,9 +23,13 @@ router = APIRouter(prefix="/api/projects", tags=["Projekte"])
 COVER_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
 
+Visibility = Literal["private", "shared"]
+
+
 class ProjectIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(default="", max_length=4000)
+    visibility: Visibility = "private"
 
 
 class ProjectPatch(BaseModel):
@@ -32,9 +37,13 @@ class ProjectPatch(BaseModel):
     description: str | None = Field(default=None, max_length=4000)
     meta: dict[str, Any] | None = None
     last_step: int | None = Field(default=None, ge=1, le=6)
+    # Nur Eigentümer oder Administration
+    visibility: Visibility | None = None
 
 
-def project_to_dict(db: Any, p: Project, with_steps: bool = False) -> dict[str, Any]:
+def project_to_dict(
+    db: Any, p: Project, with_steps: bool = False, viewer: User | None = None
+) -> dict[str, Any]:
     duration = db.scalar(
         select(func.coalesce(func.sum(Source.duration_s), 0)).where(Source.project_id == p.id)
     )
@@ -52,18 +61,31 @@ def project_to_dict(db: Any, p: Project, with_steps: bool = False) -> dict[str, 
         "updated_at": p.updated_at.isoformat(),
         "voices_adopted_at": p.voices_adopted_at.isoformat() if p.voices_adopted_at else None,
         "speakers_confirmed_at": p.speakers_confirmed_at.isoformat() if p.speakers_confirmed_at else None,
+        "visibility": p.visibility,
+        "owner": _owner(db, p.owner_id),
+        "is_owner": bool(viewer and p.owner_id == viewer.id),
+        "can_manage": bool(viewer and can_manage(viewer, p)),
     }
     if with_steps:
         d["steps"] = compute_steps(db, p)
     return d
 
 
+def _owner(db: Any, owner_id: str | None) -> dict[str, str] | None:
+    if not owner_id:
+        return None
+    name = db.scalar(select(User.username).where(User.id == owner_id))
+    return {"id": owner_id, "username": name} if name else None
+
+
 @router.get("")
-def list_projects(_: AuthDep, db: DB) -> list[dict[str, Any]]:
-    rows = db.scalars(select(Project).order_by(Project.updated_at.desc())).all()
+def list_projects(auth: AuthDep, db: DB) -> list[dict[str, Any]]:
+    rows = db.scalars(
+        select(Project).where(visible_clause(auth.user.id)).order_by(Project.updated_at.desc())
+    ).all()
     out = []
     for p in rows:
-        d = project_to_dict(db, p)
+        d = project_to_dict(db, p, viewer=auth.user)
         steps = compute_steps(db, p)
         current = next((s for s in steps if s["status"] not in ("fertig", "freigegeben")), steps[-1])
         d["current_step"] = {"n": current["n"], "title": current["title"], "status": current["status"]}
@@ -77,17 +99,24 @@ def list_projects(_: AuthDep, db: DB) -> list[dict[str, Any]]:
 
 
 @router.post("")
-def create_project(body: ProjectIn, _: AuthDep, db: DB) -> dict[str, Any]:
-    p = Project(title=body.title.strip(), description=body.description.strip(), meta={})
+def create_project(body: ProjectIn, auth: AuthDep, db: DB) -> dict[str, Any]:
+    p = Project(
+        title=body.title.strip(),
+        description=body.description.strip(),
+        meta={},
+        owner_id=auth.user.id,
+        visibility=body.visibility,
+    )
     db.add(p)
     db.flush()
+    allow_project(db, p.id)
     storage.ensure_dir(storage.project_dir(p.id))
-    return project_to_dict(db, p, with_steps=True)
+    return project_to_dict(db, p, with_steps=True, viewer=auth.user)
 
 
 @router.get("/{project_id}")
-def get_one(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
-    return project_to_dict(db, get_project(db, project_id), with_steps=True)
+def get_one(project_id: str, auth: AuthDep, db: DB) -> dict[str, Any]:
+    return project_to_dict(db, get_project(db, project_id), with_steps=True, viewer=auth.user)
 
 
 @router.get("/{project_id}/steps")
@@ -96,8 +125,19 @@ def steps(project_id: str, _: AuthDep, db: DB) -> list[dict[str, Any]]:
 
 
 @router.patch("/{project_id}")
-def patch(project_id: str, body: ProjectPatch, _: AuthDep, db: DB) -> dict[str, Any]:
+def patch(project_id: str, body: ProjectPatch, auth: AuthDep, db: DB) -> dict[str, Any]:
     p = get_project(db, project_id)
+    if body.visibility is not None and body.visibility != p.visibility:
+        require_manage(auth.user, p)
+        if p.owner_id is None:
+            p.owner_id = auth.user.id  # Altprojekt ohne Eigentümer: wer es privat stellt, übernimmt es
+        if body.visibility == "private" and p.owner_id != auth.user.id:
+            raise UserFacingError(
+                "Privat stellen kann nur, wem das Projekt gehört.",
+                "Die Administration kann das Projekt zuerst übertragen (Benutzerverwaltung).",
+                403,
+            )
+        p.visibility = body.visibility
     if body.title is not None:
         p.title = body.title.strip()
     if body.description is not None:
@@ -108,11 +148,11 @@ def patch(project_id: str, body: ProjectPatch, _: AuthDep, db: DB) -> dict[str, 
     if body.last_step is not None:
         p.last_step = body.last_step
     p.updated_at = utcnow()
-    return project_to_dict(db, p, with_steps=True)
+    return project_to_dict(db, p, with_steps=True, viewer=auth.user)
 
 
 @router.post("/{project_id}/cover")
-async def upload_cover(project_id: str, file: UploadFile, _: AuthDep, db: DB) -> dict[str, Any]:
+async def upload_cover(project_id: str, file: UploadFile, auth: AuthDep, db: DB) -> dict[str, Any]:
     p = get_project(db, project_id)
     ext = COVER_TYPES.get(file.content_type or "")
     if not ext:
@@ -129,13 +169,14 @@ async def upload_cover(project_id: str, file: UploadFile, _: AuthDep, db: DB) ->
     storage.atomic_write_bytes(target, data)
     p.cover_path = storage.rel(target)
     p.updated_at = utcnow()
-    return project_to_dict(db, p)
+    return project_to_dict(db, p, viewer=auth.user)
 
 
 @router.delete("/{project_id}")
-def delete_project(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def delete_project(project_id: str, auth: AuthDep, db: DB) -> dict[str, Any]:
     """Löscht Projekt, Originale, Analysen, Hörproben, Stimmprofile, Synthesen und Exporte."""
     p = get_project(db, project_id)
+    require_manage(auth.user, p)
     # Erst löschen, wenn kein Worker mehr für das Projekt rechnet – sonst könnten Dateien nach dem Löschen
     # zurückkehren. Wartende Aufträge werden sofort beendet, laufende erhalten die Abbruchanforderung.
     cutoff = utcnow() - timedelta(seconds=get_settings().job_stale_seconds)

@@ -9,28 +9,43 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from .. import jobs
-from ..errors import Conflict, NotFound
+from ..access import visible_ids
+from ..errors import Conflict, NotFound, UserFacingError
 from ..events import STREAM
 from ..models import ACTIVE_JOB_STATES, Job
 from ..redis_client import get_async_redis
 from ..serializers import job_to_dict
 from ..textai.plan import is_text_job, start_text_job
-from .deps import DB, AuthDep
+from .deps import DB, Auth, AuthDep
 
 router = APIRouter(prefix="/api", tags=["Aufträge"])
 EVENT_ID_RE = re.compile(r"^\d{1,20}-\d{1,10}$")
+ACCESS_REFRESH_S = 15.0
+
+
+def _require_job_control(auth: Auth, j: Job) -> None:
+    """Systemaufträge (Modelle laden usw.) steuert nur die Administration."""
+    if j.project_id is None and not auth.user.is_admin:
+        raise UserFacingError("Systemaufträge kann nur die Administration steuern.", None, 403)
 
 
 @router.get("/jobs")
 def list_jobs(
     _: AuthDep, db: DB, project_id: str | None = None, active: bool = False, limit: int = 50
 ) -> list[dict[str, Any]]:
-    q = select(Job).order_by(Job.created_at.desc()).limit(max(1, min(limit, 200)))
+    allowed = visible_ids(db) or set()
+    q = (
+        select(Job)
+        .where(or_(Job.project_id.is_(None), Job.project_id.in_(allowed)))
+        .order_by(Job.created_at.desc())
+        .limit(max(1, min(limit, 200)))
+    )
     if project_id:
         q = q.where(Job.project_id == project_id)
     if active:
@@ -51,10 +66,11 @@ class ControlIn(BaseModel):
 
 
 @router.post("/jobs/{job_id}/control")
-def control_job(job_id: str, body: ControlIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def control_job(job_id: str, body: ControlIn, auth: AuthDep, db: DB) -> dict[str, Any]:
     j = db.get(Job, job_id)
     if j is None:
         raise NotFound("Auftrag")
+    _require_job_control(auth, j)
     return job_to_dict(jobs.request_control(db, j, body.action))
 
 
@@ -63,11 +79,12 @@ class RetryIn(BaseModel):
 
 
 @router.post("/jobs/{job_id}/retry")
-def retry_job(job_id: str, _: AuthDep, db: DB, body: RetryIn | None = None) -> dict[str, Any]:
+def retry_job(job_id: str, auth: AuthDep, db: DB, body: RetryIn | None = None) -> dict[str, Any]:
     """Startet einen fehlgeschlagenen/abgebrochenen Auftrag erneut (Checkpoints bleiben erhalten)."""
     j = db.get(Job, job_id)
     if j is None:
         raise NotFound("Auftrag")
+    _require_job_control(auth, j)
     if j.status in ACTIVE_JOB_STATES:
         return job_to_dict(j)
     if j.status not in ("failed", "cancelled"):
@@ -120,8 +137,27 @@ def retry_job(job_id: str, _: AuthDep, db: DB, body: RetryIn | None = None) -> d
     return job_to_dict(new)
 
 
-async def _event_stream(request: Request, last_id: str, project_id: str | None) -> AsyncIterator[bytes]:
+def _stream_access(user_id: str, session_id: str) -> set[str] | None:
+    """Sichtbare Projekte für den Live-Strom; ``None``, wenn die Sitzung nicht mehr gilt."""
+    from ..access import visible_project_ids
+    from ..db import session_scope
+    from ..models import AuthSession, User
+
+    with session_scope() as db:
+        sess = db.get(AuthSession, session_id)
+        user = db.get(User, user_id)
+        if sess is None or user is None or user.disabled or user.must_change_password:
+            return None
+        return visible_project_ids(db, user_id)
+
+
+async def _event_stream(
+    request: Request, last_id: str, project_id: str | None, user_id: str, session_id: str
+) -> AsyncIterator[bytes]:
     r: Any = get_async_redis()
+    loop = asyncio.get_running_loop()
+    allowed: set[str] | None = None
+    checked = 0.0
     try:
         # Rückkanal-Hinweis: Browser verbinden sich nach 3 s automatisch neu
         yield b"retry: 3000\n\n"
@@ -131,6 +167,13 @@ async def _event_stream(request: Request, last_id: str, project_id: str | None) 
             last_id = info[0][0] if info else "0-0"
             yield f"id: {last_id}\nevent: hello\ndata: {{}}\n\n".encode()
         while not await request.is_disconnected():
+            if allowed is None or loop.time() - checked > ACCESS_REFRESH_S:
+                # Sichtbarkeit und Sitzung regelmäßig neu prüfen (Projekt privat gestellt, Konto gesperrt)
+                allowed = await run_in_threadpool(_stream_access, user_id, session_id)
+                checked = loop.time()
+                if allowed is None:
+                    yield b'event: error\ndata: {"message": "Sitzung beendet"}\n\n'
+                    return
             try:
                 res = await r.xread({STREAM: last_id}, block=15000, count=100)
             except asyncio.CancelledError:
@@ -148,6 +191,8 @@ async def _event_stream(request: Request, last_id: str, project_id: str | None) 
                     pid = fields.get("project_id") or None
                     if project_id and pid and pid != project_id:
                         continue
+                    if pid and pid not in allowed:
+                        continue
                     payload = json.dumps(
                         {
                             "type": fields.get("type"),
@@ -162,7 +207,7 @@ async def _event_stream(request: Request, last_id: str, project_id: str | None) 
 
 @router.get("/events")
 async def events(
-    request: Request, _: AuthDep, project_id: str | None = None, last_event_id: str | None = None
+    request: Request, auth: AuthDep, project_id: str | None = None, last_event_id: str | None = None
 ) -> StreamingResponse:
     """Server-Sent Events; `Last-Event-ID` (Header oder Parameter) setzt nach Abbruch fort."""
     lid = request.headers.get("last-event-id") or last_event_id or "$"
@@ -174,5 +219,7 @@ async def events(
         "Connection": "keep-alive",
     }
     return StreamingResponse(
-        _event_stream(request, lid, project_id), media_type="text/event-stream", headers=headers
+        _event_stream(request, lid, project_id, auth.user.id, auth.session.id),
+        media_type="text/event-stream",
+        headers=headers,
     )

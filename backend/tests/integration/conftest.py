@@ -141,3 +141,29 @@ def test_audio(tmp_path_factory: pytest.TempPathFactory) -> Path:
         capture_output=True,
     )
     return d
+
+
+USER_PASSWORD = "start-passwort-123"
+USER_PASSWORD_NEW = "eigenes-passwort-456"
+
+
+def create_user(c: Any, headers: dict[str, str], name: str, **kw: Any) -> dict[str, Any]:
+    """Legt als Administration ein Konto an (Standard: Passwortwechsel beim ersten Anmelden)."""
+    r = c.post("/api/users", json={"username": name, "password": USER_PASSWORD, **kw}, headers=headers)
+    assert r.status_code == 200, r.text
+    return dict(r.json())
+
+
+def user_client(app: Any, name: str, *, change_password: bool = True) -> tuple[Any, dict[str, str]]:
+    """Eigener Testclient (eigene Cookies) für ein weiteres Konto – angemeldet und einsatzbereit."""
+    from fastapi.testclient import TestClient
+
+    c = TestClient(app, base_url="http://testserver")
+    r = c.post("/api/auth/login", json={"username": name, "password": USER_PASSWORD})
+    assert r.status_code == 200, r.text
+    h = {"X-CSRF-Token": str(c.cookies.get("hoerwerk_csrf"))}
+    if change_password and r.json()["must_change_password"]:
+        r = c.post("/api/auth/password", json={"current": USER_PASSWORD, "new": USER_PASSWORD_NEW}, headers=h)
+        assert r.status_code == 200, r.text
+        h = {"X-CSRF-Token": r.json()["csrf_token"]}
+    return c, h

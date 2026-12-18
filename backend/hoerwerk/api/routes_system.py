@@ -20,7 +20,7 @@ from ..errors import UserFacingError
 from ..models import AppSetting, utcnow
 from ..redis_client import get_redis
 from ..serializers import job_to_dict
-from .deps import DB, AuthDep
+from .deps import DB, AdminDep, AuthDep
 
 router = APIRouter(prefix="/api", tags=["System"])
 log = logging.getLogger(__name__)
@@ -220,7 +220,7 @@ class DownloadIn(BaseModel):
 
 
 @router.post("/setup/models/download")
-def download_models(body: DownloadIn, _: AuthDep, db: DB) -> list[dict[str, Any]]:
+def download_models(body: DownloadIn, _: AdminDep, db: DB) -> list[dict[str, Any]]:
     specs = {m["key"]: m for m in catalog_status()}
     unknown = [k for k in body.keys if k not in specs]
     if unknown:
@@ -284,7 +284,7 @@ def _legacy_profile(db: Any, create: bool = False) -> Any:
 
 
 @router.post("/setup/ollama/test")
-def ollama_test(body: OllamaIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def ollama_test(body: OllamaIn, _: AdminDep, db: DB) -> dict[str, Any]:
     """Alter Pfad – nutzt dieselbe Zielprüfung wie die KI-Anbieter (nur freigegebene Ziele)."""
     from ..textai.adapters import Connection, make_adapter
     from ..textai.netguard import resolve_policy
@@ -316,7 +316,7 @@ def ollama_test(body: OllamaIn, _: AuthDep, db: DB) -> dict[str, Any]:
 
 
 @router.put("/setup/ollama")
-def ollama_save(body: OllamaIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def ollama_save(body: OllamaIn, _: AdminDep, db: DB) -> dict[str, Any]:
     """Alter Pfad – schreibt in das übernommene Ollama-Profil (gleiche Prüfungen wie die neue Einrichtung)."""
     from ..textai.netguard import resolve_policy
 
@@ -347,7 +347,7 @@ def ollama_save(body: OllamaIn, _: AuthDep, db: DB) -> dict[str, Any]:
 
 
 @router.post("/setup/ollama/pull")
-def ollama_pull(body: OllamaIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def ollama_pull(body: OllamaIn, _: AdminDep, db: DB) -> dict[str, Any]:
     p = _legacy_profile(db)
     if p is None:
         raise UserFacingError("Keine Ollama-Verbindung eingerichtet.", "Einrichtung → KI-Anbieter.")

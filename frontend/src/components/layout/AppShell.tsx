@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { ChevronDown, KeyRound, LogOut, Settings2, UserRound } from 'lucide-react'
+import { ChevronDown, KeyRound, LogOut, Settings2, ShieldCheck, UserRound, UsersRound } from 'lucide-react'
 import { useState } from 'react'
 import { Link, NavLink, Outlet, useMatch, useNavigate } from 'react-router'
 import { authApi } from '../../api/endpoints'
@@ -13,13 +13,14 @@ import { SystemStatusIndicator } from './SystemStatusIndicator'
 import { TestModeBanner } from './TestModeBanner'
 import { ThemeToggle } from './ThemeToggle'
 
-function NavItem({ to, children }: { to: string; children: React.ReactNode }) {
+function NavItem({ to, children, className }: { to: string; children: React.ReactNode; className?: string }) {
   return (
     <NavLink
       to={to}
       className={({ isActive }) =>
         cn(
           'rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors',
+          className,
           isActive ? 'bg-surface-3 text-fg' : 'text-muted hover:bg-surface-2 hover:text-fg',
         )
       }
@@ -35,6 +36,7 @@ export function AppShell() {
   const qc = useQueryClient()
   const [pwOpen, setPwOpen] = useState(false)
   const inProject = useMatch('/projekte/:projectId/*')
+  const isAdmin = !!me.data?.is_admin
   const logout = useMutation({
     mutationFn: authApi.logout,
     onSettled: () => {
@@ -58,7 +60,13 @@ export function AppShell() {
         </Link>
         <nav aria-label="Hauptnavigation" className="ml-2 flex items-center gap-1">
           <NavItem to="/projekte">Projekte</NavItem>
-          <NavItem to="/einrichtung">Einrichtung</NavItem>
+          {isAdmin ? <NavItem to="/einrichtung">Einrichtung</NavItem> : null}
+          {/* Auf schmalen Bildschirmen nur über das Benutzermenü, damit die Kopfzeile nicht überläuft */}
+          {isAdmin ? (
+            <NavItem to="/benutzer" className="hidden sm:inline-block">
+              Benutzer
+            </NavItem>
+          ) : null}
         </nav>
         <div className="ml-auto flex items-center gap-1">
           <SystemStatusIndicator />
@@ -72,13 +80,21 @@ export function AppShell() {
               >
                 <UserRound className="size-4" aria-hidden />
                 <span className="hidden md:inline">{me.data?.username}</span>
+                {isAdmin ? <ShieldCheck className="hidden size-3.5 text-accent-text md:inline" aria-label="Administration" /> : null}
                 <ChevronDown className="size-3.5" aria-hidden />
               </button>
             </MenuTrigger>
             <MenuContent>
-              <MenuItem icon={<Settings2 className="size-4" aria-hidden />} onSelect={() => navigate('/einrichtung')}>
-                Einrichtung
-              </MenuItem>
+              {isAdmin ? (
+                <>
+                  <MenuItem icon={<Settings2 className="size-4" aria-hidden />} onSelect={() => navigate('/einrichtung')}>
+                    Einrichtung
+                  </MenuItem>
+                  <MenuItem icon={<UsersRound className="size-4" aria-hidden />} onSelect={() => navigate('/benutzer')}>
+                    Benutzer
+                  </MenuItem>
+                </>
+              ) : null}
               <MenuItem icon={<KeyRound className="size-4" aria-hidden />} onSelect={() => setPwOpen(true)}>
                 Passwort ändern
               </MenuItem>

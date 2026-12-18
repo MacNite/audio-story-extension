@@ -119,6 +119,8 @@ Optional anpassen:
 * `HOERWERK_CPU_THREADS` – Threads je Auftrag (z. B. Anzahl physischer Kerne minus 2).
 * `HOERWERK_LLM_MODEL` – Ollama-Modell (`qwen3:4b` Standard; `qwen3:8b` besser, braucht mehr RAM).
 * `HOERWERK_ASR_MODEL` – Whisper-Größe (`small` Standard; `base` schneller, `medium` genauer, langsamer).
+  Steht im gemeinsamen Block `x-env`, damit Einrichtung (`api`) und `worker-asr` dasselbe Modell prüfen
+  bzw. laden – nicht nur beim `worker-asr` setzen, sonst meldet die Einrichtung das Modell dauerhaft als fehlend.
 * `HOERWERK_TEXTAI_ALLOWED_TARGETS` – nur für **eigene** OpenAI-kompatible Server oder ein zusätzliches
   Ollama: kommagetrennte Freigabeliste genauer Ziele mit Port, z. B. `"192.168.1.30:8000=lokal"`. Cloud-Anbieter
   brauchen keinen Eintrag (feste HTTPS-Adressen). Siehe [text-ki.md](text-ki.md#eigene-server-freigabeliste).
@@ -163,6 +165,9 @@ existieren. Dann entweder
 6. *Optional:* **Einrichtung → KI-Anbieter** für hybriden oder externen Betrieb (Anleitung:
    [text-ki.md](text-ki.md#einrichtung-lokal-analysieren-extern-schreiben)). Vorher werden keine Daten
    übertragen und keine Kosten ausgelöst.
+7. *Optional:* **Benutzer** (oben in der Navigation) für weitere Konten mit der Rolle Administration
+   oder Bearbeitung. Neue Projekte sind privat; geteilte Projekte sehen alle Konten
+   ([benutzer.md](benutzer.md)).
 
 **Erster Funktionstest:** ein kurzes eigenes Hörbuchstück hochladen, Transkription starten, dann die
 Probesynthese in Schritt 6 – sie liefert die Geschwindigkeit Ihres Servers. Für belastbare Messwerte
@@ -242,7 +247,10 @@ Passwort vergessen (das Passwort aus der YAML gilt nur für den allerersten Star
 ```sh
 sudo docker exec -it ix-hoerwerk-api-1 python -m hoerwerk reset-password --user admin
 # neues Passwort (mind. 10 Zeichen) wird verdeckt abgefragt; bestehende Sitzungen werden beendet
+# mit --admin bekommt das Konto zusätzlich Administrationsrechte (z. B. wenn niemand mehr Admin ist)
 ```
+
+Andere Konten setzt die Administration unter **Benutzer → Passwort zurücksetzen** zurück.
 
 ## 8. Updates und Rollback
 

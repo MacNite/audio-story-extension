@@ -77,6 +77,7 @@ Standardmäßig ist die Oberfläche nur über Loopback erreichbar (`HOERWERK_HTT
 |---|---|
 | Installation auf TrueNAS SCALE, Updates, Rollback, Diagnose | [docs/truenas.md](docs/truenas.md) |
 | Text-KI lokal, hybrid oder extern: Anbieter, Schlüssel, Freigaben, Kosten | [docs/text-ki.md](docs/text-ki.md) |
+| Benutzer, Rollen, private und geteilte Projekte | [docs/benutzer.md](docs/benutzer.md) |
 | Architektur, Aufträge, Datenhaltung, Sicherheit | [docs/architektur.md](docs/architektur.md) |
 | Modelle, Quellen, Lizenzen | [docs/modelle-und-lizenzen.md](docs/modelle-und-lizenzen.md) |
 | Abnahmetest mit echten Modellen (Laufzeit, Echtzeitfaktor, RAM) | [docs/abnahme.md](docs/abnahme.md) |

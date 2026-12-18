@@ -39,7 +39,9 @@ export function UsageTable({ summary, projectNames }: { summary: UsageGroup[]; p
         <tbody className="divide-y divide-line">
           {summary.map((g) => (
             <tr key={`${g.project_id}|${g.task}|${g.profile_name}|${g.model}|${g.currency}`} data-testid="usage-row">
-              <td className="py-2 pr-3">{g.project_id ? (projectNames?.[g.project_id] ?? 'Projekt') : 'Schema-Test'}</td>
+              <td className="py-2 pr-3">
+                {g.project_hidden ? 'Privates Projekt (anderes Konto)' : g.project_id ? (projectNames?.[g.project_id] ?? 'Projekt') : 'Schema-Test'}
+              </td>
               <td className="py-2 pr-3">{g.task_label}</td>
               <td className="py-2 pr-3">
                 {g.profile_name} · <span className="font-mono text-xs">{g.model}</span>{' '}

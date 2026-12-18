@@ -12,6 +12,8 @@ import type {
   Me,
   Peaks,
   Project,
+  ProjectVisibility,
+  UserAccount,
   ProductionDetail,
   ProductionPlan,
   ProductionSummary,
@@ -71,13 +73,39 @@ export const systemApi = {
   ttsEngines: () => api.get<TtsEngine[]>('/api/tts/engines'),
 }
 
+// ------------------------------------------------------------------ Benutzerverwaltung (Administration)
+export interface UserCreate {
+  username: string
+  password: string
+  is_admin?: boolean
+  allow_external_ai?: boolean
+  must_change_password?: boolean
+}
+
+export const userApi = {
+  list: () => api.get<UserAccount[]>('/api/users'),
+  create: (body: UserCreate) => api.post<UserAccount>('/api/users', body),
+  patch: (id: string, body: Partial<Pick<UserAccount, 'username' | 'is_admin' | 'disabled' | 'allow_external_ai'>>) =>
+    api.patch<UserAccount>(`/api/users/${enc(id)}`, body),
+  resetPassword: (id: string, password: string, mustChange = true) =>
+    api.post<UserAccount>(`/api/users/${enc(id)}/password`, { password, must_change_password: mustChange }),
+  remove: (id: string, transferTo?: string | null) =>
+    api.delete<{ deleted: boolean; projects_transferred: number; transferred_to: string | null }>(
+      `/api/users/${enc(id)}${transferTo ? `?transfer_to=${enc(transferTo)}` : ''}`,
+    ),
+}
+
 // ------------------------------------------------------------------ Projekte
 export const projectApi = {
   list: () => api.get<Project[]>('/api/projects'),
   get: (id: string) => api.get<Project>(`/api/projects/${enc(id)}`),
   steps: (id: string) => api.get<StepInfo[]>(`/api/projects/${enc(id)}/steps`),
-  create: (title: string, description = '') => api.post<Project>('/api/projects', { title, description }),
-  patch: (id: string, body: Partial<Pick<Project, 'title' | 'description' | 'last_step'>> & { meta?: Record<string, string> }) =>
+  create: (title: string, description = '', visibility: ProjectVisibility = 'private') =>
+    api.post<Project>('/api/projects', { title, description, visibility }),
+  patch: (
+    id: string,
+    body: Partial<Pick<Project, 'title' | 'description' | 'last_step' | 'visibility'>> & { meta?: Record<string, string> },
+  ) =>
     api.patch<Project>(`/api/projects/${enc(id)}`, body),
   remove: (id: string) => api.delete<{ deleted: boolean; bytes_freed: number }>(`/api/projects/${enc(id)}`),
   uploadCover: (id: string, file: File) => {

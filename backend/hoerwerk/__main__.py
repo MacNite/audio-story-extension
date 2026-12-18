@@ -130,7 +130,11 @@ def healthcheck() -> None:
     raise SystemExit(0 if ok else 1)
 
 
-def reset_password(username: str) -> None:
+def reset_password(username: str, make_admin: bool = False) -> None:
+    """Notfallzugang auf dem Server: setzt das Passwort, entsperrt das Konto und beendet alle Sitzungen.
+
+    ``--admin`` macht das Konto zusätzlich zur Administration (z. B. wenn niemand mehr Admin-Rechte hat).
+    """
     from sqlalchemy import delete, select
 
     from .db import session_scope
@@ -144,12 +148,17 @@ def reset_password(username: str) -> None:
     with session_scope() as db:
         u = db.scalar(select(User).where(User.username == username))
         if u is None:
-            u = User(username=username, password_hash=hash_password(pw))
+            u = User(username=username, password_hash=hash_password(pw), is_admin=make_admin)
             db.add(u)
         else:
             u.password_hash = hash_password(pw)
             db.execute(delete(AuthSession).where(AuthSession.user_id == u.id))
-    print("Passwort gesetzt; bestehende Sitzungen wurden beendet.")
+        u.disabled = False
+        u.must_change_password = False
+        if make_admin:
+            u.is_admin = True
+            u.allow_external_ai = True
+    print("Passwort gesetzt, Konto entsperrt; bestehende Sitzungen wurden beendet.")
 
 
 def textai_rotate_key() -> None:
@@ -197,6 +206,7 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("healthcheck")
     rp = sub.add_parser("reset-password")
     rp.add_argument("--user", default="admin")
+    rp.add_argument("--admin", action="store_true", help="Konto zusätzlich zur Administration machen")
     sub.add_parser("textai-rotate-key", help="API-Schlüssel mit neuem Master-Schlüssel neu verschlüsseln")
     lc = sub.add_parser(
         "textai-live-check",
@@ -219,7 +229,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "healthcheck":
         healthcheck()
     elif args.cmd == "reset-password":
-        reset_password(args.user)
+        reset_password(args.user, make_admin=args.admin)
     elif args.cmd == "textai-rotate-key":
         textai_rotate_key()
     elif args.cmd == "textai-live-check":

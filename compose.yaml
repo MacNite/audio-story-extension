@@ -26,6 +26,8 @@ x-hoerwerk-env: &hoerwerk-env
   HOERWERK_OLLAMA_URL: ${HOERWERK_OLLAMA_URL-http://ollama:11434}
   HOERWERK_LLM_MODEL: ${HOERWERK_LLM_MODEL:-qwen3:4b}
   HOERWERK_CPU_THREADS: ${HOERWERK_CPU_THREADS:-4}
+  # Gemeinsam: api (Einrichtung, Statusprüfung) und worker-asr müssen dasselbe Modell meinen
+  HOERWERK_ASR_MODEL: ${HOERWERK_ASR_MODEL:-small}
   HOERWERK_MAX_HEAVY_JOBS: "1"
   # Haltezeiten: die API schickt keep_alive bei jeder Ollama-Anfrage mit (gilt auch für externe Ollama).
   # Wenig RAM: z. B. HOERWERK_LLM_KEEP_ALIVE=0 und HOERWERK_MODEL_IDLE_UNLOAD_SECONDS=60 (docs/truenas.md)
@@ -167,7 +169,6 @@ services:
     environment:
       <<: *hoerwerk-env
       HOERWERK_ROLE: worker-asr
-      HOERWERK_ASR_MODEL: ${HOERWERK_ASR_MODEL:-small}
     volumes: *backend-volumes
     depends_on:
       <<: *backend-depends

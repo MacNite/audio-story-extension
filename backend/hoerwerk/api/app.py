@@ -28,6 +28,7 @@ from . import (
     routes_system,
     routes_textai,
     routes_transcript,
+    routes_users,
     routes_voices,
 )
 
@@ -141,6 +142,7 @@ def create_app(*, run_startup: bool = True) -> FastAPI:
 
     for r in (
         routes_auth,
+        routes_users,
         routes_system,
         routes_textai,
         routes_projects,
