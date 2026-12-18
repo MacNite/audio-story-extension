@@ -52,6 +52,14 @@ from ..textai.catalog import (
 from ..textai.errors import ProviderError
 from ..textai.inputs import derived_release_bible, neutral_refs, release_bible
 from ..textai.netguard import allowed_targets, ips_are_private, normalize_url, resolve_policy
+from ..textai.probe import (
+    SCHEMA_TEST_INPUT_TOKENS,
+    SCHEMA_TEST_OUTPUT_TOKENS,
+    SCHEMA_TEST_SYSTEM,
+    SCHEMA_TEST_TEXT,
+    SchemaProbe,
+    validate_probe,
+)
 from ..textai.structured import TextClient
 from ..textai.types import CLOUD_BASE_URL, CLOUD_KINDS, KIND_LABEL
 from .deps import DB, AuthDep, get_project
@@ -401,27 +409,12 @@ class SchemaTestIn(BaseModel):
     confirm: bool = False
 
 
-class SchemaProbe(BaseModel):
-    model_config = {"title": "SchemaTest"}
-    ort: str = Field(max_length=80)
-    figuren: list[str] = Field(min_length=1, max_length=5)
-    stimmung: str = Field(max_length=40)
-
-
-SCHEMA_TEST_TEXT = (
-    "Im kleinen Hafen von Möwenhausen verkauft Frieda frühmorgens Fisch, während ihr Bruder Jonte die Netze "
-    "flickt. Es riecht nach Salz und Regen."
-)
-
-
 def _schema_test_info(db: Session, p: TextAIProfile, model: str) -> dict[str, Any]:
     tgt = store.profile_target(p)
     loc = store.profile_locality(p)
     price = costs.find_price(db, p.kind, model) if loc == "external" else None
-    est_in, max_out = (
-        350,
-        300 + int((p.options or {}).get("reasoning_reserve", store.DEFAULT_REASONING_RESERVE.get(p.kind, 0))),
-    )
+    reserve = (p.options or {}).get("reasoning_reserve", store.DEFAULT_REASONING_RESERVE.get(p.kind, 0))
+    est_in, max_out = SCHEMA_TEST_INPUT_TOKENS, SCHEMA_TEST_OUTPUT_TOKENS + int(reserve)
     cost: dict[str, Any]
     if loc == "local":
         cost = {"basis": "lokal", "text": "lokal, keine API-Gebühr"}
@@ -474,23 +467,18 @@ def schema_test(profile_id: str, body: SchemaTestIn, _: AuthDep, db: DB) -> dict
         num_ctx=max(2048, min(p.context_tokens, 8192)),
         send_num_ctx=p.kind == "ollama",
         transient_retries=0,
-        reasoning_reserve=info["max_output_tokens"] - 300,
+        reasoning_reserve=info["max_output_tokens"] - SCHEMA_TEST_OUTPUT_TOKENS,
     )
-
-    def validate(r: SchemaProbe) -> list[str]:
-        names = {n.strip().lower() for n in r.figuren}
-        return [] if {"frieda", "jonte"} <= names else ["figuren muss Frieda und Jonte enthalten"]
-
     try:
         res = client.chat_json(
-            "Lies den Beispieltext und gib Ort, Figuren (nur Vornamen) und Stimmung an.",
+            SCHEMA_TEST_SYSTEM,
             SCHEMA_TEST_TEXT,
             SchemaProbe,
-            validate=validate,
+            validate=validate_probe,
             temperature=0.2,
             seed=3,
             max_retries=0,
-            output_reserve=300,
+            output_reserve=SCHEMA_TEST_OUTPUT_TOKENS,
         )
         ok, message, result = True, "Strukturierte Antwort gültig.", res.model_dump()
     except ProviderError as exc:

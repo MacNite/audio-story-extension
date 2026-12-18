@@ -186,7 +186,10 @@ function TaskOverride({ pid, t, ov, last }: { pid: string; t: ProjectTask; ov: O
         <Badge tone={t.locality === 'external' ? 'warning' : 'neutral'} icon={t.locality === 'external' ? <Cloud className="size-3" aria-hidden /> : <HardDrive className="size-3" aria-hidden />}>
           {targetLabel(t)}
         </Badge>
-        <Badge tone="neutral">Herkunft: {ORIGIN_LABEL[t.origin] ?? t.origin}</Badge>
+        <Badge tone="neutral" wrap>
+          Herkunft: {ORIGIN_LABEL[t.origin] ?? t.origin}
+          {t.model_origin && t.model_origin !== t.origin ? ` · Modell: ${ORIGIN_LABEL[t.model_origin] ?? t.model_origin}` : ''}
+        </Badge>
         {t.usable ? null : <Badge tone="danger" wrap>{t.blocked_reason ?? 'Nicht verfügbar'}</Badge>}
       </div>
       <p className="text-xs text-muted">

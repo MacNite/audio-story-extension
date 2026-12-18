@@ -16,10 +16,11 @@ export function TabsList({ children, label, className }: { children: ReactNode; 
   )
 }
 
-export function TabsTrigger({ value, children, className }: { value: string; children: ReactNode; className?: string }) {
+export function TabsTrigger({ value, children, className, testId }: { value: string; children: ReactNode; className?: string; testId?: string }) {
   return (
     <RTabs.Trigger
       value={value}
+      data-testid={testId}
       className={cn(
         '-mb-px inline-flex items-center gap-2 border-b-2 border-transparent px-3 py-2.5 text-sm font-medium whitespace-nowrap text-muted transition-colors hover:text-fg data-[state=active]:border-accent data-[state=active]:text-fg',
         className,

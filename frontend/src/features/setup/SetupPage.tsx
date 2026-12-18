@@ -287,8 +287,8 @@ export default function SetupPage() {
           <Tabs value={tab} onValueChange={(v) => selectTab(v as SetupTab)}>
             <TabsList label="Bereiche der Einrichtung">
               {SETUP_TABS.map((t) => (
-                <TabsTrigger key={t.id} value={t.id}>
-                  <span data-testid={`setup-tab-${t.id}`}>{t.label}</span>
+                <TabsTrigger key={t.id} value={t.id} testId={`setup-tab-${t.id}`}>
+                  {t.label}
                 </TabsTrigger>
               ))}
             </TabsList>

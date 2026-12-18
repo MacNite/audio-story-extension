@@ -262,7 +262,31 @@ def run(api: Api) -> None:
     ok("Buchübergreifender Abgleich vorgeschlagen", len(sp.get("matches", [])) >= 1, sp.get("matches"))
     if sp.get("matches"):
         api.post(f"/api/speaker-matches/{sp['matches'][0]['id']}/accept")
-    api.wait(api.post(f"/api/projects/{pid}/roles/suggest"), "Rollennamen (Ollama)")
+    # Text-KI: Standard nach Installation/Update ist „Nur lokal“; externe Ziele werden dann nie kontaktiert
+    ti = api.get("/api/textai")
+    ok("Text-KI-Betriebsart „Nur lokal“", ti["mode"] == "local", ti["mode"])
+    plan = api.post(
+        f"/api/projects/{pid}/textai/plan?store_plan=false", {"job_kind": "suggest_roles", "params": {}}
+    )
+    st = plan["subtasks"][0]
+    ok(
+        "Rollenvorschlag lokal, ohne Freigabe, ohne API-Gebühr",
+        st["locality"] == "local"
+        and not st["consent_required"]
+        and st["estimate"]["cost"]["basis"] == "lokal",
+        st,
+    )
+    cloud = api.post("/api/textai/profiles", {"name": "Cloud im lokalen Modus", "kind": "openai"})
+    r = api.c.post(f"/api/textai/profiles/{cloud['id']}/test", headers={"X-CSRF-Token": api.csrf})
+    ok("Im Modus „Nur lokal“ kein Kontakt zu externen Anbietern", r.status_code == 409, r.text)
+    api.req("DELETE", f"/api/textai/profiles/{cloud['id']}")
+    job = api.wait(api.post(f"/api/projects/{pid}/roles/suggest"), "Rollennamen (Ollama)")
+    used = [t.get("used") for t in (job.get("result") or {}).get("textai", [])]
+    ok(
+        "Auftrag nennt das tatsächlich verwendete lokale Ziel",
+        any(u and u["locality"] == "local" for u in used),
+        used,
+    )
     sp = api.get(f"/api/projects/{pid}/speakers")
     roles = sp["roles"]
     names = {r["name"] for r in roles}

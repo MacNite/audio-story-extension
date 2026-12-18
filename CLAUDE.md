@@ -19,6 +19,10 @@ nur CPU. Benutzeroberfläche, Fehlermeldungen und Dokumentation sind **Deutsch**
 * Keine stille Engine-Ersetzung: Fehlt eine Engine/ein Modell, klar melden statt Ersatz zu nutzen.
 * Einwilligung (Stimmen) und Rechtebestätigung (Quellen) sind serverseitig erzwungen – nicht aufweichen.
 * Modelle werden nie beim Build oder Sitzungsstart geladen, nur über die Einrichtung (Aufträge).
+* Text-KI: Standard bleibt „Nur lokal“. Externe Übertragung nur nach serverseitiger Prüfung von
+  Betriebsart, Datenumfang und Freigabe (an den Plan gebunden). API-Schlüssel nie an den Browser, in
+  Logs, SSE, Auftragsparameter, Celery-Nachrichten oder Fehlertexte; Secrets nur in `api`/`worker`.
+  Tests nie gegen echte Anbieter (Test-Transporte bzw. `HOERWERK_TEXTAI_TEST_CLOUD_BASE` im Testmodus).
 
 ## Struktur
 
@@ -26,6 +30,8 @@ nur CPU. Benutzeroberfläche, Fehlermeldungen und Dokumentation sind **Deutsch**
 backend/hoerwerk/
   api/          FastAPI-Router (routes_*.py), deps.py (Auth, CSRF, DB), app.py (create_app)
   engines/      asr_whisper, diarize_sherpa, llm_ollama, tts_qwen, tts_piper, testing (Test-Adapter), catalog
+  textai/       Text-KI: adapters/ (OpenAI, Anthropic, Gemini, kompatibel), netguard, secrets, store
+                (Auflösung), plan/privacy (Freigabe), runtime, costs, livecheck (manuelle Live-Prüfung)
   services/     Fachlogik je Schritt (transcript, speakers, voices, script, writing, production)
   worker/       celery_app.py (Queues, Heartbeat), tasks.py (Auftrags-Handler)
   jobs.py       Auftragsmodell, Dispatch, Schwerlast-Semaphor, Watchdog
@@ -34,7 +40,7 @@ backend/hoerwerk/
 backend/tests/  unit/, integration/ (braucht PostgreSQL + Redis), e2e/api_flow.py (gegen laufenden Stack)
 frontend/src/   api/ (Client, Typen), features/ (Schritte), components/, hooks/ (SSE, Uploads)
 frontend/e2e/   Playwright (Desktop + Mobil), gegen laufenden Stack im Testmodus
-deploy/         web.Dockerfile, nginx-Template, compose.test.yaml, truenas/*.yaml (generiert!)
+deploy/         web.Dockerfile, nginx-Template, compose.test.yaml, compose.offline.yaml, truenas/*.yaml (generiert!)
 scripts/        make_test_audio.py, fake_ollama.py, dev-local.sh, validate_compose.sh, gen_truenas.py,
                 init-env.sh, backup.sh, restore.sh
 ```

@@ -51,6 +51,17 @@ export class Api {
     return (await r.json()) as T
   }
 
+  async put<T = unknown>(url: string, data?: unknown): Promise<T> {
+    const r = await this.request.put(url, { data: data ?? {}, headers: { 'X-CSRF-Token': await this.csrf() } })
+    expect(r.ok(), `PUT ${url}: ${r.status()} ${await r.text()}`).toBeTruthy()
+    return (await r.json()) as T
+  }
+
+  async del(url: string): Promise<void> {
+    const r = await this.request.delete(url, { headers: { 'X-CSRF-Token': await this.csrf() } })
+    expect(r.ok(), `DELETE ${url}: ${r.status()} ${await r.text()}`).toBeTruthy()
+  }
+
   /** Wartet, bis im Projekt keine Aufträge (optional bestimmter Arten) mehr offen sind. */
   async idle(projectId: string, timeoutMs = 180_000): Promise<void> {
     await expect

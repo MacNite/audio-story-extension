@@ -304,6 +304,10 @@ def _estimate(
                     ({"title": ""}, {"id": sid, "summary": "Szene überarbeiten", "target_words": 250})
                 ]
             out["requests"] = len(todo) if task == "scenes" else 1
+            if not all_scenes and task == "scenes":
+                raise UserFacingError(
+                    "Es gibt noch keinen Handlungsplan.", "Zuerst „Handlungsplan erzeugen“ ausführen."
+                )
             if not todo:
                 raise UserFacingError(
                     "Alle Szenen sind bereits geschrieben.", "Zum Ersetzen „Szene neu schreiben“ nutzen."

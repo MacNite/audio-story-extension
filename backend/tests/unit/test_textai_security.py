@@ -104,12 +104,21 @@ def test_self_hosted_needs_allowlist(settings_env: pytest.MonkeyPatch) -> None:
         resolve_policy("openai_compat", "http://llm.example.org/v1")
 
 
-def test_allowlist_requires_port(settings_env: pytest.MonkeyPatch) -> None:
-    settings_env.setenv("HOERWERK_TEXTAI_ALLOWED_TARGETS", "ki.intern=lokal")
+@pytest.mark.parametrize("entry", ["ki.intern=lokal", "http://ki.intern=lokal", "http://ki.intern/v1=lokal"])
+def test_allowlist_requires_port(settings_env: pytest.MonkeyPatch, entry: str) -> None:
+    settings_env.setenv("HOERWERK_TEXTAI_ALLOWED_TARGETS", entry)
     settings_env.setenv("HOERWERK_OLLAMA_URL", "")
     _reload()
     with pytest.raises(ProviderError):
         resolve_policy("openai_compat", "http://ki.intern:80/v1")
+
+
+def test_allowlist_accepts_entry_with_scheme_and_port(settings_env: pytest.MonkeyPatch) -> None:
+    settings_env.setenv("HOERWERK_TEXTAI_ALLOWED_TARGETS", "http://ki.intern:8000=lokal")
+    settings_env.setenv("HOERWERK_OLLAMA_URL", "")
+    _reload()
+    pol = resolve_policy("openai_compat", "http://ki.intern:8000/v1")
+    assert pol.target.port == 8000
 
 
 @pytest.mark.parametrize(

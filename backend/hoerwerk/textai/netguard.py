@@ -123,8 +123,9 @@ def _parse_allowlist(raw: str) -> list[AllowedTarget]:
             t = normalize_url(hp if "://" in hp else f"http://{hp}")
         except ProviderError:
             continue
-        if ":" not in hp.rsplit("]", 1)[-1]:
-            continue  # Port ist Pflicht
+        authority = hp.split("://", 1)[-1].split("/", 1)[0]
+        if ":" not in authority.rsplit("]", 1)[-1]:
+            continue  # Port ist Pflicht – auch bei Angabe mit Schema
         out.append(AllowedTarget(t.host, t.port, "local" if loc == "lokal" else "external", "freigabeliste"))
     return out
 

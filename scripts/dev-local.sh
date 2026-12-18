@@ -13,7 +13,14 @@ export HOERWERK_DATA_DIR="${HOERWERK_DATA_DIR:-$PWD/.dev-data/data}"
 export HOERWERK_MODELS_DIR="${HOERWERK_MODELS_DIR:-$PWD/.dev-data/models}"
 export HOERWERK_OLLAMA_URL="${HOERWERK_OLLAMA_URL:-http://127.0.0.1:${FAKE_OLLAMA_PORT:-11435}}"
 export HOERWERK_JOB_STALE_SECONDS="${HOERWERK_JOB_STALE_SECONDS:-60}"
-mkdir -p "$HOERWERK_DATA_DIR" "$HOERWERK_MODELS_DIR"
+# Text-KI-Anbieter im Testmodus: Cloud-Formate gehen an den Test-Server, Testschlüssel als Server-Slot
+export HOERWERK_TEXTAI_TEST_CLOUD_BASE="${HOERWERK_TEXTAI_TEST_CLOUD_BASE-$HOERWERK_OLLAMA_URL}"
+export HOERWERK_TEXTAI_SECRETS_DIR="${HOERWERK_TEXTAI_SECRETS_DIR:-$PWD/.dev-data/secrets}"
+export HOERWERK_TEXTAI_MASTER_KEY_FILE="${HOERWERK_TEXTAI_MASTER_KEY_FILE:-$HOERWERK_TEXTAI_SECRETS_DIR/hoerwerk_textai_master_key}"
+export HOERWERK_TEXTAI_MASTER_KEY_PREVIOUS_FILE="${HOERWERK_TEXTAI_MASTER_KEY_PREVIOUS_FILE:-$HOERWERK_TEXTAI_SECRETS_DIR/hoerwerk_textai_master_key_previous}"
+export HOERWERK_TEXTAI_KEY_TESTCLOUD="${HOERWERK_E2E_CLOUD_KEY:-nur-testwert-fuer-den-fake-server}"
+export FAKE_CLOUD_KEY="$HOERWERK_TEXTAI_KEY_TESTCLOUD"
+mkdir -p "$HOERWERK_DATA_DIR" "$HOERWERK_MODELS_DIR" "$HOERWERK_TEXTAI_SECRETS_DIR"
 PY=backend/.venv/bin/python
 pids=()
 cleanup() { kill "${pids[@]}" 2>/dev/null || true; wait 2>/dev/null || true; }

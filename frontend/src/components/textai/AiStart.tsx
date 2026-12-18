@@ -88,9 +88,13 @@ function SubtaskLine({ st, showLabel, projectId }: { st: PlanSubtask; showLabel:
       {!st.usable ? (
         <span className="text-warning">
           · {st.blocked_reason ?? 'Nicht verfügbar.'}{' '}
-          <Link to={projectAiPath(projectId)} className="font-medium underline">
-            KI-Einstellungen
-          </Link>
+          {st.blocked_remedy || st.blocked_code ? (
+            <Link to={projectAiPath(projectId)} className="font-medium underline">
+              KI-Einstellungen
+            </Link>
+          ) : st.blocked_hint ? (
+            <span className="text-muted">{st.blocked_hint}</span>
+          ) : null}
         </span>
       ) : null}
     </p>

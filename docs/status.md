@@ -1,7 +1,7 @@
 # Stand und offene Punkte
 
-Stand: 17.12.2026 · Zweig `claude/quirky-fermat-jql6g1` · Version 0.1.0 · Umsetzung der
-[Codeprüfung Dezember 2026](audit-2026-12.md)
+Stand: 18.12.2026 · Zweig `claude/peaceful-ptolemy-lk8agw` · Version 0.1.0 · Text-KI lokal, hybrid
+oder extern ([text-ki.md](text-ki.md)); davor Umsetzung der [Codeprüfung Dezember 2026](audit-2026-12.md)
 
 Diese Datei trennt strikt zwischen **geprüft** (mit Ort und Art der Prüfung) und **offen**. Was hier nicht
 als geprüft steht, gilt als nicht geprüft.
@@ -12,15 +12,37 @@ als geprüft steht, gilt als nicht geprüft.
 | --- | --- |
 | Schritt 1 – Quellen | Fortsetzbare Uploads in Teilen (bis 20 GiB), Formatprüfung per ffprobe, Abweisung von DRM-Codecs, Duplikaterkennung, Kapitel aus M4B, Wellenform, Reihenfolge, Verwendung (Text/Stimme/beides), Rechtebestätigung je Datei (serverseitig erzwungen) |
 | Schritt 2 – Transkript | faster-whisper (small, INT8), Wortzeiten, unsichere Stellen, Bearbeiten mit Autospeichern, Teilen/Zusammenfügen, Rückgängig, Suche über alle Transkripte, Nahtstellenprüfung, Export TXT/SRT/JSON, Freigabe |
-| Schritt 3 – Sprecher | sherpa-onnx (Segmentierung + Sprecher-Embeddings), Hörproben mit Eignungsbewertung, Zusammenführen über Bücher (nur nach Bestätigung), Abschnitte umhängen/abtrennen, Rollenvorschläge mit Belegen über Ollama |
+| Schritt 3 – Sprecher | sherpa-onnx (Segmentierung + Sprecher-Embeddings), Hörproben mit Eignungsbewertung, Zusammenführen über Bücher (nur nach Bestätigung), Abschnitte umhängen/abtrennen, Rollenvorschläge mit Belegen über die zugeordnete Text-KI |
 | Schritt 4 – Stimmen | Qwen3-TTS VoiceDesign (Varianten), Qwen3-TTS Base (Referenzstimme nur mit gespeicherter Einwilligung, Widerruf sperrt sofort, Löschen der Referenzdaten), Piper-Standardstimmen, unveränderliche Versionen, Testsätze |
 | Schritt 5 – Skript | Serienbibel, Handlungsplan, Szenen, Manuskript-Import, Fassung aus Transkripten, Blockeditor mit getrenntem Regiefeld, Versionen mit Vergleich, Freigabesperre (fehlende Besetzung, Regie in Klammern, leere Blöcke) |
 | Schritt 6 – Produktion | Messung des Echtzeitfaktors auf dem Server, Schätzung nur aus Messwerten, Vorschau, Satz-Cache, QC je Satz, Varianten, Teil-Neuberechnung, Export M4B (Kapitelmarken), MP3 gesamt/je Kapitel, WAV-Master, Kennzeichnung „synthetische Sprache“ in den Metadaten |
 | Betrieb | Aufträge mit Fortschritt, Checkpoints, Wiederaufnahme nach Worker-Neustart, ein Schwerlast-Auftrag gleichzeitig, Live-Fortschritt per SSE mit Rückfall auf Abfragen, Einrichtung der Modelle über Aufträge, Projektlöschung inkl. abgeleiteter Stimmdateien, Sicherung/Wiederherstellung |
 | Sicherheit | Anmeldung (Argon2), Sitzungscookie HttpOnly/SameSite=strict, CSRF-Token + Origin-Prüfung, Anmeldebremse (auch ohne Valkey, nicht per `X-Forwarded-For` umgehbar), Passwortwechsel beendet andere Sitzungen, Pfadauflösung gegen Ausbrüche, keine Inhalte in Logs, Testmodus überall sichtbar |
-| Bereitstellung | Vier Images (web, api, worker-asr, worker-tts), Compose für lokalen Build, TrueNAS-YAML mit Registry-Images (intern/extern Ollama), nur `web` veröffentlicht, UID 568, `read_only`, `cap_drop: ALL` |
+| Bereitstellung | Vier Images (web, api, worker-asr, worker-tts), Compose für lokalen Build, TrueNAS-YAML mit Registry-Images (intern/extern/ohne Ollama), nur `web` veröffentlicht, UID 568, `read_only`, `cap_drop: ALL`; Secrets-Verzeichnis schreibgeschützt nur in `api`/`worker`; `deploy/compose.offline.yaml` sperrt per Netzwerkregel jeden Internetzugang außer `web` |
+| Text-KI-Anbieter | Betriebsarten „Nur lokal“ (Standard nach Installation/Update), „Hybrid“, „Text-KI extern“; fünf Adapter: Ollama, OpenAI (Responses API, `store: false`, strikte Schemata), Anthropic (Messages API), Google Gemini, OpenAI-kompatibel. Einrichtung → KI-Anbieter (Verbindungen, Verbindungstest, Modelle abrufen/suchen/manuell, Ollama-Download nur lokal, Schematest mit Kostenvorschau nach Bestätigung, Bearbeiten/Deaktivieren/Löschen mit Liste der Betroffenen, Schlüssel ersetzen/entfernen) · Aufgabenzuordnung für sechs Aufgaben (Standard, „Für alle übernehmen“ mit Vorschau, Vorlagen erst nach Vorschau und Speichern, nie mit Freigabe) · Projekt → KI-Einstellungen (Erben/Überschreiben/Zurücksetzen, Herkunft, Datenumfang, Projektlimit) · Zielzeile mit Kosten vor jedem KI-Knopf · Übertragungsvorschau mit „Abbrechen“, „Nur diesen Auftrag freigeben“, „Für diese Aufgabe im Projekt merken“ · Widerruf · Abhilfen („Schlüssel ersetzen“, „Modell wechseln“, „Lokal fortsetzen“ u. a.) · Verbrauch und Preise mit getrennter Schätzung/Meldung/„nicht verfügbar“ und versionierter Preistabelle · Übernahme der bisherigen Ollama-Einstellung · Betrieb ohne Ollama |
+| Text-KI-Sicherheit | Serverseitig erzwungene Betriebsart, Datenumfang und Freigabe (an den serverseitig berechneten Plan gebunden, Prüfung vor jeder Einzelanfrage), Ausgangswächter (kein Audio, keine Stimmprofile, Pfade oder Zugangsdaten, keine „nur Stimme“-Quellen), Zielschutz (feste HTTPS-Cloud-Ziele, Freigabeliste für eigene Server mit Host und Port, Prüfung der tatsächlich aufgelösten Adresse, keine Weiterleitungen, keine Proxy-Umgebung), Schlüssel als Secret-Datei/Umgebungsvariable mit festem Präfix oder verschlüsselte Webeingabe (Fernet + HKDF, Schlüssel-ID, gebunden an Profil und Ziel; Eingabe nur mit Master-Schlüssel und HTTPS bzw. Loopback), Bereinigung fremder Fehlertexte, Rotation `python -m hoerwerk textai-rotate-key` |
 
 ## Geprüft
+
+### Text-KI-Anbieter (dieser Zweig, ohne Docker-Stack)
+
+Keine Anfrage an echte Anbieter, keine echten Schlüssel, keine echten Projektdateien: Adapter- und
+Ablauftests zeichnen den ausgehenden HTTP-Verkehr mit Test-Transporten auf (erfundene deutsche Texte,
+Testschlüssel); Playwright und API-Ablauf leiten Cloud-Anbieter im Testmodus auf den lokalen
+Test-Server (`scripts/fake_ollama.py`) um.
+
+| Prüfung | Ergebnis |
+| --- | --- |
+| Ruff (Lint + Format), Mypy (73 Dateien) | bestanden |
+| Pytest gesamt (Unit + Integration mit PostgreSQL 16 und Redis) | 187 bestanden |
+| davon Text-KI: Adapter (Anfrageform, Antworten, Fehlerabbildung, Wiederholung, Schema-Korrektur), Netzschutz/Schlüssel/Ausgangswächter, Gesamtabläufe (lokal sendet nichts, Hybrid-Bibel mit getrennter Freigabe, Freigabe an Ziel/Modell/Quellen gebunden, Widerruf zwischen zwei Anfragen, falscher Master-Schlüssel, unbekannter Preis mit Limit, atomare Reservierung, unklare Zeitüberschreitung bleibt reserviert, Rate-Limit, Ausfall mit/ohne lokalem Ersatz, späte Ergebnisse, Legacy-Übernahme, ganz ohne Ollama, Rotation), Live-Prüfwerkzeug ohne Bestätigung/Schlüssel | bestanden (in der Gesamtzahl enthalten) |
+| `alembic check` nach Migration | keine Änderungen |
+| Frontend: ESLint, TypeScript, Vitest, Produktions-Build | bestanden (81 Unit-Tests) |
+| API-Gesamtablauf `tests/e2e/api_flow.py` gegen `scripts/dev-local.sh` + Vite-Vorschau | 78 Prüfungen bestanden (neu: Betriebsart lokal, lokaler Plan ohne Freigabe, Cloud-Test im Modus „Nur lokal“ abgelehnt, Rollenauftrag lokal) |
+| Playwright gegen `dev-local.sh` + Vite-Vorschau (Desktop + Pixel 7) | 28 bestanden (neu: 9 Desktop-Tests Text-KI – Standard lokal, Anbieter anlegen, Verbindungstest, Modellwahl, Schematest mit Kostenvorschau, Vorlage mit Vorschau, Projekt überschreiben/zurücksetzen, Übertragungsvorschau ablehnen/freigeben, Fehler mit Abhilfe „Modell wechseln“ auch nach Neuladen, Widerruf, Verbrauch, Löschen; 2 Mobil-Tests Einrichtung und Projekt-KI mit Vorschau) |
+| `scripts/validate_compose.sh` (inkl. ohne Ollama, `compose.offline.yaml`, Text-KI-Variablen und Secrets nur in `api`/`worker`, keine Schlüssel-Variablen in Produktiv-Dateien) | bestanden |
+| shellcheck `scripts/*.sh` | bestanden |
+| Docker-Test-Stack mit Test-Cloud-Schlüssel, Playwright im Stack | **nicht** lokal ausgeführt – läuft in CI |
 
 ### Nach Umsetzung der Codeprüfung (dieser Zweig, ohne Docker-Stack)
 
@@ -108,6 +130,13 @@ Weitere Läufe stehen im Abschnitt „CI-Läufe“ unten; spätere reine Doku-Co
 * Qualität der Sprechertrennung bei echten Hörbüchern (Musik, Geräusche, Überlappungen).
 * Ollama mit einem echten Qwen3-Modell (Rollen, Serienbibel, Szenen); in CI läuft nur eine Test-Ollama
   bzw. der Start des internen Ollama-Containers.
+* **Echte externe Text-KI-Anbieter** (OpenAI, Anthropic, Gemini, OpenAI-kompatibel): Anfrageformate
+  wurden gegen die Quelltexte der offiziellen SDKs geprüft (die Dokumentationsseiten von OpenAI, Google
+  und Ollama waren aus der Entwicklungsumgebung nicht erreichbar), aber **nicht** live. Prüfung mit
+  eigenem Schlüssel und eigener Kostenfreigabe: Workflow `textai-live.yml` (nur manuell, Umgebung
+  `textai-live`, Secret `HOERWERK_TEXTAI_LIVE_KEY`) oder `python -m hoerwerk textai-live-check`
+  ([text-ki.md](text-ki.md#prüfung-mit-echten-anbietern)). Danach Kosten in der Preistabelle prüfen.
+* Schlüsseleingabe im Browser hinter einem echten HTTPS-Reverse-Proxy auf TrueNAS.
 * Wiedergabe der M4B-Exporte (Kapitelmarken, Metadaten) in verbreiteten Hörbuch-Apps.
 * Installation über die TrueNAS-Oberfläche (Apps → Discover → Install via YAML) auf echter Hardware.
 
@@ -117,8 +146,11 @@ Weitere Läufe stehen im Abschnitt „CI-Läufe“ unten; spätere reine Doku-Co
   als zusammengehörigen Satz freigeben.
 * **M03:** Manifest mit Revision, Dateigrößen und Prüfsummen je Modell; bisher wird nur die Revision
   gegen die bestätigte Stimmversion geprüft.
-* **M06:** Eigener Offline-Modus mit geprüften Zieladressen; bisher `OLLAMA_NO_CLOUD=1` für die interne
-  Ollama und die Empfehlung, den Internetzugang nach den Modell-Downloads zu sperren.
+* **M06:** Weitgehend umgesetzt: serverseitige Betriebsart „Nur lokal“ (Standard) sperrt alle externen
+  Text-KI-Ziele samt Modelllisten und Tests, Zieladressen werden geprüft (Freigabeliste, DNS-Prüfung),
+  `OLLAMA_NO_CLOUD=1`, Ollama-Cloud-Modelle gesperrt, `deploy/compose.offline.yaml` bzw. die TrueNAS-
+  Anleitung entziehen allen Diensten außer `web` den Internetzugang. Offen: der Modell-Download
+  (Hugging Face) nutzt weiterhin keine Freigabeliste, sondern ist an die Einrichtung gebunden.
 * **S10:** Die Regie-Notiz beeinflusst die Sprechweise nicht (so beschriftet); eine Steuerung über
   Qwen-Instruktionen ist nicht umgesetzt.
 * **C01:** Vollabnahme mit zwei Kapiteln und zwei Qwen-Stimmen ist beschrieben, aber nicht automatisiert.
@@ -143,7 +175,10 @@ Weitere Läufe stehen im Abschnitt „CI-Läufe“ unten; spätere reine Doku-Co
 
 * Nur CPU, nur linux/amd64. Lange Produktionen brauchen je nach Server Stunden; die Aufträge sind
   fortsetzbar.
-* Ein Schwerlast-Auftrag gleichzeitig (bewusst, wegen RAM).
+* Ein Schwerlast-Auftrag gleichzeitig (bewusst, wegen RAM). Auch rein externe Text-KI-Aufträge belegen
+  diesen Platz; sie warten deshalb während einer Synthese, obwohl sie lokal kaum RAM brauchen.
+* Kosten externer Anbieter sind nur so genau wie die selbst gepflegte Preistabelle; ohne Eintrag zeigt
+  Hörwerk „Kosten unbekannt“, mit aktivem Projektlimit wird dann nichts gesendet.
 * Die Oberfläche ist auf Deutsch; Transkription und Synthese sind für Deutsch konfiguriert.
 
 ## CI-Läufe

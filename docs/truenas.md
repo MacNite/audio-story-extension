@@ -8,9 +8,16 @@ benötigt. Vorausgesetzt wird TrueNAS SCALE mit Docker-basierten Apps (24.10 „
 |---|---|
 | [`deploy/truenas/hoerwerk-intern-ollama.yaml`](../deploy/truenas/hoerwerk-intern-ollama.yaml) | Ollama läuft mit im Stack (einfachste Variante) |
 | [`deploy/truenas/hoerwerk-extern-ollama.yaml`](../deploy/truenas/hoerwerk-extern-ollama.yaml) | Ollama läuft schon woanders im LAN (anderer Rechner oder eigene App) |
+| [`deploy/truenas/hoerwerk-ohne-ollama.yaml`](../deploy/truenas/hoerwerk-ohne-ollama.yaml) | Ganz ohne Ollama: Text-KI nur über einen externen Anbieter oder gar nicht (Skript manuell importieren) |
 
-Beide Dateien werden aus [`scripts/gen_truenas.py`](../scripts/gen_truenas.py) erzeugt und in CI auf
-Gültigkeit geprüft.
+Alle drei Dateien werden aus [`scripts/gen_truenas.py`](../scripts/gen_truenas.py) erzeugt und in CI auf
+Gültigkeit geprüft. Ändern Sie sie nie von Hand im Repository, sondern über den Generator.
+
+> **Text-KI:** Nach Installation und Update arbeitet Hörwerk **nur lokal** (Ollama). Externe
+> Text-KI-Anbieter (OpenAI, Anthropic, Google Gemini, OpenAI-kompatible Server) sind optional und
+> werden erst in der Weboberfläche eingeschaltet. Audio (Transkription, Sprecheranalyse, Stimmen,
+> Synthese, Export) bleibt immer auf dem NAS. Einzelheiten, API-Schlüssel, Freigaben und Kosten:
+> [text-ki.md](text-ki.md).
 
 > **Wichtig zur Rechenleistung:** Alles läuft auf der CPU. Transkription, Stimmdesign und vor allem die
 > Sprachsynthese mit Qwen3-TTS sind auf CPUs langsam. Hörwerk misst die tatsächliche Geschwindigkeit
@@ -38,8 +45,12 @@ Gültigkeit geprüft.
 * **Speicherplatz:** Modelle ca. 8–10 GB (Whisper small, sherpa-onnx, Qwen3-TTS 0.6B + 1.7B, Piper,
   Ollama `qwen3:4b`), dazu Ihre Hörbücher und Arbeitsdateien (Analyse-WAVs, Hörproben, Renderings,
   Exporte) – grob das Drei- bis Vierfache der Hörbuchgröße.
-* **Internet:** Nur für das Herunterladen der Images und – einmalig – der Modelle. Danach arbeitet die
-  Anwendung offline. Es gibt keine Telemetrie.
+* **Wenig RAM ohne Ollama:** Mit `hoerwerk-ohne-ollama.yaml` entfällt der Speicherbedarf des
+  Sprachmodells; die Text-KI-Aufgaben laufen dann über einen externen Anbieter oder entfallen.
+* **Internet:** Im Betriebsmodus „Nur lokal“ nur für das Herunterladen der Images und – einmalig – der
+  Modelle; danach arbeitet die Anwendung offline. Erst wenn Sie in der Einrichtung einen externen
+  Text-KI-Anbieter einschalten und eine Übertragung freigeben, verbinden sich `api`/`worker` mit genau
+  diesem Anbieter. Es gibt keine Telemetrie.
 
 ## 2. Datasets anlegen
 
@@ -53,6 +64,11 @@ anlegen (Dataset-Preset „Apps“ bzw. „Generic“):
 | `hoerwerk/postgres` | Datenbank | `/var/lib/postgresql/data` |
 | `hoerwerk/redis` | Auftragswarteschlange (Valkey) | `/data` (im Redis-Container) |
 | `hoerwerk/ollama` | Ollama-Sprachmodelle (nur bei interner Ollama-Variante) | `/ollama` |
+| `hoerwerk/secrets` | *Optional:* Text-KI-API-Schlüssel und Master-Schlüssel als Dateien | `/run/secrets/hoerwerk` (schreibgeschützt, nur `api` und `worker`) |
+
+`hoerwerk/secrets` dürfen Sie leer lassen (die App legt das Verzeichnis sonst beim Start an). Ein eigenes
+Dataset ist sinnvoll, weil Sie es dann getrennt von den Medien sichern und mit engeren Rechten versehen
+können (siehe unten und [text-ki.md](text-ki.md#api-schlüssel-sicher-hinterlegen)).
 
 ### Berechtigungen
 
@@ -70,7 +86,13 @@ Alternativ in der TrueNAS-Shell (Pool-Namen ersetzen):
 ```sh
 sudo chown -R 568:568 /mnt/DEIN_POOL/hoerwerk
 sudo chmod 750 /mnt/DEIN_POOL/hoerwerk /mnt/DEIN_POOL/hoerwerk/*
+# Schlüsselverzeichnis enger: nur lesen, nur Benutzer apps
+sudo chmod 0500 /mnt/DEIN_POOL/hoerwerk/secrets
 ```
+
+Schlüsseldateien darin bekommen Eigentümer `568:568` und Rechte `0400`. Geben Sie `hoerwerk/secrets`
+nie per SMB/NFS frei. Wie Sie einen Schlüssel ohne Shell-History anlegen, steht in
+[text-ki.md](text-ki.md#weg-1-empfohlen-secret-datei-auf-dem-server).
 
 > Die Daten enthalten Hörbücher, Transkripte und Stimmdaten. Geben Sie diese Datasets **nicht** per
 > SMB/NFS für andere frei, außer bewusst für Sicherungen.
@@ -97,6 +119,9 @@ Optional anpassen:
 * `HOERWERK_CPU_THREADS` – Threads je Auftrag (z. B. Anzahl physischer Kerne minus 2).
 * `HOERWERK_LLM_MODEL` – Ollama-Modell (`qwen3:4b` Standard; `qwen3:8b` besser, braucht mehr RAM).
 * `HOERWERK_ASR_MODEL` – Whisper-Größe (`small` Standard; `base` schneller, `medium` genauer, langsamer).
+* `HOERWERK_TEXTAI_ALLOWED_TARGETS` – nur für **eigene** OpenAI-kompatible Server oder ein zusätzliches
+  Ollama: kommagetrennte Freigabeliste genauer Ziele mit Port, z. B. `"192.168.1.30:8000=lokal"`. Cloud-Anbieter
+  brauchen keinen Eintrag (feste HTTPS-Adressen). Siehe [text-ki.md](text-ki.md#eigene-server-freigabeliste).
 * `memory`-Grenzen der Worker, falls der NAS weniger oder mehr RAM hat.
 * Port `8080` links vom Doppelpunkt, falls bereits belegt.
 * Image-Tag `latest` → feste Version (`sha-<commit>` oder `1.2.3`), siehe Abschnitt 8.
@@ -131,8 +156,13 @@ existieren. Dann entweder
 4. **Ollama-Modell laden** (interne Variante) – lädt `qwen3:4b` in `hoerwerk/ollama`.
    Bei der externen Variante muss das Modell auf dem Ollama-Rechner vorhanden sein
    (`ollama pull qwen3:4b`) und Ollama im LAN erreichbar sein (`OLLAMA_HOST=0.0.0.0:11434` dort).
-5. Sobald alle Voraussetzungen grün sind, ist die Anwendung einsatzbereit. Danach ist kein Internet
-   mehr nötig.
+   Bei `hoerwerk-ohne-ollama.yaml` entfällt dieser Schritt; die Einrichtung meldet Ollama als „nicht
+   eingerichtet“, ohne andere Schritte zu blockieren.
+5. Sobald alle Voraussetzungen grün sind, ist die Anwendung einsatzbereit. Im Modus „Nur lokal“ ist
+   danach kein Internet mehr nötig.
+6. *Optional:* **Einrichtung → KI-Anbieter** für hybriden oder externen Betrieb (Anleitung:
+   [text-ki.md](text-ki.md#einrichtung-lokal-analysieren-extern-schreiben)). Vorher werden keine Daten
+   übertragen und keine Kosten ausgelöst.
 
 **Erster Funktionstest:** ein kurzes eigenes Hörbuchstück hochladen, Transkription starten, dann die
 Probesynthese in Schritt 6 – sie liefert die Geschwindigkeit Ihres Servers. Für belastbare Messwerte
@@ -142,7 +172,14 @@ den [Abnahmetest](abnahme.md) ausführen.
 
 * Erreichbar ist nur die Weboberfläche auf `LAN-IP:8080`. Datenbank, Valkey, API und Ollama haben keine
   veröffentlichten Ports und hängen in einem internen Docker-Netz ohne Internetzugang
-  (Datenbank, Valkey) bzw. nur mit ausgehendem Zugang (Worker, Ollama – für Modell-Downloads).
+  (Datenbank, Valkey) bzw. nur mit ausgehendem Zugang (API und Worker – für Modell-Downloads und
+  optionale externe Text-KI –, Ollama – für Modell-Downloads).
+* **„Nur lokal“ zusätzlich absichern:** Wenn Sie nie einen externen Anbieter nutzen wollen, entfernen
+  Sie nach dem Laden der Modelle in der YAML bei `api`, `worker`, `worker-asr`, `worker-tts` und `ollama`
+  das Netz `egress` (nur `internal` bleibt) und speichern die App. Dann kann kein Dienst außer `web`
+  ins Internet, selbst bei einer Fehlkonfiguration. Für spätere Modell-Downloads oder Updates des
+  Sprachmodells `egress` vorübergehend wieder eintragen. Mehr dazu in
+  [text-ki.md](text-ki.md#nur-lokal-zusätzlich-per-netzwerk-absichern).
 * Die Anmeldung ist immer aktiv. Fehlversuche werden gebremst.
 * Für Zugriff von außerhalb des LANs **keine Portweiterleitung** im Router einrichten. Verwenden Sie
   ein VPN (z. B. WireGuard/Tailscale) oder einen HTTPS-Reverse-Proxy (siehe unten).
@@ -160,6 +197,8 @@ den [Abnahmetest](abnahme.md) ausführen.
 3. **Sicheres Cookie und Herkunft:** `HOERWERK_COOKIE_SECURE: "true"` und
    `HOERWERK_TRUSTED_ORIGINS: "https://hoerwerk.heim.example"` setzen (ohne Schrägstrich am Ende).
    Fehlt die Herkunft, werden Änderungen mit „Anfrage von fremder Herkunft abgelehnt“ blockiert.
+   `HOERWERK_COOKIE_SECURE: "true"` ist zugleich eine Voraussetzung dafür, dass API-Schlüssel im Browser
+   eingegeben werden dürfen (zusätzlich zum Master-Schlüssel, siehe [text-ki.md](text-ki.md)).
 4. **Proxy-Einstellungen:** Uploads bis 80 MiB je Teilstück (Musik/Geräusche bis 300 MiB am Stück)
    zulassen, Zeitlimits für Anfragen auf mindestens 10 Minuten setzen und für `/api/events`
    (Fortschrittsanzeige, Server-Sent Events) das Puffern abschalten. Die Login-Bremse zählt die Adresse,
@@ -181,6 +220,11 @@ den [Abnahmetest](abnahme.md) ausführen.
 | Aufträge bleiben „wartet“ | Es läuft bereits ein rechenintensiver Auftrag – das ist Absicht (nur einer gleichzeitig) |
 | Auftrag nach Neustart „fortgesetzt“ | Normal: Aufträge setzen nach Absturz/Neustart an Checkpoints fort, max. 3 Versuche |
 | Container wird beendet (Exit 137) | Speichergrenze überschritten – `memory` erhöhen oder kleineres Modell wählen |
+| KI-Anbieter: „Schlüsseleingabe im Browser gesperrt“ | Master-Schlüssel fehlt in `hoerwerk/secrets` oder Zugriff nicht über HTTPS (Abschnitt 6) – oder Weg 1 (Secret-Datei) nutzen |
+| KI-Anbieter: „Schlüssel nicht verfügbar“ | Secret-Datei: Name `hoerwerk_textai_key_<name>`, Eigentümer 568, Rechte 0400, YAML mit `secrets`-Einbindung (ab dieser Version) |
+| KI-Anbieter: „Schlüssel gesperrt (Master-Schlüssel fehlt oder ist falsch)“ | Master-Schlüssel aus der Sicherung zurückspielen oder Schlüssel neu eingeben |
+| KI-Anbieter: „Das Ziel … ist nicht freigegeben“ | Eigener Server fehlt in `HOERWERK_TEXTAI_ALLOWED_TARGETS` (genauer Host und Port) |
+| Externe Text-KI nicht erreichbar | `egress` bei `api`/`worker` entfernt (Absicherung „Nur lokal“) oder Firewall/DNS des NAS |
 
 Logs und Status in der TrueNAS-Shell (Container heißen `ix-hoerwerk-<dienst>-1`; prüfen mit
 `sudo docker ps`):
@@ -217,6 +261,11 @@ Die YAML verweist an **fünf** Stellen auf diese vier Images: `web`, `api`, `wor
   Start automatisch. `latest` folgt jedem grünen Stand des Standardzweigs – für den produktiven Betrieb
   besser eine feste Version wählen.
 * **Vor jedem Update sichern** (Abschnitt 9) – Migrationen können nicht immer rückwärts laufen.
+* **Update auf die Version mit Text-KI-Anbietern:** Die YAML hat neue Einträge (`x-textai-env`,
+  Einbindung von `hoerwerk/secrets` in `api` und `worker`). Erzeugen Sie sie neu oder übernehmen Sie
+  die Abschnitte aus der neuen Datei. Mit der alten YAML startet die App ebenfalls und bleibt „Nur lokal“;
+  nur Secret-Dateien und die Schlüsseleingabe im Browser stehen dann nicht zur Verfügung. Die bisherige
+  Ollama-Einstellung wird übernommen.
 * **Rollback:** App → Edit → vorherigen Tag eintragen → Save. Wenn das Update die Datenbank migriert
   hat, zusätzlich die Sicherung von vor dem Update einspielen.
 
@@ -230,6 +279,10 @@ Siehe [backup.md](backup.md). Kurzfassung:
   `HOERWERK_PROJECT=ix-hoerwerk`.
 * Die Modelle (`hoerwerk/models`, `hoerwerk/ollama`) müssen nicht gesichert werden; sie lassen sich
   über die Einrichtung neu laden.
+* **`hoerwerk/secrets` getrennt sichern** (z. B. verschlüsselt offline oder im Passwortmanager) – vor
+  allem den Master-Schlüssel: Ohne ihn lassen sich im Browser hinterlegte API-Schlüssel nach einer
+  Wiederherstellung nicht mehr entschlüsseln (die Verbindungen bleiben gesperrt, alles Lokale
+  funktioniert weiter). `scripts/backup.sh` sichert dieses Verzeichnis absichtlich **nicht**.
 
 ## 10. Deinstallation und Löschen von Daten
 

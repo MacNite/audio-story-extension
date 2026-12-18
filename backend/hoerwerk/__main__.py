@@ -198,6 +198,14 @@ def main(argv: list[str] | None = None) -> None:
     rp = sub.add_parser("reset-password")
     rp.add_argument("--user", default="admin")
     sub.add_parser("textai-rotate-key", help="API-Schlüssel mit neuem Master-Schlüssel neu verschlüsseln")
+    lc = sub.add_parser(
+        "textai-live-check",
+        help="Echten Text-KI-Anbieter kurz prüfen (erfundene Daten, kann Kosten verursachen)",
+    )
+    lc.add_argument("--kind", required=True, choices=["openai", "anthropic", "gemini", "openai_compat"])
+    lc.add_argument("--model", required=True)
+    lc.add_argument("--base-url", default="", help="nur openai_compat; Ziel muss freigegeben sein")
+    lc.add_argument("--ich-bestaetige-kosten", action="store_true", dest="confirmed")
     from .acceptance import add_arguments
 
     add_arguments(sub.add_parser("acceptance", help="Echtmodell-Abnahmetest"))
@@ -214,6 +222,10 @@ def main(argv: list[str] | None = None) -> None:
         reset_password(args.user)
     elif args.cmd == "textai-rotate-key":
         textai_rotate_key()
+    elif args.cmd == "textai-live-check":
+        from .textai import livecheck
+
+        raise SystemExit(livecheck.run(args.kind, args.model, args.base_url, confirmed=args.confirmed))
     elif args.cmd == "acceptance":
         from .acceptance import run
 
