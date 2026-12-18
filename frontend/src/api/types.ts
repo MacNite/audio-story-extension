@@ -29,6 +29,8 @@ export interface StepInfo {
   last_error?: StepError
 }
 
+export type ProjectVisibility = 'private' | 'shared'
+
 export interface Project {
   id: string
   title: string
@@ -42,6 +44,12 @@ export interface Project {
   updated_at: string
   voices_adopted_at: string | null
   speakers_confirmed_at: string | null
+  /** private: nur der Eigentümer; shared: alle angemeldeten Benutzer */
+  visibility: ProjectVisibility
+  owner: { id: string; username: string } | null
+  is_owner: boolean
+  /** Eigentümer oder Administration: Sichtbarkeit, KI-Datenumfang, Löschen */
+  can_manage: boolean
   steps?: StepInfo[]
   current_step?: { n: number; title: string; status: StepStatus }
   active_jobs?: number
@@ -728,8 +736,27 @@ export interface SetupOverview {
 }
 
 export interface Me {
+  id: string
   username: string
   csrf_token: string
+  is_admin: boolean
+  /** Darf Übertragungen an externe Text-KI freigeben (Administration immer). */
+  allow_external_ai: boolean
+  /** Neues Konto oder zurückgesetztes Passwort: erst ein eigenes Passwort festlegen. */
+  must_change_password: boolean
+}
+
+export interface UserAccount {
+  id: string
+  username: string
+  is_admin: boolean
+  disabled: boolean
+  allow_external_ai: boolean
+  must_change_password: boolean
+  created_at: string | null
+  last_login_at: string | null
+  projects_owned: number
+  is_self: boolean
 }
 
 /** Live-Ereignis aus /api/events */

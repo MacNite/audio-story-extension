@@ -163,6 +163,9 @@ existieren. Dann entweder
 6. *Optional:* **Einrichtung → KI-Anbieter** für hybriden oder externen Betrieb (Anleitung:
    [text-ki.md](text-ki.md#einrichtung-lokal-analysieren-extern-schreiben)). Vorher werden keine Daten
    übertragen und keine Kosten ausgelöst.
+7. *Optional:* **Benutzer** (oben in der Navigation) für weitere Konten mit der Rolle Administration
+   oder Bearbeitung. Neue Projekte sind privat; geteilte Projekte sehen alle Konten
+   ([benutzer.md](benutzer.md)).
 
 **Erster Funktionstest:** ein kurzes eigenes Hörbuchstück hochladen, Transkription starten, dann die
 Probesynthese in Schritt 6 – sie liefert die Geschwindigkeit Ihres Servers. Für belastbare Messwerte
@@ -242,7 +245,10 @@ Passwort vergessen (das Passwort aus der YAML gilt nur für den allerersten Star
 ```sh
 sudo docker exec -it ix-hoerwerk-api-1 python -m hoerwerk reset-password --user admin
 # neues Passwort (mind. 10 Zeichen) wird verdeckt abgefragt; bestehende Sitzungen werden beendet
+# mit --admin bekommt das Konto zusätzlich Administrationsrechte (z. B. wenn niemand mehr Admin ist)
 ```
+
+Andere Konten setzt die Administration unter **Benutzer → Passwort zurücksetzen** zurück.
 
 ## 8. Updates und Rollback
 

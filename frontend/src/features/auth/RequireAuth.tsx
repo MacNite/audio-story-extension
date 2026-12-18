@@ -6,6 +6,7 @@ import { authApi } from '../../api/endpoints'
 import { qk } from '../../api/keys'
 import { ErrorBox } from '../../components/ui/ErrorBox'
 import { PageSpinner } from '../../components/ui/Spinner'
+import { ForcePasswordChange } from './ForcePasswordChange'
 import { useQueryClient } from '@tanstack/react-query'
 
 export function loginPath(returnTo: string): string {
@@ -51,6 +52,27 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     return (
       <div className="mx-auto max-w-lg p-6">
         <ErrorBox error={me.error} onRetry={() => void me.refetch()} />
+      </div>
+    )
+  }
+  if (me.data.must_change_password) return <ForcePasswordChange me={me.data} />
+  return <>{children}</>
+}
+
+/** Nur für die Administration; andere sehen einen verständlichen Hinweis statt einer leeren Seite. */
+export function RequireAdmin({ children }: { children: ReactNode }) {
+  const me = useMe()
+  if (!me.data) return null
+  if (!me.data.is_admin) {
+    return (
+      <div className="mx-auto max-w-lg p-6">
+        <div className="hw-card space-y-2 p-6">
+          <h1 className="font-display text-xl font-semibold">Nur für die Administration</h1>
+          <p className="text-sm text-muted">
+            Diese Seite verwaltet den Server (Modelle, KI-Anbieter, Benutzer). Bitte wende dich an eine Person mit
+            Administrationsrechten, wenn hier etwas geändert werden muss.
+          </p>
+        </div>
       </div>
     )
   }

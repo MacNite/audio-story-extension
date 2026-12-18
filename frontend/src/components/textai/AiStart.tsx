@@ -6,7 +6,7 @@
  * erste Anfrage. Erst „Nur diesen Auftrag freigeben“ bzw. „Für diese Aufgabe im Projekt merken“ erteilt
  * die Freigabe – gebunden an die serverseitig geprüfte Plan-ID. „Abbrechen“ erzeugt keinen Auftrag.
  */
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowUpRight, Cloud, HardDrive, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { Link } from 'react-router'
 import { errorMessage } from '../../api/client'
@@ -20,7 +20,8 @@ import {
   type Plan,
   type PlanSubtask,
 } from '../../api/textai'
-import type { Job } from '../../api/types'
+import { qk } from '../../api/keys'
+import type { Job, Me } from '../../api/types'
 import { cn } from '../../lib/cn'
 import { formatNumber } from '../../lib/format'
 import { Badge } from '../ui/Badge'
@@ -118,6 +119,9 @@ export function TransferPreviewDialog({
   onGrant: (scope: 'job' | 'task') => void
 }) {
   const external = plan.subtasks.filter((s) => s.usable && s.locality === 'external')
+  // Konten ohne Berechtigung „Externe Text-KI“ können nicht freigeben (der Server lehnt es ebenfalls ab)
+  const me = useQueryClient().getQueryData<Me>(qk.me)
+  const mayGrant = !me || me.allow_external_ai
   const blocked = !plan.usable
   const title = blocked ? 'Text-KI für diesen Auftrag nicht verfügbar' : 'Übertragung an externe Text-KI prüfen'
   return (
@@ -149,10 +153,22 @@ export function TransferPreviewDialog({
             <Button variant="ghost" onClick={onCancel} disabled={granting !== null} data-testid="consent-cancel">
               Abbrechen
             </Button>
-            <Button variant="secondary" loading={granting === 'task'} disabled={granting !== null} onClick={() => onGrant('task')} data-testid="consent-task">
+            <Button
+              variant="secondary"
+              loading={granting === 'task'}
+              disabled={granting !== null || !mayGrant}
+              onClick={() => onGrant('task')}
+              data-testid="consent-task"
+            >
               Für diese Aufgabe im Projekt merken
             </Button>
-            <Button variant="primary" loading={granting === 'job'} disabled={granting !== null} onClick={() => onGrant('job')} data-testid="consent-job">
+            <Button
+              variant="primary"
+              loading={granting === 'job'}
+              disabled={granting !== null || !mayGrant}
+              onClick={() => onGrant('job')}
+              data-testid="consent-job"
+            >
               Nur diesen Auftrag freigeben
             </Button>
           </>
@@ -161,6 +177,12 @@ export function TransferPreviewDialog({
     >
       <div className="space-y-4">
         {error ? <ErrorBox error={error} compact /> : null}
+        {!blocked && external.length && !mayGrant ? (
+          <Notice tone="warning" icon={<ShieldAlert className="size-4" aria-hidden />} title="Freigabe für dein Konto nicht erlaubt">
+            Übertragungen an externe Text-KI darf nur freigeben, wer die Berechtigung „Externe Text-KI“ hat. Ordne die Aufgabe in
+            den KI-Einstellungen des Projekts einer lokalen Verbindung zu oder bitte die Administration um die Berechtigung.
+          </Notice>
+        ) : null}
         {plan.subtasks.map((st) => (
           <SubtaskPreview key={st.task} st={st} projectId={projectId} />
         ))}

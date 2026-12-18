@@ -59,6 +59,18 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     created_at: Mapped[datetime] = _ts()
     password_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Administration: Benutzerverwaltung, Einrichtung, KI-Anbieter, Modelle
+    is_admin: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    # Gesperrte Konten können sich nicht anmelden; bestehende Sitzungen werden beim Sperren beendet
+    disabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    # Nach Anlage oder Zurücksetzen durch die Administration: Passwortwechsel vor jeder anderen Aktion
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    # Darf Übertragungen an externe Text-KI freigeben und starten (Administration immer)
+    allow_external_ai: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+PROJECT_VISIBILITY = ("private", "shared")
 
 
 class AuthSession(Base):
@@ -90,6 +102,12 @@ class Project(Base):
     last_step: Mapped[int] = mapped_column(Integer, default=1)
     voices_adopted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     speakers_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Eigentümer (verwaltet Sichtbarkeit, Text-KI-Datenumfang, Löschen). NULL nur nach Altdaten.
+    owner_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    # "private": nur der Eigentümer; "shared": alle angemeldeten Benutzer
+    visibility: Mapped[str] = mapped_column(String(16), default="private", server_default="private")
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = _ts()
 

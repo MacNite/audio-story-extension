@@ -39,6 +39,8 @@ from hoerwerk.models import (
 from hoerwerk.textai import costs, store
 from hoerwerk.textai.netguard import GuardedTransport
 
+from .conftest import create_user, user_client
+
 TEST_KEY = "test-cloud-schluessel-7f3a9c2e"
 MASTER = "pytest-master-schluessel-0123456789abcdef"
 
@@ -1143,3 +1145,32 @@ def test_master_key_rotation_command(
         os.environ.pop("HOERWERK_TEXTAI_MASTER_KEY_PREVIOUS", None)
         os.environ["HOERWERK_TEXTAI_MASTER_KEY"] = MASTER
         get_settings.cache_clear()
+
+
+def test_external_ai_needs_account_permission(api: Any, wire: Wire, app: Any, fake_ollama: str) -> None:
+    """Konten ohne „Externe Text-KI“ können extern weder freigeben noch – auch mit gemerkter
+    Freigabe eines anderen Kontos – starten. Lokale Aufgaben bleiben möglich."""
+    local, ext = profiles(api, fake_ollama)
+    pid = seed_project(api)
+    hybrid(api, local, ext)
+    api.patch(f"/api/projects/{pid}", {"visibility": "shared"})
+    api.put(f"/api/projects/{pid}/textai/tasks/series_bible", {"profile_id": ext["id"]})
+    api.put(f"/api/projects/{pid}/textai/policy", {"data_scope": "summaries"})
+    name = f"ki-{uuid.uuid4().hex[:6]}"
+    u = create_user(api.client, api.headers, name)
+    uc, uh = user_client(app, name)
+    plan = uc.post(f"/api/projects/{pid}/textai/plan", json={"job_kind": "bible"}, headers=uh).json()
+    assert plan["consent_required"]
+    r = uc.post(f"/api/textai/plans/{plan['plan_id']}/consent", json={"scope": "task"}, headers=uh)
+    assert r.status_code == 403 and "externe Text-KI" in r.json()["message"]
+    # Administration merkt die Freigabe für die Aufgabe im Projekt …
+    admin_plan = api.post(f"/api/projects/{pid}/textai/plan", {"job_kind": "bible"})
+    api.post(f"/api/textai/plans/{admin_plan['plan_id']}/consent", {"scope": "task"})
+    # … trotzdem darf das Konto ohne Berechtigung nichts extern starten
+    r = uc.post(f"/api/projects/{pid}/bible/generate", headers=uh)
+    assert r.status_code == 403
+    assert wire.cloud() == []
+    # Mit Berechtigung klappt es
+    api.patch(f"/api/users/{u['id']}", {"allow_external_ai": True})
+    r = uc.post(f"/api/projects/{pid}/bible/generate", headers=uh)
+    assert r.status_code == 200, r.text

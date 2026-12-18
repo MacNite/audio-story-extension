@@ -529,6 +529,10 @@ def grant(db: Session, plan_id: str, scope: str) -> list[TextAIConsent]:
             "Ziel, Modell, Datenumfang oder Quellenstand haben sich seit der Vorschau geändert.",
             "Vorschau erneut öffnen und prüfen.",
         )
+    if any(st["usable"] and st["consent_required"] for st in current["subtasks"]):
+        from ..access import require_external_ai
+
+        require_external_ai(db)
     out = []
     for st in current["subtasks"]:
         if not (st["usable"] and st["consent_required"]):
@@ -613,6 +617,11 @@ def start_text_job(
                 "Übertragungsvorschau erneut öffnen und prüfen.",
                 status_code=409,
             )
+    if any(st["locality"] == "external" for st in plan["subtasks"]):
+        # Auch eine im Projekt gemerkte Freigabe erlaubt nur berechtigten Konten den Start
+        from ..access import require_external_ai
+
+        require_external_ai(db)
     consents: dict[str, TextAIConsent] = {}
     for st in plan["subtasks"]:
         if st["locality"] != "external":

@@ -11,6 +11,7 @@ import { useEffect, useId, useState } from 'react'
 import { Link, useParams } from 'react-router'
 import { projectApi } from '../../api/endpoints'
 import { qk } from '../../api/keys'
+import { useMe } from '../auth/RequireAuth'
 import {
   ORIGIN_LABEL,
   targetLabel,
@@ -457,6 +458,10 @@ export default function ProjectTextAIPage() {
   const data = useQuery({ queryKey: textaiKeys.project(projectId), queryFn: () => textaiApi.project(projectId) })
   const ov = useQuery({ queryKey: textaiKeys.overview, queryFn: textaiApi.overview })
   const usage = useQuery({ queryKey: textaiKeys.usage(projectId), queryFn: () => textaiApi.usage(projectId) })
+  const me = useMe()
+  // Datenumfang, Budget und Aufgaben-Überschreibungen: nur Eigentümer und Administration
+  const canManage = !!project.data?.can_manage
+  const isAdmin = !!me.data?.is_admin
   useEffect(() => {
     document.title = `KI-Einstellungen · ${project.data?.title ?? ''} – Hörwerk Studio`
     return () => {
@@ -489,7 +494,16 @@ export default function ProjectTextAIPage() {
               .
             </Notice>
           ) : null}
-          <PolicyCard key={`${data.data.policy.budget_limit}|${data.data.policy.budget_currency}`} pid={projectId} data={data.data} />
+          {project.data && !canManage ? (
+            <Notice tone="info" title="Nur ansehen">
+              Datenumfang, Budget und Aufgabenzuordnung dieses Projekts ändert nur, wem es gehört
+              {project.data.owner ? ` (${project.data.owner.username})` : ''}, oder die Administration.
+            </Notice>
+          ) : null}
+          <fieldset disabled={!canManage} className="contents">
+            <PolicyCard key={`${data.data.policy.budget_limit}|${data.data.policy.budget_currency}`} pid={projectId} data={data.data} />
+          </fieldset>
+          <fieldset disabled={!canManage} className="contents">
           <section className="hw-card space-y-4 p-5" aria-labelledby="ki-aufgaben-projekt-title" data-testid="project-tasks">
             <h2 id="ki-aufgaben-projekt-title" className="font-display text-xl font-semibold">
               Aufgaben
@@ -506,6 +520,7 @@ export default function ProjectTextAIPage() {
               ))}
             </div>
           </section>
+          </fieldset>
           <ConsentList pid={projectId} consents={data.data.consents} />
           {data.data.release_bible ? <ReleaseBibleEditor key={`${data.data.release_bible.basis_version}|${data.data.release_bible.edited}`} pid={projectId} rb={data.data.release_bible} /> : null}
           <section className="hw-card space-y-4 p-5" aria-labelledby="ki-verbrauch-projekt-title" data-testid="project-usage">
@@ -515,7 +530,9 @@ export default function ProjectTextAIPage() {
             <p className="text-sm text-muted">{usage.data?.note}</p>
             {usage.data ? (
               <>
-                <UnclearEntries entries={usage.data.entries} />
+                <fieldset disabled={!isAdmin} className="contents">
+                  <UnclearEntries entries={usage.data.entries} />
+                </fieldset>
                 <UsageTable summary={usage.data.summary} projectNames={{ [projectId]: project.data?.title ?? 'Projekt' }} />
               </>
             ) : null}

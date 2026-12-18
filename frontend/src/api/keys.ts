@@ -4,6 +4,7 @@
  */
 export const qk = {
   me: ['me'] as const,
+  users: ['users'] as const,
   publicStatus: ['public-status'] as const,
   systemStatus: ['system-status'] as const,
   setup: ['setup'] as const,

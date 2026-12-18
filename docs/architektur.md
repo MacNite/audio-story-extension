@@ -116,6 +116,11 @@ gesamte Projektverzeichnis entfernt, inklusive abgeleiteter Stimmdateien.
 * Anmeldung mit Argon2-Passworthash, Sitzungs-Cookie `HttpOnly`/`SameSite=Strict`, CSRF-Token für alle
   schreibenden Anfragen plus Origin-Prüfung (Herkunft muss zum Host samt Port passen, den nginx
   weiterreicht; weitere Adressen nur über `HOERWERK_TRUSTED_ORIGINS`), Login-Bremse.
+* Mehrere Konten mit den Rollen Administration und Bearbeitung; Projekte sind privat oder geteilt
+  ([benutzer.md](benutzer.md)). Jede API-Anfrage bindet das Konto an ihre Datenbanksitzung, ein
+  Sitzungs-Ereignis weist jede geladene Zeile eines nicht sichtbaren Projekts mit 404 ab – auch über
+  Elternzeilen (`hoerwerk/access.py`). Listen und Live-Ereignisse filtern auf sichtbare Projekte;
+  Einrichtung, KI-Anbieter und Benutzer verlangen Administrationsrechte.
 * Pfade werden ausschließlich serverseitig aus IDs gebildet und gegen das Datenverzeichnis geprüft.
 * Uploads: Größenlimit, Endungs-Whitelist, Inhaltsprüfung mit ffprobe, Prüfsumme gegen Duplikate.
 * Logs enthalten keine Inhalte (keine Transkripte oder Skripttexte), nur Auftragsarten, IDs und
