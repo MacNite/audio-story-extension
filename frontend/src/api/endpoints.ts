@@ -45,6 +45,9 @@ import type {
 
 const enc = encodeURIComponent
 
+/** Plan-ID der bestätigten Übertragungsvorschau (bindet die Freigabe an den geprüften Auftragsplan). */
+const planQuery = (planId?: string | null) => (planId ? `?plan_id=${enc(planId)}` : '')
+
 // ------------------------------------------------------------------ Anmeldung & System
 export const authApi = {
   me: () => api.get<Me>('/api/auth/me', { skipAuthRedirect: true }),
@@ -96,7 +99,8 @@ export const jobApi = {
   get: (id: string) => api.get<Job>(`/api/jobs/${enc(id)}`),
   control: (id: string, action: 'pause' | 'resume' | 'cancel') =>
     api.post<Job>(`/api/jobs/${enc(id)}/control`, { action }),
-  retry: (id: string) => api.post<Job>(`/api/jobs/${enc(id)}/retry`, {}),
+  retry: (id: string, planId?: string | null) =>
+    api.post<Job>(`/api/jobs/${enc(id)}/retry`, planId ? { plan_id: planId } : {}),
 }
 
 // ------------------------------------------------------------------ Schritt 1
@@ -175,7 +179,8 @@ export const speakerApi = {
     body: Partial<{ name: string; kind: 'character' | 'narrator'; description: string; speaker_ids: string[]; confirmed: boolean; color: string; voice_id: string | null }>,
   ) => api.patch<Role>(`/api/roles/${enc(id)}`, body),
   deleteRole: (id: string) => api.delete<{ ok: boolean }>(`/api/roles/${enc(id)}`),
-  suggestRoles: (pid: string) => api.post<Job>(`/api/projects/${enc(pid)}/roles/suggest`, {}),
+  suggestRoles: (pid: string, planId?: string | null) =>
+    api.post<Job>(`/api/projects/${enc(pid)}/roles/suggest${planQuery(planId)}`, {}),
   confirm: (pid: string) => api.post<{ ok: boolean }>(`/api/projects/${enc(pid)}/speakers/confirm`, {}),
 }
 
@@ -224,8 +229,13 @@ export const scriptApi = {
   bible: (pid: string) => api.get<Bible>(`/api/projects/${enc(pid)}/bible`),
   saveBible: (pid: string, content: BibleContent) =>
     api.put<{ ok: boolean; version: number }>(`/api/projects/${enc(pid)}/bible`, { content }),
-  generateBible: (pid: string, force = false) =>
-    api.post<Job>(`/api/projects/${enc(pid)}/bible/generate${force ? '?force=true' : ''}`, {}),
+  generateBible: (pid: string, force = false, planId?: string | null) => {
+    const q = new URLSearchParams()
+    if (force) q.set('force', 'true')
+    if (planId) q.set('plan_id', planId)
+    const qs = q.toString()
+    return api.post<Job>(`/api/projects/${enc(pid)}/bible/generate${qs ? `?${qs}` : ''}`, {})
+  },
   list: (pid: string) => api.get<ScriptList>(`/api/projects/${enc(pid)}/script`),
   create: (pid: string, body: { mode: 'template' | 'import' | 'transcript'; title?: string; settings?: TemplateSettings; text?: string }) =>
     api.post<ScriptVersionDetail>(`/api/projects/${enc(pid)}/script/versions`, body),
@@ -235,11 +245,13 @@ export const scriptApi = {
   remove: (vid: string) => api.delete<{ ok: boolean }>(`/api/script-versions/${enc(vid)}`),
   importText: (vid: string, text: string) =>
     api.post<{ blocks: number; roles_created: number; version: ScriptVersionDetail }>(`/api/script-versions/${enc(vid)}/import`, { text }),
-  outline: (vid: string) => api.post<Job>(`/api/script-versions/${enc(vid)}/outline`, {}),
+  outline: (vid: string, planId?: string | null) =>
+    api.post<Job>(`/api/script-versions/${enc(vid)}/outline${planQuery(planId)}`, {}),
   saveOutline: (vid: string, outline: Outline) => api.put<{ ok: boolean }>(`/api/script-versions/${enc(vid)}/outline`, { outline }),
-  scenes: (vid: string) => api.post<Job>(`/api/script-versions/${enc(vid)}/scenes`, {}),
-  rewriteScene: (vid: string, sceneId: string, instruction: string) =>
-    api.post<Job>(`/api/script-versions/${enc(vid)}/scenes/${enc(sceneId)}/rewrite`, { instruction }),
+  scenes: (vid: string, planId?: string | null) =>
+    api.post<Job>(`/api/script-versions/${enc(vid)}/scenes${planQuery(planId)}`, {}),
+  rewriteScene: (vid: string, sceneId: string, instruction: string, planId?: string | null) =>
+    api.post<Job>(`/api/script-versions/${enc(vid)}/scenes/${enc(sceneId)}/rewrite${planQuery(planId)}`, { instruction }),
   approve: (vid: string) => api.post<ScriptVersionSummary>(`/api/script-versions/${enc(vid)}/approve`, {}),
   fork: (vid: string) => api.post<ScriptVersionDetail>(`/api/script-versions/${enc(vid)}/fork`, {}),
   restore: (vid: string) => api.post<ScriptVersionDetail>(`/api/script-versions/${enc(vid)}/restore`, {}),

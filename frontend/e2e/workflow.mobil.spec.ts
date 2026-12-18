@@ -93,6 +93,76 @@ test('Heller Modus mobil', async () => {
   await page.getByTestId('theme-toggle').click()
 })
 
+test('Text-KI-Einrichtung mobil: Anbieter, Aufgaben als beschriftete Formulare', async () => {
+  await page.goto('/einrichtung#ki-anbieter')
+  await expect(page.getByTestId('textai-mode')).toBeVisible()
+  await expect(page.getByTestId('provider-card').first()).toBeVisible()
+  await expectNoHorizontalOverflow(page)
+  await shot(page, 'mobil-08-ki-anbieter')
+
+  await page.getByTestId('setup-tab-ki-aufgaben').click()
+  await expect(page).toHaveURL(/#ki-aufgaben$/)
+  // Mobil keine Tabelle, sondern beschriftete Formulare: globaler Standard plus sechs Aufgaben
+  await expect(page.getByTestId('task-table')).toHaveCount(0)
+  for (const t of ['suggest_roles', 'chapter_notes', 'series_bible', 'outline', 'scenes', 'rewrite_scene']) {
+    await expect(page.locator(`section[data-testid="task-row"][data-task="${t}"]`)).toHaveCount(1)
+  }
+  await expect(page.locator('section[data-testid="task-row"][data-task="outline"]').getByLabel('Verbindung')).toBeVisible()
+  await expectNoHorizontalOverflow(page)
+
+  await page.getByTestId('setup-tab-ki-verbrauch').click()
+  await expect(page.getByTestId('usage-section')).toBeVisible()
+  await expectNoHorizontalOverflow(page)
+})
+
+test('Projekt-KI mobil: über die Werkzeuge erreichbar, Übertragungsvorschau ablehnen', async () => {
+  const api = new Api(page)
+  // Vorbereitung über die API (die Oberfläche dafür prüft der Desktop-Ablauf): externer Test-Anbieter
+  const ov = await api.get<{ profiles: Array<{ id: string; name: string }> }>('/api/textai')
+  for (const p of ov.profiles.filter((x) => x.name === 'OpenAI Mobil')) await api.del(`/api/textai/profiles/${p.id}`)
+  const prof = await api.post<{ id: string }>('/api/textai/profiles', { name: 'OpenAI Mobil', kind: 'openai', default_model: 'test-cloud-modell' })
+  await api.put(`/api/textai/profiles/${prof.id}/key-slot`, { slot: 'testcloud' })
+  await api.put('/api/textai/mode', { mode: 'hybrid' })
+  await api.put(`/api/projects/${projectId}/textai/policy`, { data_scope: 'excerpts' })
+  await api.put(`/api/projects/${projectId}/textai/tasks/suggest_roles`, { profile_id: prof.id })
+
+  try {
+    await page.goto(`/projekte/${projectId}/schritt/3`)
+    await page.getByTestId('open-tools').click()
+    const tools = page.getByTestId('tools-drawer')
+    await tools.getByTestId('open-project-ki').click()
+    await expect(page).toHaveURL(new RegExp(`/projekte/${projectId}/ki$`))
+    const task = page.locator('[data-testid="project-task"][data-task="suggest_roles"]')
+    await expect(task).toContainText('Extern · OpenAI Mobil · test-cloud-modell')
+    await expect(task).toContainText('Herkunft: Projekt')
+    await expectNoHorizontalOverflow(page)
+    await shot(page, 'mobil-09-projekt-ki')
+
+    await page.goto(`/projekte/${projectId}/schritt/3`)
+    await expect(page.locator('[data-testid="ai-target-line"][data-task="suggest_roles"]')).toContainText('Extern · OpenAI Mobil')
+    const jobs = async () =>
+      (await api.get<Array<{ kind: string }>>(`/api/jobs?project_id=${projectId}`)).filter((j) => j.kind === 'suggest_roles').length
+    const before = await jobs()
+    await page.getByTestId('suggest-roles').click()
+    const dlg = page.getByTestId('transfer-preview')
+    await expect(dlg).toBeVisible()
+    await expect(dlg.getByTestId('transfer-target').first()).toContainText('OpenAI Mobil')
+    await expect(dlg.getByTestId('consent-job')).toBeVisible()
+    await expectNoHorizontalOverflow(page)
+    await page.waitForTimeout(400) // Einblendung abwarten
+    await shot(page, 'mobil-10-vorschau')
+    await dlg.getByTestId('consent-cancel').click()
+    await expect(dlg).toBeHidden()
+    await page.waitForTimeout(500)
+    expect(await jobs()).toBe(before)
+  } finally {
+    await api.put(`/api/projects/${projectId}/textai/tasks/suggest_roles`, { reset: true })
+    await api.put(`/api/projects/${projectId}/textai/policy`, { data_scope: 'local_only' })
+    await api.put('/api/textai/mode', { mode: 'local' })
+    await api.del(`/api/textai/profiles/${prof.id}`)
+  }
+})
+
 test('Projekt samt abgeleiteter Stimmdateien löschen', async () => {
   const api = new Api(page)
   const before = await api.get<{ voices: Array<{ id: string }> }>(`/api/projects/${projectId}/voices`)

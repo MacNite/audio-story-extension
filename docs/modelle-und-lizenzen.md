@@ -2,8 +2,10 @@
 
 Hörwerk Studio lädt **keine** Modellgewichte beim Bauen der Images und keine während des Sitzungsstarts.
 Alle Modelle werden erst nach Bestätigung im Einrichtungsdialog in das Modellverzeichnis (`/models`,
-Ollama: eigenes Volume) geladen. Danach arbeitet die Anwendung offline. Die Images enthalten nur
-CPU-Pakete (kein CUDA).
+Ollama: eigenes Volume) geladen. Danach arbeitet die Anwendung im Modus „Nur lokal“ offline. Die Images
+enthalten nur CPU-Pakete (kein CUDA). Externe Text-KI-Anbieter sind optional und werden nur nach
+Einrichtung und Freigabe genutzt ([text-ki.md](text-ki.md)); für sie gelten deren Nutzungs- und
+Datenschutzbedingungen sowie die API-Abrechnung des jeweiligen Kontos.
 
 > Prüfen Sie vor einer Weitergabe oder kommerziellen Nutzung der erzeugten Audiodateien die Lizenzen
 > der jeweiligen Modelle und Stimmen selbst. Diese Übersicht ist keine Rechtsberatung.
@@ -20,7 +22,7 @@ CPU-Pakete (kein CUDA).
 | Stimmen aus Referenz (Klon) | Qwen3-TTS 12Hz 0.6B Base | huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base | Apache-2.0 | ~2,5 GB | ja |
 | Stimmen aus Beschreibung | Qwen3-TTS 12Hz 1.7B VoiceDesign | huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign | Apache-2.0 | ~4,5 GB | nein |
 | Schnelle deutsche Standardstimme | Piper `de_DE-thorsten-medium` (weitere wählbar) | huggingface.co/rhasspy/piper-voices | Stimme: siehe MODEL_CARD der Stimme (Thorsten: CC0) | ~65 MB | nein |
-| Text (Rollen, Bibel, Skript) | Ollama `qwen3:4b` (wählbar: 8b, 14b) | ollama.com Registry | Apache-2.0 | ~2,6 GB | ja (in Ollama) |
+| Text (Rollen, Bibel, Skript) | Ollama `qwen3:4b` (wählbar: 8b, 14b) | ollama.com Registry | Apache-2.0 | ~2,6 GB | nur im Modus „Nur lokal“ bzw. für lokal zugeordnete Aufgaben (in Ollama) |
 
 Größenangaben sind ungefähre Downloadgrößen. Der Einrichtungsdialog zeigt die tatsächlich belegte Größe.
 
@@ -44,7 +46,10 @@ Größenangaben sind ungefähre Downloadgrößen. Der Einrichtungsdialog zeigt d
 * **Piper:** sehr schnelle, kleine Stimmen für Entwürfe und Nebenrollen. Es wird nie still eine andere
   Engine verwendet: Die gewählte Engine steht an jeder Stimme, und fehlende Engines werden angezeigt.
 * **Ollama mit Qwen3:** strukturierte JSON-Ausgaben nach Schema, Validierung mit Pydantic und begrenzte
-  Wiederholungen bei ungültigen Antworten.
+  Wiederholungen bei ungültigen Antworten. Dieselben Schemata und Prüfungen gelten für externe
+  Text-KI-Anbieter (OpenAI Responses API, Anthropic Messages API, Google Gemini API,
+  OpenAI-kompatible Server); deren Modelle werden nicht heruntergeladen. Ollama-Cloud-Modelle sind
+  gesperrt.
 
 ## Software-Abhängigkeiten mit Lizenz-Hinweisen
 

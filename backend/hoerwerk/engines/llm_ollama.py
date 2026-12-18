@@ -1,7 +1,12 @@
-"""Text-KI über eine lokale Ollama-Instanz mit strukturierten Antworten (JSON-Schema).
+"""Ollama-Adapter (native API): Verbindungsprüfung, Modellliste, Kontextabfrage, Pull, JSON-Schema-Antworten.
 
-Cloud-Funktionen werden nicht genutzt. Antworten werden serverseitig mit Pydantic validiert;
-fehlerhafte Ausgaben werden gezielt mit der Fehlerbeschreibung erneut angefragt.
+``OllamaAdapter`` ist einer der fünf Text-KI-Adapter (siehe ``hoerwerk.textai``) und läuft über den
+Zielschutz. Ollama-Cloud-Modelle (``…-cloud``/``:cloud`` bzw. ``remote_host``) werden abgelehnt: Ein lokales
+Profil soll nie unbemerkt Daten ins Internet geben. Der interne Ollama-Container läuft zusätzlich mit
+``OLLAMA_NO_CLOUD=1``. Bei extern verwalteten Ollama-Instanzen kann Hörwerk diese Einstellung nicht prüfen –
+nur Modellnamen und gemeldete Fernziele.
+
+``OllamaClient`` bleibt als schlanke Kompatibilitätsschicht für Werkzeuge und Tests erhalten.
 """
 
 from __future__ import annotations
@@ -231,3 +236,164 @@ def _messages_tokens(messages: list[dict[str, str]]) -> int:
 
 def estimate_tokens(text: str) -> int:
     return max(1, int(len(text) / 3.2))
+
+
+# ---------------------------------------------------------------------------
+# Adapter für die Text-KI-Schicht
+# ---------------------------------------------------------------------------
+from ..textai.adapters.base import Adapter, Inspect  # noqa: E402
+from ..textai.errors import ProviderError  # noqa: E402
+from ..textai.schema import for_ollama  # noqa: E402
+from ..textai.types import (  # noqa: E402
+    CheckResult,
+    GenRequest,
+    GenResult,
+    ModelInfo,
+    ProviderCapabilities,
+    Usage,
+)
+
+
+def is_cloud_model_name(name: str) -> bool:
+    n = (name or "").lower()
+    return n.endswith("-cloud") or n.endswith(":cloud") or ":cloud-" in n or "-cloud:" in n
+
+
+class OllamaAdapter(Adapter):
+    kind = "ollama"
+    caps = ProviderCapabilities(
+        model_list=True,
+        structured_output=True,
+        json_mode=True,
+        temperature=True,
+        seed=True,
+        context_window_param=True,
+        model_download=True,
+        usage_reported=True,
+        notes=("Cloud-Modelle von Ollama sind gesperrt.",),
+    )
+
+    def _reject_cloud(self, model: str) -> None:
+        if is_cloud_model_name(model):
+            raise ProviderError(
+                "not_allowed",
+                "Ollama-Cloud-Modelle sind gesperrt – Hörwerk nutzt Ollama nur lokal.",
+                "Ein lokal installiertes Modell wählen.",
+                status_code=400,
+            )
+
+    def check(self) -> CheckResult:
+        try:
+            with self.client(timeout=5) as c:
+                version = self.json_body(self.send(c, c.build_request("GET", "/api/version"))).get("version")
+            models = self.list_models()
+        except ProviderError as exc:
+            return CheckResult(False, exc.message, exc.hint, error_kind=exc.kind)
+        return CheckResult(
+            True,
+            f"Ollama {version or ''} erreichbar.".replace("  ", " "),
+            None if models else "Noch kein Modell installiert – „Modell herunterladen“ nutzen.",
+            version=str(version) if version else None,
+            models_available=bool(models),
+        )
+
+    def list_models(self) -> list[ModelInfo]:
+        with self.client(timeout=10) as c:
+            body = self.json_body(self.send(c, c.build_request("GET", "/api/tags")))
+        out = []
+        for m in body.get("models") or []:
+            name = str(m.get("name") or m.get("model") or "")
+            if not name:
+                continue
+            remote = bool(m.get("remote_host") or m.get("remote_model")) or is_cloud_model_name(name)
+            out.append(ModelInfo(id=name, label=name, remote=remote, installed=not remote))
+        return out
+
+    def model_info(self, model: str) -> ModelInfo | None:
+        self._reject_cloud(model)
+        try:
+            with self.client(timeout=10) as c:
+                body = self.json_body(
+                    self.send(c, c.build_request("POST", "/api/show", json={"model": model}))
+                )
+        except ProviderError as exc:
+            if exc.kind == "model_missing":
+                return None
+            raise
+        info = body.get("model_info") or {}
+        ctx = next((int(v) for k, v in info.items() if str(k).endswith(".context_length")), None)
+        caps = body.get("capabilities")
+        return ModelInfo(
+            id=model,
+            label=model,
+            context_tokens=ctx,
+            structured_output=None if caps is None else "completion" in caps,
+            remote=bool(body.get("remote_host") or body.get("remote_model")),
+            installed=True,
+        )
+
+    def generate(self, req: GenRequest, model: str, *, inspect: Inspect | None = None) -> GenResult:
+        self._reject_cloud(model)
+        s = get_settings()
+        opts: dict[str, Any] = {}
+        if req.temperature is not None:
+            opts["temperature"] = req.temperature
+        if req.num_ctx:
+            opts["num_ctx"] = req.num_ctx
+        if req.seed is not None:
+            opts["seed"] = req.seed
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": req.system},
+                *({"role": m.role, "content": m.content} for m in req.messages),
+            ],
+            "stream": False,
+            "format": for_ollama(req.schema),
+            "think": False,
+            "keep_alive": s.llm_keep_alive,
+            "options": opts,
+        }
+        with self.client(timeout=self.conn.timeout) as c:
+            resp = self.send(
+                c, c.build_request("POST", "/api/chat", json=payload), inspect=inspect, generation=True
+            )
+        body = self.json_body(resp)
+        content = str((body.get("message") or {}).get("content") or "")
+        done = body.get("done_reason")
+        usage = Usage(
+            input_tokens=body.get("prompt_eval_count"),
+            output_tokens=body.get("eval_count"),
+            reported=body.get("eval_count") is not None,
+        )
+        return GenResult(content, usage, "length" if done == "length" else "stop", model, "schema")
+
+    def pull(self, model: str, progress: Callable[[float, str], None] | None = None) -> None:
+        self._reject_cloud(model)
+        try:
+            with (
+                self.client(timeout=None) as c,
+                c.stream("POST", "/api/pull", json={"model": model, "stream": True}) as r,
+            ):
+                if r.status_code >= 400:
+                    raise ProviderError(
+                        "model_missing",
+                        f"Ollama konnte {model} nicht laden (HTTP {r.status_code}).",
+                        "Modellnamen prüfen.",
+                    )
+                for line in r.iter_lines():
+                    if not line:
+                        continue
+                    d = json.loads(line)
+                    if d.get("error"):
+                        raise ProviderError(
+                            "model_missing",
+                            "Ollama meldet einen Fehler beim Laden des Modells.",
+                            "Modellnamen und Speicherplatz prüfen.",
+                        )
+                    if progress and d.get("total"):
+                        progress(d.get("completed", 0) / d["total"], str(d.get("status", ""))[:80])
+                    elif progress:
+                        progress(0.0, str(d.get("status", ""))[:80])
+        except httpx.HTTPError as exc:
+            raise ProviderError("connection", "Ollama ist nicht erreichbar.", "Dienst prüfen.") from exc

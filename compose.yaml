@@ -5,6 +5,12 @@
 #
 # Ollama intern:  COMPOSE_PROFILES=ollama-intern und HOERWERK_OLLAMA_URL=http://ollama:11434 (Standard)
 # Ollama extern:  COMPOSE_PROFILES leer lassen und HOERWERK_OLLAMA_URL=http://<host>:11434 setzen
+# Ohne Ollama:    COMPOSE_PROFILES leer lassen und HOERWERK_OLLAMA_URL= (leer) – Text-KI dann nur über
+#                 externe Anbieter (Einrichtung → KI-Anbieter) oder gar nicht (manueller Skriptimport).
+#
+# Text-KI-Schlüssel (optional): Dateien in ./secrets/textai/ (Rechte 0400, Eigentümer 568), eingebunden
+# NUR in api und worker unter /run/secrets/hoerwerk (schreibgeschützt). Siehe docs/text-ki.md.
+# Der Standard „Nur lokal“ braucht keine zusätzlichen Geheimnisse.
 #
 # Nach außen ist nur die Weboberfläche erreichbar (Standard: 127.0.0.1:8080).
 # Datenbank, Redis/Valkey, API und Ollama haben KEINE veröffentlichten Ports.
@@ -16,7 +22,8 @@ x-hoerwerk-env: &hoerwerk-env
   HOERWERK_SECRET_KEY: ${HOERWERK_SECRET_KEY:?HOERWERK_SECRET_KEY in .env setzen (scripts/init-env.sh)}
   HOERWERK_DATABASE_URL: postgresql+psycopg://hoerwerk:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD in .env setzen}@postgres:5432/hoerwerk
   HOERWERK_REDIS_URL: redis://redis:6379/0
-  HOERWERK_OLLAMA_URL: ${HOERWERK_OLLAMA_URL:-http://ollama:11434}
+  # Leer = kein Ollama-Dienst (Betrieb ohne Ollama)
+  HOERWERK_OLLAMA_URL: ${HOERWERK_OLLAMA_URL-http://ollama:11434}
   HOERWERK_LLM_MODEL: ${HOERWERK_LLM_MODEL:-qwen3:4b}
   HOERWERK_CPU_THREADS: ${HOERWERK_CPU_THREADS:-4}
   HOERWERK_MAX_HEAVY_JOBS: "1"
@@ -31,6 +38,20 @@ x-hoerwerk-env: &hoerwerk-env
   HOME: /tmp
   NUMBA_CACHE_DIR: /tmp/numba
   MPLCONFIGDIR: /tmp/matplotlib
+
+# Nur für api und worker: Text-KI-Freigabeliste und Schlüsseldateien. Absichtlich NICHT im gemeinsamen
+# Block oben, damit Schlüssel nie an ASR, TTS, Datenbank oder Web gehen.
+x-textai-env: &textai-env
+  # Eigene Server als genaue host:port=lokal|extern, kommagetrennt (Ollama-Adresse oben ist automatisch lokal)
+  HOERWERK_TEXTAI_ALLOWED_TARGETS: ${HOERWERK_TEXTAI_ALLOWED_TARGETS:-}
+  HOERWERK_TEXTAI_SECRETS_DIR: /run/secrets/hoerwerk
+  HOERWERK_TEXTAI_MASTER_KEY_FILE: /run/secrets/hoerwerk/hoerwerk_textai_master_key
+  HOERWERK_TEXTAI_MASTER_KEY_PREVIOUS_FILE: /run/secrets/hoerwerk/hoerwerk_textai_master_key_previous
+
+x-textai-volumes: &textai-volumes
+  - hoerwerk-data:/data
+  - hoerwerk-models:/models
+  - ${HOERWERK_TEXTAI_SECRETS_HOST_DIR:-./secrets/textai}:/run/secrets/hoerwerk:ro
 
 x-hardening: &hardening
   read_only: true
@@ -103,30 +124,30 @@ services:
     <<: *hardening
     user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
     environment:
-      <<: *hoerwerk-env
+      <<: [*hoerwerk-env, *textai-env]
       HOERWERK_ROLE: api
       HOERWERK_ADMIN_USER: ${HOERWERK_ADMIN_USER:-admin}
       HOERWERK_ADMIN_PASSWORD: ${HOERWERK_ADMIN_PASSWORD:?HOERWERK_ADMIN_PASSWORD in .env setzen}
       HOERWERK_COOKIE_SECURE: ${HOERWERK_COOKIE_SECURE:-false}
       HOERWERK_TRUSTED_ORIGINS: ${HOERWERK_TRUSTED_ORIGINS:-}
       HOERWERK_FORWARDED_ALLOW_IPS: "*"
-    volumes: *backend-volumes
+    volumes: *textai-volumes
     depends_on: *backend-depends
     networks: [internal, egress]
     deploy:
       resources:
         limits: {cpus: "2", memory: 1g}
 
-  # Leichte Aufträge (Analyse, Ollama-Aufrufe) – gleiches Image wie die API
+  # Leichte Aufträge (Analyse, Text-KI-Aufrufe) – gleiches Image wie die API
   worker:
     image: ${HOERWERK_REGISTRY:-hoerwerk}/audio-story-extension-api:${HOERWERK_TAG:-local}
     <<: *hardening
     user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
     command: ["python", "-m", "hoerwerk", "worker"]
     environment:
-      <<: *hoerwerk-env
+      <<: [*hoerwerk-env, *textai-env]
       HOERWERK_ROLE: worker
-    volumes: *backend-volumes
+    volumes: *textai-volumes
     depends_on:
       <<: *backend-depends
       api:
@@ -238,7 +259,7 @@ services:
       OLLAMA_NUM_PARALLEL: "1"
       OLLAMA_MAX_LOADED_MODELS: "1"
       OLLAMA_KEEP_ALIVE: ${HOERWERK_LLM_KEEP_ALIVE:-10m}
-      # Keine Cloud-Modelle/-Funktionen: Texte bleiben auf dem eigenen Server
+      # Keine Ollama-Cloud-Modelle/-Funktionen: diese Instanz verarbeitet nur lokal
       OLLAMA_NO_CLOUD: "1"
     volumes:
       - hoerwerk-ollama:/ollama
@@ -260,7 +281,9 @@ networks:
   # Datenbank und Redis hängen nur hier: kein Internet, keine Ports
   internal:
     internal: true
-  # Ausgehend für Modell-Downloads, externe Ollama-Instanz und den veröffentlichten Web-Port
+  # Ausgehend für Modell-Downloads, externe Ollama-Instanz, externe Text-KI-Anbieter (nur api/worker)
+  # und den veröffentlichten Web-Port. Nach dem Modelldownload lässt sich „Nur lokal“ zusätzlich per
+  # Netzwerk absichern: deploy/compose.offline.yaml (siehe docs/text-ki.md).
   edge: {}
   egress: {}
 

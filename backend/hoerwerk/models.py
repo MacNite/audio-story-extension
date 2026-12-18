@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, ClassVar
 
 from sqlalchemy import (
@@ -15,6 +16,8 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -352,6 +355,10 @@ class SeriesBible(Base):
     edited: Mapped[bool] = mapped_column(Boolean, default=False)
     input_fingerprint: Mapped[str] = mapped_column(String(64), default="")
     updated_at: Mapped[datetime] = _ts()
+    # Herkunft: {"locality": "local"|"external"|"manual", "legacy": bool, "tasks": {...}}
+    provenance: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    # Spätes Ergebnis bei Konflikt (Bibel wurde inzwischen bearbeitet) – zur Prüfung, nicht übernommen
+    candidate: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
 
 
 class ChapterNote(Base):
@@ -365,6 +372,9 @@ class ChapterNote(Base):
     chapter_idx: Mapped[int] = mapped_column(Integer)
     fingerprint: Mapped[str] = mapped_column(String(64))
     content: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    # Cache-Schlüssel: Projekt, Eingabe, Profil/Ziel, Modell, Parameter, Prompt- und Schemaversion
+    cache_key: Mapped[str | None] = mapped_column(String(64))
+    provenance: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
 
 
 class ScriptVersion(Base):
@@ -536,8 +546,184 @@ class Job(Base):
     progress: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     error: Mapped[str | None] = mapped_column(Text)
     error_hint: Mapped[str | None] = mapped_column(Text)
+    # Maschinenlesbare Fehlerart (z. B. Text-KI: auth, model_missing) für gezielte Abhilfe in der UI
+    error_code: Mapped[str | None] = mapped_column(String(40))
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = _ts()
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+# ---------------------------------------------------------------------------
+# Text-KI-Anbieter, Aufgabenzuordnung, Freigaben, Verbrauch
+# ---------------------------------------------------------------------------
+class TextAIProfile(Base):
+    """Gespeicherte Verbindung zu einem Text-KI-Anbieter. Schlüssel liegen nie hier im Klartext."""
+
+    __tablename__ = "textai_profiles"
+    id: Mapped[str] = _id()
+    name: Mapped[str] = mapped_column(String(80))
+    kind: Mapped[str] = mapped_column(String(20))  # ollama|openai|anthropic|gemini|openai_compat
+    base_url: Mapped[str | None] = mapped_column(String(300))
+    default_model: Mapped[str] = mapped_column(String(200), default="")
+    context_tokens: Mapped[int] = mapped_column(Integer, default=8192)
+    options: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Steigt bei jeder funktionalen Änderung (Ziel, Optionen, Schlüssel, Aktivierung)
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    key_source: Mapped[str] = mapped_column(String(10), default="none")  # none|slot|stored
+    secret_slot: Mapped[str | None] = mapped_column(String(40))
+    last_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_check_ok: Mapped[bool | None] = mapped_column(Boolean)
+    last_check_message: Mapped[str | None] = mapped_column(String(300))
+    # Altbestand aus der Ollama-Einstellung: eindeutige Kennung gegen doppelte Übernahme
+    legacy_key: Mapped[str | None] = mapped_column(String(40), unique=True)
+    # Altziel außerhalb der Freigabeliste: erst nach manueller Bestätigung nutzbar
+    target_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+
+
+class TextAISecret(Base):
+    """Verschlüsselter Schlüssel (Fernet, Master-Schlüssel-ID), gebunden an Profil und Ziel."""
+
+    __tablename__ = "textai_secrets"
+    profile_id: Mapped[str] = mapped_column(
+        ForeignKey("textai_profiles.id", ondelete="CASCADE"), primary_key=True
+    )
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+    key_id: Mapped[str] = mapped_column(String(20))
+    target_fp: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = _ts()
+
+
+class TextAITaskSetting(Base):
+    """Zuordnung je Aufgabe: global (scope_key="global") oder je Projekt (scope_key=project_id).
+    Leere Felder = vererbt."""
+
+    __tablename__ = "textai_task_settings"
+    __table_args__ = (UniqueConstraint("scope_key", "task"),)
+    id: Mapped[str] = _id()
+    scope_key: Mapped[str] = mapped_column(String(32))
+    project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    task: Mapped[str] = mapped_column(String(30))  # Aufgaben-ID oder "_default"
+    profile_id: Mapped[str | None] = mapped_column(ForeignKey("textai_profiles.id", ondelete="SET NULL"))
+    model: Mapped[str | None] = mapped_column(String(200))
+    fallback_enabled: Mapped[bool | None] = mapped_column(Boolean)
+    fallback_profile_id: Mapped[str | None] = mapped_column(
+        ForeignKey("textai_profiles.id", ondelete="SET NULL")
+    )
+    fallback_model: Mapped[str | None] = mapped_column(String(200))
+    updated_at: Mapped[datetime] = _ts()
+
+
+class TextAIProjectPolicy(Base):
+    __tablename__ = "textai_project_policies"
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    data_scope: Mapped[str] = mapped_column(String(20), default="local_only")  # local_only|summaries|excerpts
+    budget_limit: Mapped[Decimal | None] = mapped_column(Numeric(14, 4))
+    budget_currency: Mapped[str | None] = mapped_column(String(3))
+    updated_at: Mapped[datetime] = _ts()
+
+
+class TextAIPlan(Base):
+    """Serverseitig berechneter Auftragsplan, an den eine Freigabe gebunden wird."""
+
+    __tablename__ = "textai_plans"
+    id: Mapped[str] = _id()
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    job_kind: Mapped[str] = mapped_column(String(40))
+    params: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    plan: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    plan_hash: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = _ts()
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_job_id: Mapped[str | None] = mapped_column(String(32))
+
+
+class TextAIConsent(Base):
+    """Freigabe einer externen Übertragung: für einen Auftrag (scope=job) oder eine Aufgabe im Projekt
+    (scope=task). Gebunden an Profilrevision, Ziel, Modell, Datenarten und Quellenstand."""
+
+    __tablename__ = "textai_consents"
+    __table_args__ = (Index("ix_textai_consents_lookup", "project_id", "task"),)
+    id: Mapped[str] = _id()
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    task: Mapped[str] = mapped_column(String(30))
+    scope: Mapped[str] = mapped_column(String(10))  # job|task
+    profile_id: Mapped[str] = mapped_column(String(32))
+    profile_revision: Mapped[int] = mapped_column(Integer)
+    target_fp: Mapped[str] = mapped_column(String(64))
+    model: Mapped[str] = mapped_column(String(200))
+    data_categories: Mapped[list[Any]] = mapped_column(JSONType, default=list)
+    source_fp: Mapped[str] = mapped_column(String(64))
+    plan_id: Mapped[str | None] = mapped_column(String(32))
+    job_id: Mapped[str | None] = mapped_column(String(32))
+    created_at: Mapped[datetime] = _ts()
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class TextAIReleaseText(Base):
+    """Bearbeitete Freigabefassung (z. B. der Serienbibel) für externe Verarbeitung. Das lokale Original
+    bleibt unverändert."""
+
+    __tablename__ = "textai_release_texts"
+    __table_args__ = (UniqueConstraint("project_id", "kind"),)
+    id: Mapped[str] = _id()
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(String(20))  # bible
+    content: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    basis_version: Mapped[int] = mapped_column(Integer, default=0)
+    reviewed_at: Mapped[datetime] = _ts()
+
+
+class TextAIUsage(Base):
+    """Verbrauchsbuch je Einzelanfrage (stabile Versuchs-ID): Reservierung vor dem Senden, dann Abrechnung."""
+
+    __tablename__ = "textai_usage"
+    __table_args__ = (Index("ix_textai_usage_project", "project_id", "status"),)
+    id: Mapped[str] = _id()
+    attempt_key: Mapped[str] = mapped_column(String(120), unique=True)
+    project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    job_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    task: Mapped[str] = mapped_column(String(30))
+    profile_id: Mapped[str | None] = mapped_column(String(32))
+    profile_name: Mapped[str] = mapped_column(String(80), default="")
+    provider_kind: Mapped[str] = mapped_column(String(20), default="")
+    model: Mapped[str] = mapped_column(String(200), default="")
+    locality: Mapped[str] = mapped_column(String(10), default="local")
+    # reserved|settled|unclear|failed|released
+    status: Mapped[str] = mapped_column(String(12), default="reserved")
+    currency: Mapped[str | None] = mapped_column(String(3))
+    reserved_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 6))
+    cost_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 6))
+    cost_basis: Mapped[str] = mapped_column(String(12), default="unbekannt")  # gemeldet|geschaetzt|unbekannt
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    cached_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    est_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    max_output_tokens: Mapped[int | None] = mapped_column(Integer)
+    price_id: Mapped[str | None] = mapped_column(String(32))
+    result_text: Mapped[str | None] = mapped_column(Text)
+    note: Mapped[str | None] = mapped_column(String(200))
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+
+
+class TextAIPrice(Base):
+    """Manuell gepflegte Preise je Million Tokens (versioniert, mit Quelle und Stand)."""
+
+    __tablename__ = "textai_prices"
+    id: Mapped[str] = _id()
+    provider_kind: Mapped[str] = mapped_column(String(20))
+    model: Mapped[str] = mapped_column(String(200))
+    currency: Mapped[str] = mapped_column(String(3))
+    input_per_mtok: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    output_per_mtok: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    cached_input_per_mtok: Mapped[Decimal | None] = mapped_column(Numeric(14, 6))
+    source: Mapped[str] = mapped_column(String(300))
+    as_of: Mapped[str] = mapped_column(String(10))  # JJJJ-MM-TT
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = _ts()

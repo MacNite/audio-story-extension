@@ -4,6 +4,15 @@ Gesichert werden müssen **Datenbank** und **Mediendaten** (`/data`: Originale, 
 Hörproben, Stimmversionen, Renderings, Exporte). Modelle und der Ollama-Cache lassen sich jederzeit neu
 laden und müssen nicht gesichert werden.
 
+**Text-KI-Schlüssel gesondert:** Die Datenbank enthält im Browser eingegebene API-Schlüssel nur
+verschlüsselt. Der **Master-Schlüssel** (`hoerwerk_textai_master_key`) und die Secret-Dateien
+(`hoerwerk_textai_key_<name>`) liegen im Secrets-Verzeichnis (TrueNAS: `hoerwerk/secrets`, Compose:
+`secrets/textai/`) und werden von `backup.sh` **absichtlich nicht** gesichert. Sichern Sie sie getrennt
+(z. B. Passwortmanager oder verschlüsselter Offline-Datenträger), nie zusammen mit dem Datenbank-Dump
+am selben ungeschützten Ort. Ohne Master-Schlüssel bleiben gespeicherte API-Schlüssel nach einer
+Wiederherstellung gesperrt; lokale Funktionen laufen weiter, die Schlüssel lassen sich neu eingeben.
+Rotation: [text-ki.md](text-ki.md#master-schlüssel-sichern-und-rotieren).
+
 Sicherungen enthalten Hörbücher, Transkripte und Stimmdaten. Legen Sie sie nur an sicheren Orten ab,
 verschlüsselt, wenn sie den Server verlassen.
 
@@ -11,6 +20,8 @@ verschlüsselt, wenn sie den Server verlassen.
 
 1. *Data Protection → Periodic Snapshot Tasks → Add*: Dataset `hoerwerk`, **Recursive**, z. B. täglich,
    Aufbewahrung 2 Wochen. `hoerwerk/models` und `hoerwerk/ollama` können ausgenommen werden.
+   `hoerwerk/secrets` (falls als eigenes Dataset angelegt) nur dorthin replizieren, wo der Zugriff
+   genauso geschützt ist.
 2. Für eine garantiert konsistente Datenbank zusätzlich vor dem Snapshot einen Dump anlegen (Variante B)
    oder Snapshots zu Zeiten ohne laufende Aufträge planen.
 3. Wiederherstellen: App stoppen, Snapshot des Datasets zurückrollen (*Datasets → Snapshots → Rollback*),

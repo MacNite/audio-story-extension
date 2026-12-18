@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import tarfile
 import time
@@ -18,7 +19,6 @@ from ..config import get_settings
 from ..db import session_scope
 from ..engines import get_asr, get_diarizer, get_tts
 from ..engines.catalog import EMBEDDING, SEGMENTATION, piper_voice_url, tts_specs, whisper_spec
-from ..engines.llm_ollama import OllamaClient
 from ..errors import Conflict, UserFacingError
 from ..jobs import JobContext, handler
 from ..models import (
@@ -52,7 +52,11 @@ from ..services import speakers as spk
 from ..services import transcript as tr
 from ..services import voices as voice_svc
 from ..services import writing
-from ..services.purpose import allowed_source_ids, require_source, source_allows
+from ..services.purpose import require_source, source_allows
+from ..textai import inputs as ti_inputs
+from ..textai import plan as ti_plan
+from ..textai import store as ti_store
+from ..textai.runtime import TaskRun
 
 log = logging.getLogger(__name__)
 
@@ -354,69 +358,60 @@ def cluster_local_speakers(local: list[dict[str, Any]], threshold: float) -> lis
     return clusters
 
 
+def _target_label(run: TaskRun) -> str:
+    sel = run.sel
+    loc = "Extern" if sel.get("locality") == "external" else "Lokal"
+    return f"{loc} · {sel.get('profile_name')} · {sel.get('model')}"
+
+
+def _task_run(ctx: JobContext, task: str) -> TaskRun:
+    assert ctx.project_id
+    return TaskRun(
+        task,
+        project_id=ctx.project_id,
+        job_id=ctx.job_id,
+        params=ctx.params,
+        check=ctx.check,
+        on_switch=lambda msg: ctx.progress(message=msg, force=True),
+    )
+
+
 @handler("suggest_roles")
 def suggest_roles(ctx: JobContext) -> dict[str, Any]:
     project_id = ctx.project_id
     assert project_id
+    run = _task_run(ctx, "suggest_roles")
     ctx.progress(step="Kontext sammeln", done=0, total=2, force=True)
     with session_scope() as db:
-        speakers = db.scalars(
-            select(Speaker).where(Speaker.project_id == project_id, Speaker.merged_into_id.is_(None))
-        ).all()
-        if not speakers:
-            raise UserFacingError(
-                "Es wurden noch keine Sprecher erkannt.", "Starte zuerst „Sprecher erkennen“."
-            )
-        payload = []
-        label_map = {}
-        # Nur Inhalte aus Textquellen mit bestätigten Rechten gelangen in die Ollama-Anfrage
-        text_ids = allowed_source_ids(db, project_id, "text")
-        for sp in speakers:
-            label = f"{sp.label}-{sp.id[:4]}"
-            segs = db.scalars(
-                select(Segment).where(Segment.speaker_id == sp.id, Segment.source_id.in_(text_ids or {""}))
-            ).all()
-            segs = sorted(segs, key=lambda x: -len(x.text))[:8]
-            if not segs:
-                continue
-            label_map[label] = sp.id
-            samples = []
-            for seg in segs:
-                prev = db.scalar(
-                    select(Segment)
-                    .where(
-                        Segment.source_id == seg.source_id,
-                        Segment.chapter_idx == seg.chapter_idx,
-                        Segment.position < seg.position,
-                    )
-                    .order_by(Segment.position.desc())
-                )
-                samples.append(
-                    {
-                        "segment_id": seg.id,
-                        "text": seg.text,
-                        "context": prev.text if prev and prev.speaker_id != sp.id else "",
-                    }
-                )
-            payload.append({"label": label, "name": sp.name, "samples": samples})
-        if not payload:
-            raise UserFacingError(
-                "Keine Textquelle mit erkannten Sprechern vorhanden.",
-                "Markiere in Schritt 1 mindestens eine Quelle als Textquelle (mit bestätigten Rechten).",
-            )
-    ctx.progress(step="Ollama schlägt Rollennamen vor", done=1, total=2, force=True)
-    result = writing.suggest_roles(OllamaClient(), payload)
+        # Nur Inhalte aus Textquellen mit bestätigten Rechten; extern nur aus freigegebenen Transkripten
+        ri = ti_inputs.roles_input(db, project_id, external=run.sel.get("locality") == "external")
+        if run.sel.get("locality") != "external":
+            names = {
+                sp.id: sp.name for sp in db.scalars(select(Speaker).where(Speaker.project_id == project_id))
+            }
+            for item in ri.payload:
+                item["name"] = names.get(ri.label_map[item["label"]], item["name"])
+    ctx.progress(step=f"Rollennamen vorschlagen ({_target_label(run)})", done=1, total=2, force=True)
+    result = run.call(lambda c: writing.suggest_roles(c, ri.payload))
+    used = run.summary()["used"] or {}
     created = 0
     with session_scope() as db:
         roles = {r.name.lower(): r for r in db.scalars(select(Role).where(Role.project_id == project_id))}
         count = len(roles)
         for sug in result.roles:
-            if sug.speaker_label not in label_map:
+            if sug.speaker_label not in ri.label_map:
                 continue
-            sid = label_map[sug.speaker_label]
+            sid = ri.label_map[sug.speaker_label]
             name = spk.clean_name(sug.name)
             role = roles.get(name.lower())
-            ev = [e.model_dump() for e in sug.evidence]
+            ev = [
+                {
+                    "segment_id": ri.seg_map.get(e.segment_id, e.segment_id),
+                    "quote": e.quote,
+                    "via": used.get("locality", "local"),
+                }
+                for e in sug.evidence
+            ]
             if role is None:
                 role = Role(
                     project_id=project_id,
@@ -439,93 +434,111 @@ def suggest_roles(ctx: JobContext) -> dict[str, Any]:
                 if not role.confirmed:
                     role.evidence = [*(role.evidence or []), *ev][:8]
         events.project_event(project_id, "roles")
-    return {"suggestions": len(result.roles), "created": created}
+    return {"suggestions": len(result.roles), "created": created, "textai": [run.summary()]}
 
 
 # ---------------------------------------------------------------------------
 # Schritt 5: Serienbibel, Handlungsplan, Szenen
 # ---------------------------------------------------------------------------
 def bible_input(db: Any, project_id: str) -> tuple[list[dict[str, Any]], str]:
-    sources = db.scalars(
-        select(Source)
-        .where(
-            Source.project_id == project_id,
-            Source.use_text.is_(True),
-            Source.transcript_status == "approved",
-            Source.rights_confirmed_at.is_not(None),
+    bi = ti_inputs.bible_input(db, project_id)
+    return bi.items, bi.fingerprint
+
+
+def _note_keys(run: TaskRun, project_id: str, text: str) -> list[str]:
+    sel = run.sel
+    keys = [
+        ti_plan.chapter_cache_key(
+            project_id,
+            text,
+            profile_id=sel["profile_id"],
+            target_fp=sel.get("target_fp"),
+            model=sel["model"],
+            context_tokens=int(sel.get("context_tokens") or 8192),
         )
-        .order_by(Source.sort_order)
-    ).all()
-    items = []
-    for src in sources:
-        titles = {
-            c.idx: c.title for c in db.scalars(select(SourceChapter).where(SourceChapter.source_id == src.id))
-        }
-        segs = db.scalars(
-            select(Segment).where(Segment.source_id == src.id).order_by(Segment.chapter_idx, Segment.position)
-        ).all()
-        by: dict[int, list[str]] = defaultdict(list)
-        for sg in segs:
-            by[sg.chapter_idx].append(sg.text)
-        for idx, texts in sorted(by.items()):
-            items.append(
-                {
-                    "source_id": src.id,
-                    "source": src.display_name,
-                    "chapter_idx": idx,
-                    "title": titles.get(idx, f"Kapitel {idx + 1}"),
-                    "text": " ".join(texts),
-                }
-            )
-    fp = writing.fingerprint([(s.id, s.transcript_rev) for s in sources])
-    return items, fp
+    ]
+    fb = sel.get("fallback")
+    if fb:
+        keys.append(_fallback_key(project_id, text, fb))
+    return keys
+
+
+def _fallback_key(project_id: str, text: str, fb: dict[str, Any]) -> str:
+    with session_scope() as db:
+        from ..models import TextAIProfile
+
+        p = db.get(TextAIProfile, fb["profile_id"])
+        ctx_tokens = int(p.context_tokens) if p else 8192
+        tgt = ti_store.profile_target(p) if p else None
+        target_fp = tgt[1] if tgt else None
+    return ti_plan.chapter_cache_key(
+        project_id,
+        text,
+        profile_id=fb["profile_id"],
+        target_fp=target_fp,
+        model=fb["model"],
+        context_tokens=ctx_tokens,
+    )
+
+
+def _notes_unit(it: dict[str, Any], c: writing.TextClient) -> writing.ChapterNotes:
+    return writing.chapter_notes(c, it["title"], it["text"], it["ref"])
+
+
+def _scene_unit(args: dict[str, Any], c: writing.TextClient) -> writing.Scene:
+    return writing.write_scene(c, **args)
 
 
 @handler("bible")
 def bible(ctx: JobContext) -> dict[str, Any]:
     project_id = ctx.project_id
     assert project_id
+    run_notes = _task_run(ctx, "chapter_notes")
+    run_merge = _task_run(ctx, "series_bible")
     with session_scope() as db:
-        items, fp = bible_input(db, project_id)
+        bi = ti_inputs.bible_input(db, project_id)
         existing = db.scalar(select(SeriesBible).where(SeriesBible.project_id == project_id))
         if existing and existing.edited and not ctx.params.get("force"):
             raise UserFacingError(
                 "Die Serienbibel wurde manuell bearbeitet.",
                 "Bestätige das Überschreiben ausdrücklich, um sie neu zu erzeugen.",
             )
-    if not items:
+        start_version = existing.version if existing else 0
+    if not bi.items:
         raise UserFacingError(
             "Keine freigegebenen Transkripte von Textquellen.",
             "Gib in Schritt 2 die Transkripte frei und markiere sie als Textquelle.",
         )
-    client = OllamaClient()
-    client.num_ctx = client.context_length()
     notes: list[tuple[str, writing.ChapterNotes]] = []
-    total = len(items) + 1
-    for i, it in enumerate(items):
+    reused = 0
+    total = len(bi.items) + 1
+    legacy_model = run_notes.sel["model"] if run_notes.sel.get("legacy") else None
+    for i, it in enumerate(bi.items):
         ctx.check()
         ctx.progress(
-            step="Kapitel analysieren",
+            step=f"Kapitel analysieren ({_target_label(run_notes)})",
             chapter=f"{it['source']} – {it['title']}",
             done=i,
             total=total,
             force=True,
         )
-        cfp = writing.fingerprint([it["text"], client.model])
+        keys = _note_keys(run_notes, project_id, it["text"])
         with session_scope() as db:
-            cached = db.scalar(
-                select(ChapterNote).where(
-                    ChapterNote.source_id == it["source_id"], ChapterNote.chapter_idx == it["chapter_idx"]
-                )
-            )
-            if cached and cached.fingerprint == cfp:
+            cached = ti_plan.cached_note(db, it, keys, legacy_model)
+            if cached is not None:
                 notes.append(
-                    (f"{it['source']} / {it['title']}", writing.ChapterNotes.model_validate(cached.content))
+                    (
+                        it["ref"],
+                        writing.ChapterNotes.model_validate(
+                            ti_inputs.neutral_notes(cached.content, it["ref"])
+                        ),
+                    )
                 )
+                reused += 1
                 continue
-        ref = f"{it['source']} / {it['title']}"
-        n = writing.chapter_notes(client, it["title"], it["text"], ref)
-        notes.append((ref, n))
+        n = run_notes.call(functools.partial(_notes_unit, it))
+        used = run_notes.summary()["used"] or {}
+        key = keys[1] if run_notes.active == "fallback" and len(keys) > 1 else keys[0]
         with session_scope() as db:
             row = db.scalar(
                 select(ChapterNote).where(
@@ -537,26 +550,57 @@ def bible(ctx: JobContext) -> dict[str, Any]:
                     project_id=project_id,
                     source_id=it["source_id"],
                     chapter_idx=it["chapter_idx"],
-                    fingerprint=cfp,
+                    fingerprint="",
                     content={},
                 )
                 db.add(row)
-            row.fingerprint, row.content = cfp, n.model_dump()
+            row.fingerprint = writing.fingerprint([it["text"], used.get("model", "")])
+            row.cache_key, row.content = key, n.model_dump()
+            row.provenance = {"task": "chapter_notes", **used}
+        notes.append(
+            (
+                it["ref"],
+                writing.ChapterNotes.model_validate(ti_inputs.neutral_notes(n.model_dump(), it["ref"])),
+            )
+        )
     ctx.check()
-    ctx.progress(step="Serienbibel zusammenführen", done=len(items), total=total, force=True)
-    b = writing.reduce_bible(client, notes)
+    ctx.progress(
+        step=f"Serienbibel zusammenführen ({_target_label(run_merge)})",
+        done=len(bi.items),
+        total=total,
+        force=True,
+    )
+    b = run_merge.call(lambda c: writing.reduce_bible(c, notes))
+    summaries = [run_notes.summary(), run_merge.summary()]
+    localities = {(x["used"] or x["selected"]).get("locality") for x in summaries}
+    provenance = {
+        "locality": "external" if "external" in localities else "local",
+        "legacy": False,
+        "tasks": {x["task"]: x["used"] or x["selected"] for x in summaries},
+    }
     with session_scope() as db:
-        brow = db.scalar(select(SeriesBible).where(SeriesBible.project_id == project_id))
+        brow = db.scalar(select(SeriesBible).where(SeriesBible.project_id == project_id).with_for_update())
+        if brow is not None and (brow.version or 0) != start_version:
+            # Inzwischen bearbeitet: aktuellen Stand behalten, Ergebnis separat zur Prüfung anbieten
+            brow.candidate = {
+                "content": b.model_dump(),
+                "created_at": utcnow().isoformat(),
+                "provenance": provenance,
+            }
+            events.project_event(project_id, "bible")
+            return {"chapters": len(bi.items), "reused_notes": reused, "conflict": True, "textai": summaries}
         if brow is None:
             brow = SeriesBible(project_id=project_id)
             db.add(brow)
         brow.content = b.model_dump()
         brow.version = (brow.version or 0) + 1
         brow.edited = False
-        brow.input_fingerprint = fp
+        brow.input_fingerprint = bi.fingerprint
+        brow.provenance = provenance
+        brow.candidate = None
         brow.updated_at = utcnow()
         events.project_event(project_id, "bible")
-    return {"chapters": len(items)}
+    return {"chapters": len(bi.items), "reused_notes": reused, "textai": summaries}
 
 
 def _role_names(db: Any, project_id: str) -> tuple[list[str], dict[str, str]]:
@@ -590,19 +634,18 @@ def _late_write_guard(db: Any, vid: str, bible_version: int | None) -> ScriptVer
 @handler("outline")
 def outline(ctx: JobContext) -> dict[str, Any]:
     vid = ctx.params["version_id"]
+    run = _task_run(ctx, "outline")
     with session_scope() as db:
         v = script_svc.get_version(db, vid)
         script_svc.ensure_editable(v)
-        bible_row = db.scalar(select(SeriesBible).where(SeriesBible.project_id == v.project_id))
-        if bible_row is None or not bible_row.content:
-            raise UserFacingError("Es gibt noch keine Serienbibel.", "Erstelle zuerst die Serienbibel.")
+        bible_c, bver = ti_plan.writing_bible(
+            db, v.project_id, external=run.sel.get("locality") == "external"
+        )
         script_svc.ensure_narrator(db, v.project_id)
         names, _ = _role_names(db, v.project_id)
-        bible_c, settings, bver = dict(bible_row.content), dict(v.settings or {}), bible_row.version
-    ctx.progress(step="Handlungsplan erstellen", done=0, total=1, force=True)
-    client = OllamaClient()
-    client.num_ctx = client.context_length()
-    o = writing.make_outline(client, bible_c, settings, names)
+        settings = dict(v.settings or {})
+    ctx.progress(step=f"Handlungsplan erstellen ({_target_label(run)})", done=0, total=1, force=True)
+    o = run.call(lambda c: writing.make_outline(c, bible_c, settings, names))
     ctx.check()
     with session_scope() as db:
         v = _late_write_guard(db, vid, bver)
@@ -641,7 +684,12 @@ def outline(ctx: JobContext) -> dict[str, Any]:
         v.title = o.title[:200]
         v.updated_at = utcnow()
         events.project_event(v.project_id, "script")
-    return {"chapters": len(o.chapters), "kept_chapters": offset, "renamed_scene_ids": renamed}
+    return {
+        "chapters": len(o.chapters),
+        "kept_chapters": offset,
+        "renamed_scene_ids": renamed,
+        "textai": [run.summary()],
+    }
 
 
 def _new_block(
@@ -689,24 +737,29 @@ def _outline_chapter(db: Any, v: ScriptVersion, ci: int) -> ScriptChapter:
 @handler("scenes")
 def scenes(ctx: JobContext) -> dict[str, Any]:
     vid = ctx.params["version_id"]
+    run = _task_run(ctx, "scenes")
     with session_scope() as db:
         v = script_svc.get_version(db, vid)
         script_svc.ensure_editable(v)
         if not v.outline or not v.outline.get("chapters"):
             raise UserFacingError("Es gibt noch keinen Handlungsplan.", "Erstelle zuerst den Handlungsplan.")
         outline_c = dict(v.outline)
-        bible_row = db.scalar(select(SeriesBible).where(SeriesBible.project_id == v.project_id))
-        bible_c = dict(bible_row.content) if bible_row else {}
-        bver = bible_row.version if bible_row else None
+        bible_c, bver = ti_plan.writing_bible(
+            db, v.project_id, external=run.sel.get("locality") == "external"
+        )
         settings = dict(v.settings or {})
         names, _ = _role_names(db, v.project_id)
-    client = OllamaClient()
-    client.num_ctx = client.context_length()
     all_scenes = [(ci, ch, sc) for ci, ch in enumerate(outline_c["chapters"]) for sc in ch["scenes"]]
     written = 0
     for i, (ci, ch, sc) in enumerate(all_scenes):
         ctx.check()
-        ctx.progress(step="Szenen schreiben", chapter=ch["title"], done=i, total=len(all_scenes), force=True)
+        ctx.progress(
+            step=f"Szenen schreiben ({_target_label(run)})",
+            chapter=ch["title"],
+            done=i,
+            total=len(all_scenes),
+            force=True,
+        )
         with session_scope() as db:
             v = script_svc.get_version(db, vid)
             exists = db.scalar(
@@ -716,16 +769,16 @@ def scenes(ctx: JobContext) -> dict[str, Any]:
             before = script_svc.summary_before(dict(v.outline or {}), sc["id"])
         if exists:
             continue
-        scene = writing.write_scene(
-            client,
-            bible=bible_c,
-            outline=outline_c,
-            chapter_title=ch["title"],
-            scene=sc,
-            running_summary=before,
-            role_names=names,
-            settings=settings,
-        )
+        unit: dict[str, Any] = {
+            "bible": bible_c,
+            "outline": outline_c,
+            "chapter_title": ch["title"],
+            "scene": sc,
+            "running_summary": before,
+            "role_names": names,
+            "settings": settings,
+        }
+        scene = run.call(functools.partial(_scene_unit, unit))
         ctx.check()
         with session_scope() as db:
             v = _late_write_guard(db, vid, bver)
@@ -744,13 +797,14 @@ def scenes(ctx: JobContext) -> dict[str, Any]:
             v.updated_at = utcnow()
             events.project_event(v.project_id, "script")
         written += 1
-    return {"scenes_written": written, "scenes_total": len(all_scenes)}
+    return {"scenes_written": written, "scenes_total": len(all_scenes), "textai": [run.summary()]}
 
 
 @handler("rewrite_scene")
 def rewrite_scene(ctx: JobContext) -> dict[str, Any]:
     vid, scene_id = ctx.params["version_id"], ctx.params["scene_id"]
     instruction = ctx.params.get("instruction", "")
+    run = _task_run(ctx, "rewrite_scene")
     with session_scope() as db:
         v = script_svc.get_version(db, vid)
         script_svc.ensure_editable(v)
@@ -766,11 +820,12 @@ def rewrite_scene(ctx: JobContext) -> dict[str, Any]:
         )
         chapter = db.get(ScriptChapter, bl[0].chapter_id)
         names, _ = _role_names(db, v.project_id)
-        bible_row = db.scalar(select(SeriesBible).where(SeriesBible.project_id == v.project_id))
-        bver = bible_row.version if bible_row else None
+        bible_c, bver = ti_plan.writing_bible(
+            db, v.project_id, external=run.sel.get("locality") == "external"
+        )
         signature = script_svc.scene_signature(bl)
         args: dict[str, Any] = {
-            "bible": dict(bible_row.content) if bible_row else {},
+            "bible": bible_c,
             "outline": dict(v.outline or {}),
             "chapter_title": chapter.title if chapter else "",
             "scene": sc,
@@ -779,11 +834,11 @@ def rewrite_scene(ctx: JobContext) -> dict[str, Any]:
             "role_names": names,
             "settings": dict(v.settings or {}),
         }
-    ctx.progress(step="Szene neu schreiben", done=0, total=1, force=True)
-    client = OllamaClient()
-    client.num_ctx = client.context_length()
-    scene = writing.write_scene(
-        client, fixed_blocks=fixed, removed_texts=removed, instruction=instruction, **args
+    ctx.progress(step=f"Szene neu schreiben ({_target_label(run)})", done=0, total=1, force=True)
+    scene = run.call(
+        lambda c: writing.write_scene(
+            c, fixed_blocks=fixed, removed_texts=removed, instruction=instruction, **args
+        )
     )
     ctx.check()
     with session_scope() as db:
@@ -810,7 +865,7 @@ def rewrite_scene(ctx: JobContext) -> dict[str, Any]:
         script_svc.store_scene_summary(v, scene_id, scene.scene_summary)
         v.updated_at = utcnow()
         events.project_event(v.project_id, "script")
-    return {"blocks": len(scene.blocks), "kept_manual": len(fixed)}
+    return {"blocks": len(scene.blocks), "kept_manual": len(fixed), "textai": [run.summary()]}
 
 
 # ---------------------------------------------------------------------------
@@ -1377,11 +1432,28 @@ def model_download_tts(ctx: JobContext) -> dict[str, Any]:
 
 @handler("ollama_pull")
 def ollama_pull(ctx: JobContext) -> dict[str, Any]:
-    client = OllamaClient(model=ctx.params.get("model"))
-    ctx.progress(step=f"Ollama lädt {client.model}", done=0, total=1, force=True)
+    """Ausdrücklicher Modell-Download über die Einrichtung (getrennt von der Laufzeit-KI)."""
+    from ..models import TextAIProfile
+
+    with session_scope() as db:
+        pid = ctx.params.get("profile_id")
+        p = (
+            db.get(TextAIProfile, pid)
+            if pid
+            else ti_store.local_profiles(db)[0]
+            if ti_store.local_profiles(db)
+            else None
+        )
+        if p is None or p.kind != "ollama":
+            raise UserFacingError("Keine Ollama-Verbindung gefunden.", "Einrichtung → KI-Anbieter prüfen.")
+        if ti_store.profile_locality(p) != "local":
+            raise UserFacingError("Modelle werden nur in lokale Ollama-Instanzen geladen.")
+        adapter = ti_store.adapter_for(db, p)
+        model = str(ctx.params.get("model") or p.default_model)
+    ctx.progress(step=f"Ollama lädt {model}", done=0, total=1, force=True)
 
     def cb(frac: float, status: str) -> None:
         ctx.progress(done=round(frac, 3), total=1, message=status[:120])
 
-    client.pull(cb)
-    return {"model": client.model}
+    adapter.pull(model, cb)
+    return {"model": model}

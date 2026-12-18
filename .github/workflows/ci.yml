@@ -214,7 +214,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: backend/uv.lock
 
-      - name: Test-Stack starten (Testmodus, Test-Ollama, nur Web-Port)
+      - name: Test-Stack starten (Testmodus, Test-Ollama + Test-Cloud-Formate, nur Web-Port)
         # Alle Einstellungen stehen in .env, damit spätere compose-Aufrufe (Neustart-Test) dieselbe Konfiguration sehen.
         run: |
           {
@@ -227,6 +227,8 @@ jobs:
             echo "HOERWERK_JOB_STALE_SECONDS=40"
             echo "HOERWERK_TEST_TTS_DELAY=0.4"
             echo "HOERWERK_CPU_THREADS=2"
+            # Zufälliger Testwert, den nur der Test-Server kennt (kein echter API-Schlüssel)
+            echo "HOERWERK_E2E_CLOUD_KEY=$(openssl rand -hex 16)"
           } > .env
           chmod 600 .env
           $DC up -d --no-build --wait --wait-timeout 300
@@ -274,7 +276,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Playwright E2E (alle sechs Schritte, Desktop + Mobil)
+      - name: Playwright E2E (alle sechs Schritte, Text-KI-Anbieter, Desktop + Mobil)
         working-directory: frontend
         run: |
           set -a; . ../.env; set +a

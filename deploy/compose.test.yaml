@@ -1,12 +1,29 @@
 # Ergänzung für automatisierte Tests (CI): deterministischer Test-Ollama im internen Netz.
 # Nutzung: HOERWERK_TEST_MODE=true HOERWERK_OLLAMA_URL=http://fake-ollama:11434 COMPOSE_PROFILES= \
 #          docker compose -f compose.yaml -f deploy/compose.test.yaml up -d --no-build
+#
+# Text-KI-Anbieter: Im Testmodus leitet HOERWERK_TEXTAI_TEST_CLOUD_BASE alle Cloud-Formate (OpenAI,
+# Anthropic, Gemini) auf den Test-Server um – es verlässt keine Anfrage das interne Netz. Der
+# Schlüssel unten ist ein reiner Testwert, den nur der Test-Server kennt (kein echter API-Schlüssel).
+# Die Freigabeliste enthält die interne Ollama (Profil ollama-intern), die CI zusätzlich prüft: Wie im
+# Produktivbetrieb ist nur die Adresse aus HOERWERK_OLLAMA_URL automatisch freigegeben, jedes weitere
+# eigene Ziel muss die Administration ausdrücklich eintragen.
+x-test-cloud: &test-cloud
+  HOERWERK_TEXTAI_ALLOWED_TARGETS: ollama:11434=lokal
+  HOERWERK_TEXTAI_TEST_CLOUD_BASE: http://fake-ollama:11434
+  HOERWERK_TEXTAI_KEY_TESTCLOUD: ${HOERWERK_E2E_CLOUD_KEY:-nur-testwert-fuer-den-fake-server}
+
 services:
+  api:
+    environment: *test-cloud
+  worker:
+    environment: *test-cloud
   fake-ollama:
     image: ${HOERWERK_REGISTRY:-hoerwerk}/audio-story-extension-api:${HOERWERK_TAG:-local}
     command: ["python", "/scripts/fake_ollama.py"]
     environment:
       FAKE_OLLAMA_PORT: "11434"
+      FAKE_CLOUD_KEY: ${HOERWERK_E2E_CLOUD_KEY:-nur-testwert-fuer-den-fake-server}
     user: "${HOERWERK_UID:-568}:${HOERWERK_GID:-568}"
     read_only: true
     cap_drop: [ALL]

@@ -329,6 +329,7 @@ def _finish(
     error: str | None = None,
     hint: str | None = None,
     attempt: int | None = None,
+    error_code: str | None = None,
 ) -> bool:
     """Setzt den Endzustand – nur für den aktuellen Versuch und nur, solange der Auftrag aktiv ist."""
     with session_scope() as db:
@@ -354,6 +355,7 @@ def _finish(
             job.result = result
         job.error = error
         job.error_hint = hint
+        job.error_code = error_code
         if status in ("failed", "cancelled", "paused"):
             _run_stop_hook(db, job, status)
         db.flush()
@@ -459,7 +461,16 @@ def run_job(job_id: str) -> None:
     except JobCancelled:
         _finish(job_id, "cancelled", attempt=attempt)
     except UserFacingError as exc:
-        _finish(job_id, "failed", error=exc.message, hint=exc.hint, attempt=attempt)
+        code = getattr(exc, "kind", None)
+        _finish(
+            job_id,
+            "failed",
+            error=exc.message,
+            hint=exc.hint,
+            attempt=attempt,
+            error_code=str(code) if code else None,
+            result=getattr(exc, "job_result", None),
+        )
     except Exception as exc:
         log.exception("Auftrag %s (%s) fehlgeschlagen: %s", job_id, claimed.kind, type(exc).__name__)
         _finish(

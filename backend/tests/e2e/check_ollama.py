@@ -4,7 +4,9 @@
 Aufruf: E2E_BASE_URL=http://127.0.0.1:8080 E2E_PASSWORD=... python tests/e2e/check_ollama.py http://ollama:11434
 
 Erwartet: Verbindung ok. Ob das Modell installiert ist, wird nur ausgegeben (in CI fehlt es absichtlich).
-Die gespeicherte Ollama-Einstellung der Anwendung wird dabei nicht verändert.
+Die gespeicherte Ollama-Einstellung der Anwendung wird dabei nicht verändert. Weicht die Adresse von
+HOERWERK_OLLAMA_URL ab, muss sie in HOERWERK_TEXTAI_ALLOWED_TARGETS stehen (Test-Stack:
+deploy/compose.test.yaml), sonst lehnt der Zielschutz sie ab.
 """
 
 from __future__ import annotations

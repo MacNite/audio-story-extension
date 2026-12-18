@@ -1,0 +1,221 @@
+# Hörwerk Studio – TrueNAS SCALE (ohne Ollama – Text-KI nur extern oder manueller Skriptimport)
+# Erzeugt von scripts/gen_truenas.py – Änderungen bitte dort vornehmen.
+# Anleitung: docs/truenas.md
+#
+# VOR DER INSTALLATION ERSETZEN (Suchen nach „ERSETZEN“ bzw. „BITTE_AENDERN“):
+#   /mnt/DEIN_POOL/hoerwerk   Pfad des Datasets (Pool-Name)            – mehrfach
+#   LAN-IP-ERSETZEN           LAN-Adresse des NAS, z. B. 192.168.1.10   – 1×
+#   BITTE_AENDERN_…           Geheimnisse (openssl rand -hex 32)        – 3×
+#   Kein Ollama-Dienst: Text-KI-Aufgaben laufen nur über externe Anbieter (Einrichtung → KI-Anbieter)
+#   oder entfallen (Skript manuell importieren). Audio bleibt immer auf dem NAS.
+#
+# Text-KI: Standard nach Installation/Update ist „Nur lokal“. Externe Anbieter (OpenAI, Anthropic,
+# Gemini, OpenAI-kompatibel) werden erst in der Weboberfläche aktiviert (Einrichtung → KI-Anbieter).
+# Optionale API-Schlüssel als Dateien in /mnt/DEIN_POOL/hoerwerk/secrets (Eigentümer 568, Rechte 0400);
+# das Verzeichnis wird schreibgeschützt NUR in api und worker eingebunden. Nie Schlüssel in diese YAML.
+# Anleitung: docs/text-ki.md
+#
+# Nur die Weboberfläche ist erreichbar (Port 8080 auf der LAN-Adresse, mit Anmeldung).
+# Datenbank, Valkey/Redis, API und Ollama haben keine veröffentlichten Ports.
+# Ohne Internetzugang für api/worker (Netzwerkregel) bleibt die Text-KI sicher lokal: docs/text-ki.md.
+# Alle Container laufen als Benutzer „apps“ (568:568); die Datasets müssen diesem Benutzer gehören.
+# Image-Tag aller Dienste: latest
+
+name: hoerwerk
+
+x-db-password: &db-password "BITTE_AENDERN_DATENBANKPASSWORT"
+
+x-env: &env
+  HOERWERK_SECRET_KEY: "BITTE_AENDERN_SCHLUESSEL_MIN_32_ZEICHEN"
+  HOERWERK_DATABASE_URL: "postgresql+psycopg://hoerwerk@postgres:5432/hoerwerk"
+  HOERWERK_DATABASE_PASSWORD: *db-password
+  HOERWERK_REDIS_URL: "redis://redis:6379/0"
+  HOERWERK_OLLAMA_URL: ""
+  HOERWERK_LLM_MODEL: "qwen3:4b"
+  HOERWERK_CPU_THREADS: "4"
+  HOERWERK_MAX_HEAVY_JOBS: "1"
+  # Haltezeiten (wenig RAM: "0" bzw. "60", siehe docs/truenas.md)
+  HOERWERK_LLM_KEEP_ALIVE: "10m"
+  HOERWERK_MODEL_IDLE_UNLOAD_SECONDS: "600"
+  HOERWERK_TEST_MODE: "false"
+  HOERWERK_LOG_LEVEL: "INFO"
+  HOME: /tmp
+  NUMBA_CACHE_DIR: /tmp/numba
+  MPLCONFIGDIR: /tmp/matplotlib
+
+# Nur api und worker: Text-KI-Freigabeliste und Schlüsseldateien (nie an ASR, TTS, Datenbank, Web)
+x-textai-env: &textai-env
+  # Eigene Server als genaue host:port=lokal|extern, kommagetrennt, z. B. "192.168.1.30:8000=lokal"
+  HOERWERK_TEXTAI_ALLOWED_TARGETS: ""
+  HOERWERK_TEXTAI_SECRETS_DIR: /run/secrets/hoerwerk
+  HOERWERK_TEXTAI_MASTER_KEY_FILE: /run/secrets/hoerwerk/hoerwerk_textai_master_key
+  HOERWERK_TEXTAI_MASTER_KEY_PREVIOUS_FILE: /run/secrets/hoerwerk/hoerwerk_textai_master_key_previous
+
+x-hardening: &hardening
+  user: "568:568"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  init: true
+  restart: unless-stopped
+  tmpfs:
+    - /tmp:size=2g,mode=1777
+
+x-volumes: &volumes
+  - type: bind
+    source: /mnt/DEIN_POOL/hoerwerk/media
+    target: /data
+  - type: bind
+    source: /mnt/DEIN_POOL/hoerwerk/models
+    target: /models
+
+x-textai-volumes: &textai-volumes
+  - type: bind
+    source: /mnt/DEIN_POOL/hoerwerk/media
+    target: /data
+  - type: bind
+    source: /mnt/DEIN_POOL/hoerwerk/models
+    target: /models
+  # Optionale Text-KI-Schlüsseldateien, schreibgeschützt (leer = nur lokal, harmlos)
+  - type: bind
+    source: /mnt/DEIN_POOL/hoerwerk/secrets
+    target: /run/secrets/hoerwerk
+    read_only: true
+    bind:
+      create_host_path: true
+
+x-depends: &depends
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+
+services:
+  web:
+    image: ghcr.io/macnite/audio-story-extension-web:latest
+    <<: *hardening
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    ports:
+      - "LAN-IP-ERSETZEN:8080:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [internal, edge]
+
+  api:
+    image: ghcr.io/macnite/audio-story-extension-api:latest
+    <<: *hardening
+    environment:
+      <<: [*env, *textai-env]
+      HOERWERK_ROLE: api
+      HOERWERK_ADMIN_USER: admin
+      HOERWERK_ADMIN_PASSWORD: "BITTE_AENDERN_ADMINPASSWORT"
+      HOERWERK_COOKIE_SECURE: "false"
+      # Nur bei Reverse-Proxy, der den Host umschreibt: z. B. "https://hoerwerk.example.org"
+      HOERWERK_TRUSTED_ORIGINS: ""
+    volumes: *textai-volumes
+    depends_on: *depends
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits: {cpus: "2", memory: 1g}
+
+  worker:
+    image: ghcr.io/macnite/audio-story-extension-api:latest
+    <<: *hardening
+    command: ["python", "-m", "hoerwerk", "worker"]
+    environment:
+      <<: [*env, *textai-env]
+      HOERWERK_ROLE: worker
+    volumes: *textai-volumes
+    depends_on:
+      <<: *depends
+      api:
+        condition: service_healthy
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits: {cpus: "4", memory: 2g}
+
+  worker-asr:
+    image: ghcr.io/macnite/audio-story-extension-worker-asr:latest
+    <<: *hardening
+    environment:
+      <<: *env
+      HOERWERK_ROLE: worker-asr
+      HOERWERK_ASR_MODEL: small
+    volumes: *volumes
+    depends_on:
+      <<: *depends
+      api:
+        condition: service_healthy
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits: {cpus: "4", memory: 6g}
+
+  worker-tts:
+    image: ghcr.io/macnite/audio-story-extension-worker-tts:latest
+    <<: *hardening
+    environment:
+      <<: *env
+      HOERWERK_ROLE: worker-tts
+    volumes: *volumes
+    depends_on:
+      <<: *depends
+      api:
+        condition: service_healthy
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits: {cpus: "4", memory: 12g}
+
+  postgres:
+    image: postgres:17-bookworm
+    <<: *hardening
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+      - /var/run/postgresql:size=16m,mode=1777
+    environment:
+      POSTGRES_USER: hoerwerk
+      POSTGRES_DB: hoerwerk
+      POSTGRES_PASSWORD: *db-password
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - type: bind
+        source: /mnt/DEIN_POOL/hoerwerk/postgres
+        target: /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hoerwerk -d hoerwerk"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [internal]
+    deploy:
+      resources:
+        limits: {cpus: "1", memory: 1g}
+
+  redis:
+    image: valkey/valkey:9.2-alpine
+    <<: *hardening
+    command: ["valkey-server", "--appendonly", "yes", "--dir", "/data", "--save", "", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - type: bind
+        source: /mnt/DEIN_POOL/hoerwerk/redis
+        target: /data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [internal]
+    deploy:
+      resources:
+        limits: {cpus: "1", memory: 384m}
+
+networks:
+  internal:
+    internal: true
+  edge: {}
+  egress: {}

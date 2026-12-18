@@ -1,14 +1,25 @@
 #!/usr/bin/env python3
-"""Deterministischer Ollama-Ersatz NUR für automatisierte Tests (CI, Playwright).
+"""Deterministischer Text-KI-Ersatz NUR für automatisierte Tests (CI, Playwright).
 
-Spricht dieselbe HTTP-API wie Ollama (/api/version, /api/tags, /api/show, /api/pull, /api/chat),
-damit der echte Ollama-Client von Hörwerk inklusive JSON-Schema, Validierung und Wiederholung
-getestet wird. Antworten werden regelbasiert aus der Anfrage erzeugt.
+Spricht dieselben HTTP-Formate wie die echten Dienste, damit die echten Adapter von Hörwerk
+inklusive JSON-Schema, Validierung und Wiederholung getestet werden:
+
+* Ollama:            /api/version, /api/tags, /api/show, /api/pull, /api/chat
+* OpenAI Responses:  POST /v1/responses, GET /v1/models
+* Anthropic:         POST /v1/messages, GET /v1/models
+* Gemini:            POST /v1beta/models/<modell>:generateContent, GET /v1beta/models
+* OpenAI-kompatibel: POST /v1/chat/completions, GET /v1/models
+
+Antworten werden regelbasiert aus der Anfrage erzeugt. Es werden keine Inhalte geloggt; ``GET /_stats``
+liefert nur Zählerstände je Pfad (für Tests, die prüfen, dass im lokalen Betrieb kein Cloud-Pfad
+angesprochen wurde).
 
 Umgebungsvariablen:
   FAKE_OLLAMA_PORT            (Standard 11434)
   FAKE_OLLAMA_INVALID_FIRST=1 erste Antwort je Schema absichtlich ungültig (prüft Wiederholungen)
   FAKE_OLLAMA_MODEL           angebotenes Modell (Standard qwen3:4b)
+  FAKE_CLOUD_MODEL            angebotenes Modell der Cloud-Formate (Standard test-cloud-modell)
+  FAKE_CLOUD_KEY              erwarteter Testschlüssel der Cloud-Formate (leer = keine Prüfung)
 
 Keine Abhängigkeiten außer der Python-Standardbibliothek.
 """
@@ -23,10 +34,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 MODEL = os.environ.get("FAKE_OLLAMA_MODEL", "qwen3:4b")
+CLOUD_MODEL = os.environ.get("FAKE_CLOUD_MODEL", "test-cloud-modell")
+CLOUD_KEY = os.environ.get("FAKE_CLOUD_KEY", "")
 INVALID_FIRST = os.environ.get("FAKE_OLLAMA_INVALID_FIRST") == "1"
 _seen_invalid: set[str] = set()
 _lock = threading.Lock()
 CALLS: dict[str, int] = {}
+PATHS: dict[str, int] = {}
 KNOWN_NAMES = ["Lena", "Johann", "Kapitän", "Möwe"]
 
 
@@ -46,7 +60,7 @@ def roles(user: str) -> dict[str, Any]:
         if m:
             speakers.append({"label": m.group(1), "samples": []})
             continue
-        m = re.match(r"- \(([0-9a-f]+)\) (.*?)( \[Kontext davor:.*)?$", line)
+        m = re.match(r"- \(([0-9A-Za-z_-]+)\) (.*?)( \[Kontext davor:.*)?$", line)
         if m and speakers:
             speakers[-1]["samples"].append((m.group(1), m.group(2)))
     total = {s["label"]: sum(len(t) for _, t in s["samples"]) for s in speakers}
@@ -87,15 +101,22 @@ def notes(system: str, user: str) -> dict[str, Any]:
     data = _data(user)
     sents = _sentences(data)
     names = [n for n in KNOWN_NAMES if n in data]
+
+    # Wie ein echtes Modell: zusammenfassen statt wörtlich zitieren (nur kurze Anfänge übernehmen)
+    def gist(s: str) -> str:
+        return " ".join(s.split()[:5]) + " …"
+
     return {
-        "summary": " ".join(sents[:2])[:1900] or "Kein Inhalt.",
+        "summary": ("Das Kapitel handelt von: " + "; ".join(gist(x) for x in sents[:2]))[:1900]
+        if sents
+        else "Kein Inhalt.",
         "characters": [{"name": n, "description": f"Kommt im Kapitel vor ({src})."} for n in names],
         "relationships": [{"a": "Lena", "b": "Johann", "relation": "Enkelin und Großvater"}]
         if {"Lena", "Johann"} <= set(names)
         else [],
-        "events": [{"description": s[:480], "source_ref": src} for s in sents[:2]],
+        "events": [{"description": "Ereignis: " + gist(x), "source_ref": src} for x in sents[:2]],
         "open_threads": [
-            {"description": s[:480], "source_ref": src} for s in sents if "warum" in s or "?" in s
+            {"description": "Offen: " + gist(x), "source_ref": src} for x in sents if "warum" in x or "?" in x
         ][:2],
     }
 
@@ -193,12 +214,7 @@ def scene(user: str) -> dict[str, Any]:
     return {"blocks": blocks, "scene_summary": f"Szene {sid}: Das Licht flackert, die Figuren brechen auf."}
 
 
-def respond(payload: dict[str, Any]) -> str:
-    fmt = payload.get("format") or {}
-    title = fmt.get("title", "")
-    msgs = payload.get("messages", [])
-    system = next((m["content"] for m in msgs if m.get("role") == "system"), "")
-    user = "\n".join(m["content"] for m in msgs if m.get("role") == "user")
+def answer(title: str, system: str, user: str) -> str:
     with _lock:
         CALLS[title] = CALLS.get(title, 0) + 1
     if INVALID_FIRST:
@@ -216,7 +232,92 @@ def respond(payload: dict[str, Any]) -> str:
         return json.dumps(outline(system, user), ensure_ascii=False)
     if title == "Szene":
         return json.dumps(scene(user), ensure_ascii=False)
+    if title == "SchemaTest":
+        return json.dumps({"ort": "Möwenhausen", "figuren": ["Frieda", "Jonte"], "stimmung": "heiter"})
     return "{}"
+
+
+def respond(payload: dict[str, Any]) -> str:
+    fmt = payload.get("format") or {}
+    title = fmt.get("title", "") if isinstance(fmt, dict) else ""
+    msgs = payload.get("messages", [])
+    system = next((m["content"] for m in msgs if m.get("role") == "system"), "")
+    user = "\n".join(m["content"] for m in msgs if m.get("role") == "user")
+    return answer(title, system, user)
+
+
+def _tokens(text: str) -> int:
+    return max(1, len(text) // 4)
+
+
+def _openai_responses(body: dict[str, Any]) -> dict[str, Any]:
+    fmt = (body.get("text") or {}).get("format") or {}
+    title = (fmt.get("schema") or {}).get("title") or fmt.get("name", "")
+    system = str(body.get("instructions") or "")
+    user = "\n".join(str(m.get("content", "")) for m in body.get("input") or [] if m.get("role") == "user")
+    text = answer(title, system, user)
+    return {
+        "id": "resp_test",
+        "object": "response",
+        "status": "completed",
+        "model": body.get("model"),
+        "output": [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+        ],
+        "usage": {"input_tokens": _tokens(system + user), "output_tokens": _tokens(text)},
+    }
+
+
+def _anthropic_messages(body: dict[str, Any]) -> dict[str, Any]:
+    fmt = (body.get("output_config") or {}).get("format") or {}
+    title = (fmt.get("schema") or {}).get("title", "")
+    system = str(body.get("system") or "")
+    user = "\n".join(str(m.get("content", "")) for m in body.get("messages") or [] if m.get("role") == "user")
+    text = answer(title, system, user)
+    return {
+        "id": "msg_test",
+        "type": "message",
+        "role": "assistant",
+        "model": body.get("model"),
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": _tokens(system + user), "output_tokens": _tokens(text)},
+    }
+
+
+def _gemini_generate(body: dict[str, Any]) -> dict[str, Any]:
+    cfg = body.get("generationConfig") or {}
+    title = (cfg.get("responseJsonSchema") or {}).get("title", "")
+    system = " ".join(p.get("text", "") for p in (body.get("systemInstruction") or {}).get("parts") or [])
+    user = "\n".join(
+        p.get("text", "")
+        for c in body.get("contents") or []
+        if c.get("role", "user") == "user"
+        for p in c.get("parts") or []
+    )
+    text = answer(title, system, user)
+    return {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": text}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": _tokens(system + user), "candidatesTokenCount": _tokens(text)},
+    }
+
+
+def _compat_chat(body: dict[str, Any]) -> dict[str, Any]:
+    rf = body.get("response_format") or {}
+    title = ((rf.get("json_schema") or {}).get("schema") or {}).get("title", "")
+    if not title:
+        title = (rf.get("json_schema") or {}).get("name", "")
+    msgs = body.get("messages") or []
+    system = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
+    user = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "user")
+    text = answer(title, system, user)
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "model": body.get("model"),
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": _tokens(system + user), "completion_tokens": _tokens(text)},
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -235,8 +336,55 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}")
 
+    def _count(self) -> None:
+        path = self.path.split("?", 1)[0]
+        with _lock:
+            PATHS[path] = PATHS.get(path, 0) + 1
+
+    def _cloud_auth_ok(self) -> bool:
+        if not CLOUD_KEY:
+            return True
+        given = (
+            self.headers.get("x-api-key")
+            or self.headers.get("x-goog-api-key")
+            or (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+        )
+        if given == CLOUD_KEY:
+            return True
+        self._json({"error": {"type": "authentication_error", "message": "invalid key"}}, 401)
+        return False
+
     def do_GET(self) -> None:
-        if self.path == "/api/version":
+        if self.path == "/_stats":
+            with _lock:
+                self._json({"paths": dict(PATHS), "schemas": dict(CALLS)})
+            return
+        self._count()
+        if self.path.startswith("/v1/models"):
+            if self._cloud_auth_ok():
+                self._json(
+                    {
+                        "object": "list",
+                        "data": [{"id": CLOUD_MODEL, "object": "model", "display_name": CLOUD_MODEL}],
+                        "has_more": False,
+                    }
+                )
+        elif self.path.startswith("/v1beta/models"):
+            if self._cloud_auth_ok():
+                self._json(
+                    {
+                        "models": [
+                            {
+                                "name": f"models/{CLOUD_MODEL}",
+                                "displayName": CLOUD_MODEL,
+                                "inputTokenLimit": 32768,
+                                "outputTokenLimit": 8192,
+                                "supportedGenerationMethods": ["generateContent"],
+                            }
+                        ]
+                    }
+                )
+        elif self.path == "/api/version":
             self._json({"version": "0.0.0-hoerwerk-test"})
         elif self.path == "/api/tags":
             self._json({"models": [{"name": MODEL, "model": MODEL, "size": 0}]})
@@ -246,7 +394,26 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def do_POST(self) -> None:
+        self._count()
         body = self._body()
+        cloud = {
+            "/v1/responses": _openai_responses,
+            "/v1/messages": _anthropic_messages,
+            "/v1/chat/completions": _compat_chat,
+        }
+        if self.path in cloud or self.path.startswith("/v1beta/models/"):
+            if not self._cloud_auth_ok():
+                return
+            if body.get("model", CLOUD_MODEL) != CLOUD_MODEL:
+                self._json({"error": {"type": "not_found_error", "message": "model not found"}}, 404)
+                return
+            if self.path in cloud:
+                self._json(cloud[self.path](body))
+            elif self.path.endswith(f"/{CLOUD_MODEL}:generateContent"):
+                self._json(_gemini_generate(body))
+            else:
+                self._json({"error": {"code": 404, "message": "model not found"}}, 404)
+            return
         if self.path == "/api/show":
             self._json({"model_info": {"qwen3.context_length": 40960}, "details": {"family": "qwen3"}})
         elif self.path == "/api/pull":

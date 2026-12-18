@@ -10,6 +10,9 @@ import { JobStatusBadge } from '../ui/Badge'
 import { Button } from '../ui/Button'
 import { ProgressBar } from '../ui/ProgressBar'
 import { useToast } from '../ui/Toast'
+import { RemedyActions, UsedTargets } from '../textai/AiStart'
+import { isAiJobKind } from '../textai/aiLogic'
+import { useAiRetry } from '../textai/useAiStart'
 
 /** Fortschritt eines Auftrags: Schritt, Kapitel, erledigt/gesamt, Restzeit (nur wenn geliefert). */
 export function JobProgressView({ job, className }: { job: Job; className?: string }) {
@@ -66,6 +69,10 @@ export function JobCard({ job, compact }: { job: Job; compact?: boolean }) {
       toast.error(e.message, e.hint)
     },
   })
+  // Text-KI: Wiederholung über denselben Weg wie der Start (aktuelle Zuordnung, Vorschau, Freigabe)
+  const aiRetry = useAiRetry()
+  const isAi = isAiJobKind(job.kind) && !!job.project_id
+  const doRetry = () => (isAi ? void aiRetry.retry(job) : retry.mutate())
   const canPause = job.status === 'running' || job.status === 'queued' || job.status === 'waiting'
   return (
     <article
@@ -87,8 +94,10 @@ export function JobCard({ job, compact }: { job: Job; compact?: boolean }) {
         <div className="mt-2 rounded-lg bg-danger-soft px-2.5 py-1.5 text-xs" role="alert">
           <p className="font-semibold text-danger">{job.error ?? 'Fehlgeschlagen.'}</p>
           {job.error_hint ? <p className="mt-0.5 text-muted">{job.error_hint}</p> : null}
+          <RemedyActions remedy={job.error_remedy} projectId={job.project_id} onReview={doRetry} className="mt-1.5" />
         </div>
       ) : null}
+      {job.status === 'succeeded' && isAi ? <UsedTargets job={job} className="mt-2" /> : null}
       {isActive(job) || job.status === 'failed' || job.status === 'cancelled' ? (
         <div className="mt-2 flex flex-wrap gap-1.5">
           {canPause ? (
@@ -107,12 +116,13 @@ export function JobCard({ job, compact }: { job: Job; compact?: boolean }) {
             </Button>
           ) : null}
           {job.status === 'failed' || job.status === 'cancelled' ? (
-            <Button size="sm" variant="secondary" icon={<RotateCcw className="size-3.5" aria-hidden />} loading={retry.isPending} onClick={() => retry.mutate()}>
+            <Button size="sm" variant="secondary" icon={<RotateCcw className="size-3.5" aria-hidden />} loading={retry.isPending || aiRetry.isPending} onClick={doRetry} data-testid="job-retry">
               Erneut versuchen
             </Button>
           ) : null}
         </div>
       ) : null}
+      {aiRetry.dialog}
     </article>
   )
 }

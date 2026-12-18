@@ -87,6 +87,24 @@ class Settings(BaseSettings):
     llm_timeout_seconds: int = 900
     llm_max_retries: int = 2
 
+    # --- Text-KI-Anbieter (lokal, hybrid, Cloud) ---
+    # Administrativ freigegebene eigene Server: "host:port=lokal|extern", kommagetrennt.
+    # Der interne Ollama-Dienst aus HOERWERK_OLLAMA_URL ist automatisch als lokal freigegeben.
+    textai_allowed_targets: str = ""
+    # Serverseitige API-Schlüssel: Dateien <dir>/hoerwerk_textai_key_<name> bzw. HOERWERK_TEXTAI_KEY_<NAME>
+    textai_secrets_dir: Path = Path("/run/secrets")
+    # Master-Schlüssel für die verschlüsselte Ablage von Weboberflächen-Eingaben (Datei bevorzugt)
+    textai_master_key_file: Path = Path("/run/secrets/hoerwerk_textai_master_key")
+    textai_master_key: str = Field(default="", repr=False)
+    # Vorheriger Master-Schlüssel während einer Rotation (nur zum Entschlüsseln)
+    textai_master_key_previous_file: Path = Path("/run/secrets/hoerwerk_textai_master_key_previous")
+    textai_master_key_previous: str = Field(default="", repr=False)
+    textai_timeout_seconds: int = 600
+    textai_max_retries: int = 2
+    textai_retry_max_wait_seconds: int = 60
+    # Nur Testmodus: Cloud-Adapter sprechen den lokalen Test-Server an (sichtbar markiert)
+    textai_test_cloud_base: str = ""
+
     # --- Sprachsynthese ---
     tts_clone_model: str = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
     tts_design_model: str = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"

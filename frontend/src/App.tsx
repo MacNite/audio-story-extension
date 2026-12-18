@@ -16,6 +16,7 @@ import { createQueryClient } from './queryClient'
 const ProjectWorkspace = lazy(() => import('./features/project/ProjectWorkspace'))
 const ProjectRedirect = lazy(() => import('./features/project/ProjectRedirect'))
 const SetupPage = lazy(() => import('./features/setup/SetupPage'))
+const ProjectTextAIPage = lazy(() => import('./features/project/ProjectTextAIPage'))
 
 export function App() {
   const [client] = useState(createQueryClient)
@@ -52,6 +53,14 @@ export function App() {
                     element={
                       <Suspense fallback={<PageSpinner />}>
                         <ProjectWorkspace />
+                      </Suspense>
+                    }
+                  />
+                  <Route
+                    path="/projekte/:projectId/ki"
+                    element={
+                      <Suspense fallback={<PageSpinner />}>
+                        <ProjectTextAIPage />
                       </Suspense>
                     }
                   />

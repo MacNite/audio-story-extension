@@ -5,13 +5,15 @@ import { speakerApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
 import type { Job, Role, Speaker } from '../../../api/types'
 import { InlineJob } from '../../../components/jobs/JobCard'
+import { AiTargetLine } from '../../../components/textai/AiStart'
+import { useAiStart } from '../../../components/textai/useAiStart'
 import { Badge } from '../../../components/ui/Badge'
 import { Button, IconButton } from '../../../components/ui/Button'
 import { ConfirmDialog } from '../../../components/ui/ConfirmDialog'
 import { Dialog } from '../../../components/ui/Dialog'
 import { ErrorBox } from '../../../components/ui/ErrorBox'
 import { Checkbox, Field, Input, Segmented, Textarea } from '../../../components/ui/Field'
-import { isActive, upsertJob } from '../../../hooks/useJobs'
+import { isActive } from '../../../hooks/useJobs'
 import { useSave } from '../../../hooks/useSave'
 import { cn } from '../../../lib/cn'
 import { formatPercent } from '../../../lib/format'
@@ -255,10 +257,18 @@ export function RolesSection({
 }) {
   const qc = useQueryClient()
   const [newOpen, setNewOpen] = useState(false)
-  const suggest = useMutation({
-    mutationFn: () => speakerApi.suggestRoles(projectId),
-    onSuccess: (job) => upsertJob(qc, job),
-  })
+  const [suggestError, setSuggestError] = useState<unknown>(null)
+  const ai = useAiStart()
+  const startSuggest = () => {
+    setSuggestError(null)
+    void ai.start({
+      projectId,
+      kind: 'suggest_roles',
+      params: {},
+      start: (planId) => speakerApi.suggestRoles(projectId, planId),
+      onError: setSuggestError,
+    })
+  }
   const running = isActive(suggestJob)
   const pending = roles.filter((r) => !r.confirmed)
   const confirmed = roles.filter((r) => r.confirmed)
@@ -277,9 +287,10 @@ export function RolesSection({
         <Button
           size="sm"
           icon={<Sparkles className="size-3.5" aria-hidden />}
-          loading={suggest.isPending || running}
+          loading={ai.isPending || running}
           disabled={!speakers.length}
-          onClick={() => suggest.mutate()}
+          onClick={startSuggest}
+          data-testid="suggest-roles"
         >
           Rollennamen vorschlagen
         </Button>
@@ -288,11 +299,13 @@ export function RolesSection({
         </Button>
       </div>
       <p className="text-sm text-muted">
-        Der lokale Sprachassistent schlägt anhand des Transkripts Figurennamen vor – mit Belegstellen und Sicherheit. Nichts wird ohne deine
-        Bestätigung übernommen.
+        Die Text-KI schlägt anhand kurzer Transkriptproben Figurennamen vor – mit Belegstellen und Sicherheit. Nichts wird ohne deine
+        Bestätigung übernommen. Externe Ziele erhalten Daten erst nach Vorschau und Freigabe.
       </p>
+      <AiTargetLine projectId={projectId} kind="suggest_roles" />
       {suggestJob && (running || suggestJob.status === 'failed') ? <InlineJob job={suggestJob} /> : null}
-      {suggest.error ? <ErrorBox error={suggest.error} onRetry={() => suggest.mutate()} /> : null}
+      {suggestError ? <ErrorBox error={suggestError} onRetry={startSuggest} /> : null}
+      {ai.dialog}
       {pending.length ? (
         <div className="flex flex-wrap items-center gap-3 rounded-xl border border-accent/40 bg-accent-soft px-4 py-3 text-sm">
           <Sparkles className="size-4 text-accent-text" aria-hidden />

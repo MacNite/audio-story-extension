@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { ChevronLeft, ListOrdered, PanelRight, Radio, WifiOff } from 'lucide-react'
+import { BrainCircuit, ChevronLeft, ListOrdered, PanelRight, Radio, WifiOff } from 'lucide-react'
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { Link, Navigate, useParams } from 'react-router'
 import { isApiError } from '../../api/client'
@@ -65,6 +65,19 @@ function ToolPanel({ projectId, mode }: { projectId: string; mode: LiveMode }) {
         </div>
         {jobs.error ? <ErrorBox error={jobs.error} compact onRetry={() => void jobs.refetch()} /> : null}
         <JobList jobs={jobs.data} loading={jobs.isPending} />
+      </section>
+      <section aria-labelledby="tools-ki">
+        <h2 id="tools-ki" className="mb-2 font-display text-base font-semibold">
+          Text-KI
+        </h2>
+        <Link
+          to={`/projekte/${encodeURIComponent(projectId)}/ki`}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-surface-2 px-3 py-1.5 text-sm font-medium hover:bg-surface-3"
+          data-testid="open-project-ki"
+        >
+          <BrainCircuit className="size-4" aria-hidden /> KI-Einstellungen des Projekts
+        </Link>
+        <p className="mt-1.5 text-xs text-muted">Ziel je Aufgabe, Datenumfang, Kostenlimit, Freigaben und Widerruf.</p>
       </section>
       <ToolSlotTarget />
     </div>

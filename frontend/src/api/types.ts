@@ -1,4 +1,5 @@
 /** Typen der Hörwerk-REST-API (siehe backend/hoerwerk/api/*.py). */
+import type { Effective as TextAIEffective } from './textai'
 
 export type StepStatus =
   | 'offen'
@@ -70,6 +71,9 @@ export interface Job {
   progress: JobProgress
   error: string | null
   error_hint: string | null
+  /** Fehlerklasse (z. B. auth, rate_limited) und konkrete Abhilfe – nur bei Text-KI-Aufträgen gesetzt. */
+  error_code?: string | null
+  error_remedy?: string | null
   attempts: number
   created_at: string | null
   started_at: string | null
@@ -713,9 +717,13 @@ export interface SetupOverview {
     settings: { url: string; model: string; num_ctx: number }
     options: { model: string; label: string; approx_bytes: number }[]
   }
+  /** Bereitschaft der Text-KI je Aufgabe – ohne Netzwerkzugriff ermittelt. */
+  text_ai?: { mode: 'local' | 'hybrid' | 'external'; tasks: TextAIEffective[] }
   tts_engines: TtsEngine[]
   piper_voices: { id: string; label: string; installed?: boolean }[]
   prerequisites: { what: string; fix: string }[]
+  /** Hinweise, die unabhängige Schritte nicht blockieren (z. B. Text-KI nicht erreichbar). */
+  warnings?: { what: string; fix: string }[]
   ready: boolean
 }
 

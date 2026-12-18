@@ -26,6 +26,7 @@ from . import (
     routes_sources,
     routes_speakers,
     routes_system,
+    routes_textai,
     routes_transcript,
     routes_voices,
 )
@@ -45,6 +46,9 @@ def _startup() -> None:
     apply_thread_limits(s)
     with session_scope() as db:
         bootstrap_admin(db)
+    from ..textai.bootstrap import run_bootstrap
+
+    run_bootstrap()  # bisherige Ollama-Einstellung idempotent als Profil übernehmen
     if os.environ.get("HOERWERK_WATCHDOG", "true").lower() != "false":
         start_watchdog()
     if s.test_mode:
@@ -79,6 +83,11 @@ def create_app(*, run_startup: bool = True) -> FastAPI:
 
     @app.exception_handler(UserFacingError)
     async def _user_error(_r: Request, exc: UserFacingError) -> JSONResponse:
+        code = getattr(exc, "kind", None)
+        if code:
+            from ..textai.errors import REMEDY
+
+            return _error(exc.status_code, exc.message, exc.hint, code=code, remedy=REMEDY.get(code))
         return _error(exc.status_code, exc.message, exc.hint)
 
     @app.exception_handler(StarletteHTTPException)
@@ -133,6 +142,7 @@ def create_app(*, run_startup: bool = True) -> FastAPI:
     for r in (
         routes_auth,
         routes_system,
+        routes_textai,
         routes_projects,
         routes_sources,
         routes_transcript,

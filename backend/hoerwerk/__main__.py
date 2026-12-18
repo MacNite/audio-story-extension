@@ -152,6 +152,40 @@ def reset_password(username: str) -> None:
     print("Passwort gesetzt; bestehende Sitzungen wurden beendet.")
 
 
+def textai_rotate_key() -> None:
+    """Verschlüsselt gespeicherte API-Schlüssel mit dem aktuellen Master-Schlüssel neu.
+
+    Ablauf: neuen Master-Schlüssel als HOERWERK_TEXTAI_MASTER_KEY(_FILE) bereitstellen, den bisherigen als
+    HOERWERK_TEXTAI_MASTER_KEY_PREVIOUS(_FILE), diesen Befehl ausführen, danach den bisherigen entfernen.
+    Gibt nur Anzahlen aus, nie Schlüssel.
+    """
+    from sqlalchemy import select
+
+    from .db import session_scope
+    from .models import TextAISecret
+    from .textai import secrets as sec
+
+    if not sec.master_keys().available:
+        print("Kein gültiger aktueller Master-Schlüssel bereitgestellt.", file=sys.stderr)
+        raise SystemExit(2)
+    done = skipped = failed = 0
+    with session_scope() as db:
+        for row in db.scalars(select(TextAISecret)).all():
+            try:
+                res = sec.reencrypt(bytes(row.ciphertext), row.key_id)
+            except sec.SecretLocked:
+                failed += 1
+                continue
+            if res is None:
+                skipped += 1
+                continue
+            row.ciphertext, row.key_id = res
+            done += 1
+    print(f"Neu verschlüsselt: {done}, bereits aktuell: {skipped}, nicht entschlüsselbar: {failed}")
+    if failed:
+        raise SystemExit(1)
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
         prog="hoerwerk", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -163,6 +197,15 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("healthcheck")
     rp = sub.add_parser("reset-password")
     rp.add_argument("--user", default="admin")
+    sub.add_parser("textai-rotate-key", help="API-Schlüssel mit neuem Master-Schlüssel neu verschlüsseln")
+    lc = sub.add_parser(
+        "textai-live-check",
+        help="Echten Text-KI-Anbieter kurz prüfen (erfundene Daten, kann Kosten verursachen)",
+    )
+    lc.add_argument("--kind", required=True, choices=["openai", "anthropic", "gemini", "openai_compat"])
+    lc.add_argument("--model", required=True)
+    lc.add_argument("--base-url", default="", help="nur openai_compat; Ziel muss freigegeben sein")
+    lc.add_argument("--ich-bestaetige-kosten", action="store_true", dest="confirmed")
     from .acceptance import add_arguments
 
     add_arguments(sub.add_parser("acceptance", help="Echtmodell-Abnahmetest"))
@@ -177,6 +220,12 @@ def main(argv: list[str] | None = None) -> None:
         healthcheck()
     elif args.cmd == "reset-password":
         reset_password(args.user)
+    elif args.cmd == "textai-rotate-key":
+        textai_rotate_key()
+    elif args.cmd == "textai-live-check":
+        from .textai import livecheck
+
+        raise SystemExit(livecheck.run(args.kind, args.model, args.base_url, confirmed=args.confirmed))
     elif args.cmd == "acceptance":
         from .acceptance import run
 

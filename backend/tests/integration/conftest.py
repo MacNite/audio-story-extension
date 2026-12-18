@@ -117,8 +117,17 @@ def fake_ollama() -> Iterator[str]:
     srv = ThreadingHTTPServer(("127.0.0.1", port), mod.Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
-    yield f"http://127.0.0.1:{port}"
+    url = f"http://127.0.0.1:{port}"
+    # Testmodus: Cloud-Adapter sprechen mit diesem Test-Server (fachlich weiterhin „extern“),
+    # und das Ziel ist als lokaler Testdienst freigegeben.
+    from hoerwerk.config import get_settings
+
+    os.environ["HOERWERK_TEXTAI_TEST_CLOUD_BASE"] = url
+    get_settings.cache_clear()
+    yield url
     srv.shutdown()
+    os.environ.pop("HOERWERK_TEXTAI_TEST_CLOUD_BASE", None)
+    get_settings.cache_clear()
 
 
 @pytest.fixture(scope="session")

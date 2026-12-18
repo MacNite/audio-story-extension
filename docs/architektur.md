@@ -13,14 +13,14 @@
      ▼         ▼                ▼              ▼
   worker    worker-asr      worker-tts      ollama (intern, optional) oder externe Instanz
   default,  asr             tts
-  llm
+  llm ──────────────────────────────────────▶ optional: externer Text-KI-Anbieter (HTTPS)
 ```
 
 | Dienst | Image | Aufgabe |
 |---|---|---|
 | `web` | `audio-story-extension-web` | nginx (unprivilegiert), Sicherheits-Header, CSP, SPA-Fallback |
 | `api` | `audio-story-extension-api` | REST-API (OpenAPI-Schema `/api/openapi.json`), Anmeldung, Uploads, Medien, SSE; führt beim Start Migrationen aus |
-| `worker` | `audio-story-extension-api` | Analyse (FFmpeg/ffprobe), Ollama-Aufrufe (Rollen, Bibel, Skript) |
+| `worker` | `audio-story-extension-api` | Analyse (FFmpeg/ffprobe), Text-KI-Aufrufe (Rollen, Kapitelnotizen, Bibel, Handlungsplan, Szenen) über Ollama oder einen externen Anbieter |
 | `worker-asr` | `audio-story-extension-worker-asr` | Transkription (faster-whisper), Sprecheranalyse (sherpa-onnx), ASR-Modell-Downloads |
 | `worker-tts` | `audio-story-extension-worker-tts` | Qwen3-TTS, Piper, Mischung, Mastering, Export, TTS-Modell-Downloads |
 | `postgres` | `postgres:17-bookworm` | Datenbank, nur internes Netz |
@@ -51,6 +51,45 @@ laufen als UID 568 mit schreibgeschütztem Root-Dateisystem, ohne Capabilities u
   (`/api/events`, `Last-Event-ID`, Wiederverbindung). Die Oberfläche fällt bei Störungen auf Abfragen
   per Intervall zurück.
 
+## Text-KI (lokal, hybrid, extern)
+
+Paket `backend/hoerwerk/textai/`, Anleitung für Betreiber in [text-ki.md](text-ki.md).
+
+* **Fünf Adapter** mit gemeinsamer Schnittstelle (`adapters/base.py`): Ollama (`engines/llm_ollama.py`),
+  OpenAI Responses API (`store: false`, strikte JSON-Schemata), Anthropic Messages API, Google Gemini
+  API und OpenAI-kompatible Server (Chat Completions). Alle Ergebnisse laufen durch dieselben
+  Pydantic-Schemata (`structured.py`, `schema.py`) mit begrenzten Wiederholungen.
+* **Auflösung** (`store.py`): Projekt → Aufgabenzuordnung → globaler Standard, je Aufgabe
+  (`suggest_roles`, `chapter_notes`, `series_bible`, `outline`, `scenes`, `rewrite_scene`), mit Herkunft
+  für Verbindung und Modell. Die globale Betriebsart (`local`/`hybrid`/`external`) sperrt externe Ziele
+  serverseitig; ein Projekt kann sie nicht aufheben. Standard nach Installation/Update: `local`; die
+  frühere Ollama-Einstellung wird beim Start übernommen (`bootstrap.py`).
+* **Plan und Freigabe** (`plan.py`, `privacy.py`, `inputs.py`): Vor jedem KI-Auftrag erzeugt der Server
+  einen Plan (Ziel, Modell, Datenarten, Quellen, Umfang, Kostenschätzung) mit Hash. Eine Freigabe
+  („Nur diesen Auftrag“ oder „Für diese Aufgabe im Projekt merken“) gilt nur für genau diesen
+  serverseitig berechneten Plan bzw. Datenumfang. Datenumfang je Projekt: nur lokal, geprüfte
+  Zusammenfassungen und Schreibvorgaben, zusätzlich genehmigte Transkriptausschnitte. Ein Wächter prüft
+  jeden ausgehenden Body: nie Audio, Stimmprofile, Pfade oder Zugangsdaten.
+* **Ausführung** (`runtime.py`): Die Auswahl ist je Auftrag fest. Vor **jeder** Einzelanfrage werden
+  Pause/Abbruch, Verbindung (aktiv, gleiche Revision), Betriebsart, Datenumfang, Freigabe (Widerruf),
+  Quellenstand und Budget erneut geprüft. Fehlerklassen (`errors.py`) mit Abhilfe; lokaler Ersatz nur auf
+  ein ausdrücklich gewähltes lokales Modell (Standard aus). Späte Ergebnisse überschreiben keine
+  manuellen Änderungen.
+* **Netzschutz** (`netguard.py`): Cloud-Anbieter nur über feste HTTPS-Adressen mit Zertifikatsprüfung;
+  eigene Server nur aus `HOERWERK_TEXTAI_ALLOWED_TARGETS` (genauer Host und Port, HTTP nur für dort
+  freigegebene lokale Ziele). Normalisierte Ziele, Prüfung der tatsächlich aufgelösten Adresse bei jeder
+  Verbindung (DNS-Wechsel), keine Weiterleitungen, keine Proxy-Umgebung, keine Ollama-Cloud-Modelle.
+* **Schlüssel** (`secrets.py`): Secret-Dateien bzw. `HOERWERK_TEXTAI_KEY_<NAME>` (fester Präfix, nie
+  aus dem Browser wählbar) oder Webeingabe, verschlüsselt mit Fernet (AES-128-CBC + HMAC-SHA256) und
+  einem per HKDF abgeleiteten Schlüssel aus dem Master-Schlüssel, mit Schlüssel-ID und gebunden an
+  Profil und Zielfingerabdruck. Nur `api` und `worker` erhalten das Secrets-Verzeichnis (schreibgeschützt).
+  Schlüssel erscheinen nie in Antworten, Logs, SSE, Auftragsparametern, Celery-Nachrichten oder Fehlern
+  (fremde Fehlertexte werden bereinigt).
+* **Kosten** (`costs.py`): Schätzung, gemeldeter Verbrauch und „nicht verfügbar“ getrennt; versionierte
+  Preistabelle; optionales hartes Projektlimit mit atomarer Reservierung der Obergrenze.
+* Tabellen: `textai_profiles`, `textai_secrets`, `textai_task_settings`, `textai_project_policies`,
+  `textai_plans`, `textai_consents`, `textai_release_texts`, `textai_usage`, `textai_prices`.
+
 ## Datenhaltung
 
 ```
@@ -80,7 +119,7 @@ gesamte Projektverzeichnis entfernt, inklusive abgeleiteter Stimmdateien.
 * Pfade werden ausschließlich serverseitig aus IDs gebildet und gegen das Datenverzeichnis geprüft.
 * Uploads: Größenlimit, Endungs-Whitelist, Inhaltsprüfung mit ffprobe, Prüfsumme gegen Duplikate.
 * Logs enthalten keine Inhalte (keine Transkripte oder Skripttexte), nur Auftragsarten, IDs und
-  Fehlertypen.
+  Fehlertypen. Das gilt auch für Text-KI-Anfragen und -Antworten sowie API-Schlüssel.
 * Testmodus (`HOERWERK_TEST_MODE=true`) ist in Oberfläche (dauerhaftes Banner), API-Header
   (`X-Hoerwerk-Test-Mode`) und Export-Metadaten („TESTMODUS“) sichtbar – die produktive Anwendung gibt
   nie unbemerkt Testantworten aus.

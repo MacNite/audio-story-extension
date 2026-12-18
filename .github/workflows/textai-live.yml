@@ -1,0 +1,76 @@
+# Live-Prüfung eines echten Text-KI-Anbieters (nur manuell, KANN KOSTEN VERURSACHEN).
+#
+# Sendet ausschließlich erfundene deutsche Beispieldaten (keine Projektdaten, kein Audio): einen
+# Verbindungstest, eine Modellliste und genau einen kurzen Schema-Test ohne Wiederholung
+# (ca. 350 Eingabe- und höchstens ~2.350 Ausgabe-Tokens). Abgerechnet wird über das API-Konto des
+# Anbieters – unabhängig von Chat-Abos (ChatGPT, Claude.ai, Gemini-App).
+#
+# Einrichtung (einmalig, durch Repository-Admins):
+#   Settings → Environments → „textai-live“ anlegen (empfohlen: Required reviewers),
+#   dort Secret HOERWERK_TEXTAI_LIVE_KEY mit einem eigens dafür angelegten, begrenzten API-Schlüssel.
+# Der Schlüssel erscheint weder in Logs noch in Artefakten (es werden keine Artefakte hochgeladen).
+
+name: Text-KI Live-Prüfung (manuell, kostenpflichtig)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "Anbietertyp"
+        type: choice
+        options: [openai, anthropic, gemini, openai_compat]
+        required: true
+      model:
+        description: "Genaue Modell-ID beim Anbieter"
+        required: true
+      base_url:
+        description: "Nur openai_compat: Adresse (https://host:port/v1)"
+        required: false
+        default: ""
+      allowed_target:
+        description: "Nur openai_compat: Freigabe host:port=extern"
+        required: false
+        default: ""
+      kosten_bestaetigt:
+        description: "Mir ist bewusst, dass beim Anbieter Kosten entstehen können"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: textai-live
+  cancel-in-progress: false
+
+jobs:
+  live:
+    if: ${{ inputs.kosten_bestaetigt }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: textai-live
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.32"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Abhängigkeiten (gesperrt, ohne Audio-Extras)
+        working-directory: backend
+        run: uv sync --frozen
+      - name: Live-Prüfung (Ausgabe nur Status, Fehlerklasse, Token-Zahlen)
+        working-directory: backend
+        env:
+          HOERWERK_TEXTAI_KEY_LIVE: ${{ secrets.HOERWERK_TEXTAI_LIVE_KEY }}
+          HOERWERK_TEXTAI_SECRETS_DIR: /nicht-vorhanden
+          HOERWERK_TEXTAI_ALLOWED_TARGETS: ${{ inputs.allowed_target }}
+          LIVE_KIND: ${{ inputs.kind }}
+          LIVE_MODEL: ${{ inputs.model }}
+          LIVE_BASE_URL: ${{ inputs.base_url }}
+        run: |
+          uv run --frozen python -m hoerwerk textai-live-check \
+            --kind "$LIVE_KIND" --model "$LIVE_MODEL" --base-url "$LIVE_BASE_URL" --ich-bestaetige-kosten

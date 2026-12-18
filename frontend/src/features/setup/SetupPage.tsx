@@ -1,21 +1,27 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, BrainCircuit, CheckCircle2, Cpu, Download, FlaskConical, HardDrive, PlugZap, RefreshCw, Save, Server } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Cpu, Download, FlaskConical, HardDrive, RefreshCw, Server } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router'
 import { jobApi, systemApi } from '../../api/endpoints'
 import { qk } from '../../api/keys'
-import type { CatalogModel, Job, OllamaHealth, SetupOverview } from '../../api/types'
+import type { CatalogModel, Job, SetupOverview } from '../../api/types'
 import { InlineJob } from '../../components/jobs/JobCard'
 import { WORKERS } from '../../components/layout/SystemStatusIndicator'
 import { Badge } from '../../components/ui/Badge'
 import { Button } from '../../components/ui/Button'
 import { ErrorBox, Notice } from '../../components/ui/ErrorBox'
-import { Checkbox, Field, Input, Select } from '../../components/ui/Field'
+import { Checkbox, Field, Select } from '../../components/ui/Field'
 import { PageSpinner } from '../../components/ui/Spinner'
 import { useToast } from '../../components/ui/Toast'
 import { isActive, upsertJob } from '../../hooks/useJobs'
 import { useLiveEvents } from '../../hooks/useLiveEvents'
 import { formatBytes } from '../../lib/format'
-import { missingRequired } from './setupLogic'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/Tabs'
+import { missingRequired, SETUP_TABS, tabFromHash, type SetupTab } from './setupLogic'
+import { TaskAssignment } from './TaskAssignment'
+import { TextAIProviders } from './TextAISection'
+import { useTextAIOverview } from './textaiLabels'
+import { UsageSection } from './UsageSection'
 
 const GROUP_LABEL: Record<string, string> = {
   asr: 'Transkription',
@@ -24,6 +30,7 @@ const GROUP_LABEL: Record<string, string> = {
   llm: 'Textmodell',
 }
 const SETUP_KINDS = ['model_download_asr', 'model_download_tts', 'ollama_pull']
+const MODE_LABEL: Record<string, string> = { local: 'Nur lokal', hybrid: 'Hybrid (lokal und extern)', external: 'Text-KI extern' }
 
 function ModelRow({ m, checked, onChange, busy }: { m: CatalogModel; checked: boolean; onChange: (v: boolean) => void; busy: boolean }) {
   return (
@@ -148,113 +155,6 @@ function ModelsSection({ setup, jobs }: { setup: SetupOverview; jobs: Job[] }) {
   )
 }
 
-function OllamaSection({ setup, jobs }: { setup: SetupOverview; jobs: Job[] }) {
-  const qc = useQueryClient()
-  const toast = useToast()
-  const conf = setup.ollama.settings
-  const [url, setUrl] = useState(conf.url)
-  const [model, setModel] = useState(conf.model)
-  const [numCtx, setNumCtx] = useState(String(conf.num_ctx))
-  const [result, setResult] = useState<OllamaHealth | null>(null)
-  const test = useMutation({
-    mutationFn: () => systemApi.testOllama({ url, model }),
-    onSuccess: setResult,
-  })
-  const save = useMutation({
-    mutationFn: () => systemApi.saveOllama({ url, model, num_ctx: Number(numCtx) || undefined }),
-    onSuccess: () => {
-      toast.success('Ollama-Einstellungen gespeichert')
-      void qc.invalidateQueries({ queryKey: qk.setup })
-    },
-  })
-  const pull = useMutation({
-    mutationFn: () => systemApi.pullOllama(model),
-    onSuccess: (j) => {
-      upsertJob(qc, j)
-      void qc.invalidateQueries({ queryKey: qk.globalJobs })
-    },
-  })
-  const pullJob = jobs.find((j) => j.kind === 'ollama_pull')
-  const h = result ?? setup.ollama
-  const dirty = url !== conf.url || model !== conf.model || numCtx !== String(conf.num_ctx)
-  const knownModel = setup.ollama.options.some((o) => o.model === model)
-  return (
-    <section className="hw-card space-y-4 p-5" aria-labelledby="ollama-title" data-testid="ollama-section">
-      <div className="flex flex-wrap items-center gap-3">
-        <h2 id="ollama-title" className="flex flex-1 items-center gap-2 font-display text-xl font-semibold">
-          <BrainCircuit className="size-5 text-accent-text" aria-hidden /> Textmodell (Ollama)
-        </h2>
-        {h.ok ? (
-          <Badge tone="success" icon={<CheckCircle2 className="size-3" aria-hidden />}>
-            Erreichbar{h.version ? ` · ${h.version}` : ''}
-          </Badge>
-        ) : (
-          <Badge tone="danger" icon={<AlertTriangle className="size-3" aria-hidden />}>
-            Nicht erreichbar
-          </Badge>
-        )}
-        {h.ok ? h.model_installed ? <Badge tone="success">Modell vorhanden</Badge> : <Badge tone="warning">Modell fehlt</Badge> : null}
-      </div>
-      <p className="text-sm text-muted">
-        Ollama läuft im eigenen Netz (intern: <code>http://ollama:11434</code>) oder auf einem anderen Rechner im LAN. Es werden keine
-        Cloud-Dienste verwendet.
-      </p>
-      <div className="grid gap-4 md:grid-cols-3">
-        <Field label="Adresse" help="z. B. http://ollama:11434 oder http://192.168.1.20:11434">
-          {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} value={url} onChange={(e) => setUrl(e.target.value)} />}
-        </Field>
-        <Field label="Modell">
-          {({ id }) => (
-            <Select id={id} value={knownModel ? model : '__custom'} onChange={(e) => e.target.value !== '__custom' && setModel(e.target.value)}>
-              {setup.ollama.options.map((o) => (
-                <option key={o.model} value={o.model}>
-                  {o.label} (ca. {formatBytes(o.approx_bytes)})
-                </option>
-              ))}
-              {!knownModel ? <option value="__custom">{model}</option> : null}
-            </Select>
-          )}
-        </Field>
-        <Field label="Kontextlänge (Tokens)" help="Größer braucht mehr Arbeitsspeicher.">
-          {({ id, describedBy }) => (
-            <Input id={id} aria-describedby={describedBy} inputMode="numeric" value={numCtx} onChange={(e) => setNumCtx(e.target.value.replace(/\D/g, ''))} />
-          )}
-        </Field>
-      </div>
-      <div className="flex flex-wrap gap-2">
-        <Button variant="secondary" icon={<PlugZap className="size-4" aria-hidden />} loading={test.isPending} onClick={() => test.mutate()} data-testid="test-ollama">
-          Verbindung testen
-        </Button>
-        <Button variant={dirty ? 'primary' : 'secondary'} icon={<Save className="size-4" aria-hidden />} disabled={!dirty} loading={save.isPending} onClick={() => save.mutate()}>
-          Speichern
-        </Button>
-        <Button
-          variant="secondary"
-          icon={<Download className="size-4" aria-hidden />}
-          disabled={!h.ok || !!h.model_installed || isActive(pullJob)}
-          loading={pull.isPending || isActive(pullJob)}
-          onClick={() => pull.mutate()}
-          data-testid="pull-ollama"
-        >
-          Ollama-Modell laden
-        </Button>
-      </div>
-      {!h.ok && h.error ? (
-        <Notice tone="danger" title={h.error}>
-          {h.hint}
-        </Notice>
-      ) : h.hint ? (
-        <Notice tone="warning">{h.hint}</Notice>
-      ) : null}
-      {h.ok && h.models.length ? <p className="text-xs text-subtle">Vorhandene Modelle: {h.models.join(', ')}</p> : null}
-      {pullJob && (isActive(pullJob) || pullJob.status === 'failed') ? <InlineJob job={pullJob} /> : null}
-      {test.error ? <ErrorBox error={test.error} compact /> : null}
-      {save.error ? <ErrorBox error={save.error} compact /> : null}
-      {pull.error ? <ErrorBox error={pull.error} compact /> : null}
-    </section>
-  )
-}
-
 function WorkersSection() {
   const status = useQuery({ queryKey: qk.systemStatus, queryFn: systemApi.status, refetchInterval: 30_000 })
   const s = status.data
@@ -304,6 +204,11 @@ export default function SetupPage() {
   const qc = useQueryClient()
   useLiveEvents(null)
   const setup = useQuery({ queryKey: qk.setup, queryFn: systemApi.setup })
+  const textai = useTextAIOverview()
+  const location = useLocation()
+  const navigate = useNavigate()
+  const tab = tabFromHash(location.hash)
+  const selectTab = (t: SetupTab) => void navigate({ hash: t === 'system' ? '' : `#${t}` }, { replace: true })
   const jobsQ = useQuery({
     queryKey: qk.globalJobs,
     queryFn: () => jobApi.list(null, { limit: 30 }),
@@ -329,7 +234,9 @@ export default function SetupPage() {
           <p className="hw-eyebrow">System</p>
           <h1 className="font-display text-3xl font-semibold">Einrichtung</h1>
           <p className="mt-1 max-w-3xl text-sm text-muted">
-            Prüfe die Voraussetzungen, lade die Modelle in den lokalen Cache und verbinde Ollama. Alle Daten bleiben auf diesem Server.
+            Prüfe die Voraussetzungen, lade die Audiomodelle in den lokalen Cache und richte die Text-KI ein. Audio (Transkription,
+            Sprecheranalyse, Sprachsynthese) wird immer auf diesem Server verarbeitet; ob Text-Aufgaben extern laufen dürfen, legst du unter
+            „KI-Anbieter“ fest.
           </p>
         </div>
         <Button variant="ghost" icon={<RefreshCw className="size-4" aria-hidden />} onClick={() => void setup.refetch()} loading={setup.isFetching}>
@@ -361,17 +268,46 @@ export default function SetupPage() {
               </Notice>
             ) : (
               <Notice tone="success" icon={<CheckCircle2 className="size-4" aria-hidden />} title="Alle Voraussetzungen erfüllt">
-                Die Verarbeitung läuft vollständig auf diesem Server.
+                Audio wird auf diesem Server verarbeitet. Text-KI: {MODE_LABEL[setup.data.text_ai?.mode ?? 'local']}.
               </Notice>
             )}
+            {setup.data.warnings?.length ? (
+              <Notice tone="info" title="Hinweise (blockieren andere Schritte nicht)" className="mt-3">
+                <ul className="space-y-1" data-testid="setup-warnings">
+                  {setup.data.warnings.map((w) => (
+                    <li key={w.what}>
+                      <span className="font-medium">{w.what}</span>
+                      {w.fix ? ` – ${w.fix}` : ''}
+                    </li>
+                  ))}
+                </ul>
+              </Notice>
+            ) : null}
           </section>
-          <WorkersSection />
-          <ModelsSection setup={setup.data} jobs={jobs} />
-          <OllamaSection
-            key={`${setup.data.ollama.settings.url}|${setup.data.ollama.settings.model}|${setup.data.ollama.settings.num_ctx}`}
-            setup={setup.data}
-            jobs={jobs}
-          />
+          <Tabs value={tab} onValueChange={(v) => selectTab(v as SetupTab)}>
+            <TabsList label="Bereiche der Einrichtung">
+              {SETUP_TABS.map((t) => (
+                <TabsTrigger key={t.id} value={t.id} testId={`setup-tab-${t.id}`}>
+                  {t.label}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+            <TabsContent value="system" className="space-y-6 pt-5">
+              <WorkersSection />
+              <ModelsSection setup={setup.data} jobs={jobs} />
+            </TabsContent>
+            <TabsContent value="ki-anbieter" className="space-y-6 pt-5">
+              {textai.error ? <ErrorBox error={textai.error} onRetry={() => void textai.refetch()} /> : null}
+              {textai.data ? <TextAIProviders ov={textai.data} jobs={jobs} /> : textai.isPending ? <PageSpinner /> : null}
+            </TabsContent>
+            <TabsContent value="ki-aufgaben" className="space-y-6 pt-5">
+              {textai.error ? <ErrorBox error={textai.error} onRetry={() => void textai.refetch()} /> : null}
+              {textai.data ? <TaskAssignment ov={textai.data} /> : textai.isPending ? <PageSpinner /> : null}
+            </TabsContent>
+            <TabsContent value="ki-verbrauch" className="space-y-6 pt-5">
+              <UsageSection />
+            </TabsContent>
+          </Tabs>
         </>
       ) : null}
     </div>

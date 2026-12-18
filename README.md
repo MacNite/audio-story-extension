@@ -2,8 +2,13 @@
 
 Hörwerk Studio ist eine deutschsprachige Webanwendung, die aus einem oder mehreren eigenen Hörbüchern
 oder Hörspielen eine neue, mehrstimmige **Fortsetzung** entwickelt, vertont und exportiert.
-Sie läuft vollständig auf dem eigenen Server, nur auf der CPU, ohne Cloud-Dienste und ohne Telemetrie,
-zum Beispiel auf einem NAS mit TrueNAS SCALE.
+Sie läuft auf dem eigenen Server, nur auf der CPU und ohne Telemetrie, zum Beispiel auf einem NAS mit
+TrueNAS SCALE. Nach der Installation arbeitet sie **nur lokal** – ohne Cloud-Konto. Für die Textaufgaben
+(Rollennamen, Kapitelnotizen, Serienbibel, Handlungsplan, Szenen) kann sie optional **hybrid** oder
+**extern** einen Text-KI-Anbieter nutzen (OpenAI, Anthropic, Google Gemini oder einen
+OpenAI-kompatiblen Server) – erst nach ausdrücklicher Einrichtung und Freigabe vor der ersten
+Übertragung. Audio (Transkription, Sprecher, Stimmen, Synthese, Export) bleibt immer lokal.
+Siehe [docs/text-ki.md](docs/text-ki.md).
 
 > **Rechte und Einwilligung:** Verwenden Sie nur Aufnahmen, an denen Sie die Rechte haben, und bilden Sie
 > reale Stimmen nur mit Einwilligung der betroffenen Personen nach. Die Anwendung fragt beides
@@ -18,11 +23,12 @@ zum Beispiel auf einem NAS mit TrueNAS SCALE.
    unsichere Wörter markiert, Korrigieren, Teilen, Zusammenführen, Rückgängig, Suche, Export als TXT/SRT/JSON,
    Freigabe.
 3. **Sprecher & Hörproben** – automatische Sprechertrennung (sherpa-onnx), buchübergreifender
-   Stimmabgleich, Zusammenführen/Aufteilen, Rollennamen mit Belegstellen (Ollama), ausgewählte Hörproben.
+   Stimmabgleich, Zusammenführen/Aufteilen, Rollennamen mit Belegstellen (Text-KI), ausgewählte Hörproben.
 4. **Stimmstudio** – Stimmen aus Hörproben (nur mit Einwilligung, Widerruf jederzeit), neue Stimmen aus
    einer Beschreibung (Qwen3-TTS VoiceDesign) oder leichte Standardstimmen (Piper); Testsätze, Versionen,
    Vergleich. Die verwendete Engine ist immer sichtbar; es wird nie still ersetzt.
-5. **Skript** – Serienbibel, Handlungsplan und Szenen mit Ollama (JSON-Schemata, Validierung),
+5. **Skript** – Serienbibel, Handlungsplan und Szenen mit der Text-KI (lokal mit Ollama oder je Aufgabe
+   über einen externen Anbieter; JSON-Schemata, Validierung) oder per manuellem Skriptimport,
    blockweiser Editor mit Rollen, Regie, Pausen, Musik und Geräuschen, Versionen, Vergleich,
    Laufzeitschätzung und **Freigabe** als Voraussetzung für die Produktion.
 6. **Produktion** – Probesynthese mit gemessener Laufzeitschätzung, Vorschau, Synthese mit Satz-Cache,
@@ -39,7 +45,8 @@ immer nur ein rechenintensiver Auftrag gleichzeitig.
 ### TrueNAS SCALE (fertige Images)
 
 Siehe **[docs/truenas.md](docs/truenas.md)** – Datasets anlegen, eine der YAML-Dateien aus
-[`deploy/truenas/`](deploy/truenas/) anpassen und per *Install via YAML* installieren.
+[`deploy/truenas/`](deploy/truenas/) anpassen (Ollama intern, Ollama extern oder ganz ohne Ollama) und per
+*Install via YAML* installieren.
 
 ### Lokal mit Docker Compose
 
@@ -56,6 +63,11 @@ Standardmäßig ist die Oberfläche nur über Loopback erreichbar (`HOERWERK_HTT
 
 * **Ollama intern** (Standard): `COMPOSE_PROFILES=ollama-intern`, `HOERWERK_OLLAMA_URL=http://ollama:11434`.
 * **Ollama extern**: `COMPOSE_PROFILES=` (leer) und `HOERWERK_OLLAMA_URL=http://<host>:11434`.
+* **Ganz ohne Ollama**: `COMPOSE_PROFILES=` (leer) und `HOERWERK_OLLAMA_URL=` (leer) – Text-KI dann nur
+  über einen externen Anbieter (Einrichtung → KI-Anbieter) oder Skript manuell importieren.
+* **Externe Text-KI (optional)**: API-Schlüssel als Datei in `secrets/textai/` (nie in `.env`), siehe
+  [docs/text-ki.md](docs/text-ki.md). „Nur lokal“ zusätzlich per Netzwerk absichern:
+  `docker compose -f compose.yaml -f deploy/compose.offline.yaml up -d`.
 * Fertige Images statt lokalem Build: `HOERWERK_REGISTRY=ghcr.io/macnite`, `HOERWERK_TAG=latest`,
   dann `docker compose pull && docker compose up -d`.
 
@@ -64,6 +76,7 @@ Standardmäßig ist die Oberfläche nur über Loopback erreichbar (`HOERWERK_HTT
 | Thema | Datei |
 |---|---|
 | Installation auf TrueNAS SCALE, Updates, Rollback, Diagnose | [docs/truenas.md](docs/truenas.md) |
+| Text-KI lokal, hybrid oder extern: Anbieter, Schlüssel, Freigaben, Kosten | [docs/text-ki.md](docs/text-ki.md) |
 | Architektur, Aufträge, Datenhaltung, Sicherheit | [docs/architektur.md](docs/architektur.md) |
 | Modelle, Quellen, Lizenzen | [docs/modelle-und-lizenzen.md](docs/modelle-und-lizenzen.md) |
 | Abnahmetest mit echten Modellen (Laufzeit, Echtzeitfaktor, RAM) | [docs/abnahme.md](docs/abnahme.md) |
@@ -122,7 +135,9 @@ Bildschirmfotos landen in `frontend/test-results/screens/` (nur synthetische Tes
 ### Testmodus
 
 `HOERWERK_TEST_MODE=true` ersetzt Transkription, Sprechertrennung und Synthese durch deterministische
-Test-Adapter. Er ist nur für Tests gedacht und überall sichtbar: Banner in der Oberfläche, Header
+Test-Adapter. Zusätzlich darf dann `HOERWERK_TEXTAI_TEST_CLOUD_BASE` Cloud-Anbieter auf einen lokalen
+Test-Server umleiten (die Oberfläche zeigt das Umleitungsziel an); im Produktivbetrieb wirkt die
+Variable nicht. Er ist nur für Tests gedacht und überall sichtbar: Banner in der Oberfläche, Header
 `X-Hoerwerk-Test-Mode`, Hinweis „TESTMODUS“ in allen Export-Metadaten.
 
 ## CI und Images
@@ -133,7 +148,8 @@ GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) prüft j
    ESLint, TypeScript, Vitest, Produktions-Build, Compose-Varianten, shellcheck.
 2. **Bauen + Testen** – alle vier Images (linux/amd64, Buildx mit Cache), isolierter Test-Stack aus genau
    diesen Images, Healthchecks, Upload, Range, SSE, Export mit echtem FFmpeg, Worker-Neustart,
-   Playwright-Tests aller sechs Schritte auf Desktop und Mobil.
+   Playwright-Tests aller sechs Schritte und der Text-KI-Anbieter (gegen einen lokalen Test-Server, nie
+   gegen echte Anbieter) auf Desktop und Mobil.
 3. **Veröffentlichen** – nur auf dem Standardzweig und für Tags `v*`, nach grünen Prüfungen, nach
    `ghcr.io/macnite/audio-story-extension-{web,api,worker-asr,worker-tts}` mit den Tags `sha-<commit>`,
    `latest` (Standardzweig) und der Versionsnummer (Release).
