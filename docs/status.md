@@ -32,7 +32,8 @@ als geprüft steht, gilt als nicht geprüft.
 ### Hörspiel-Soundstudio, Downloads, Sprecher-Höchstzahl (dieser Zweig, ohne Docker-Stack)
 
 Lokal mit PostgreSQL 16, Redis und `scripts/dev-local.sh` (Testmodus, Test-Ollama, Mock für Freesound und
-Openverse); Docker-Images und der Compose-Test-Stack wurden lokal **nicht** gebaut (folgt in CI).
+Openverse); Docker-Images und der Compose-Test-Stack wurden lokal **nicht** gebaut, sondern in GitHub Actions
+(Lauf für `8fbbd29`, alle Jobs bestanden, siehe „CI-Läufe“).
 
 | Prüfung | Ergebnis |
 | --- | --- |
@@ -229,3 +230,4 @@ Weitere Läufe stehen im Abschnitt „CI-Läufe“ unten; spätere reine Doku-Co
 | `7150106` | [50142996846](https://github.com/MacNite/audio-story-extension/actions/runs/50142996846) | **bestanden** – Prüfen, Bauen + Testen, Veröffentlichen (GHCR: `latest`, `sha-7150106`) |
 | `d7a45ee` | [50231787917](https://github.com/MacNite/audio-story-extension/actions/runs/50231787917) | fehlgeschlagen – interne Ollama im Test-Stack nicht in der Freigabeliste (neuer Zielschutz wirkte wie vorgesehen) |
 | `a098622` | [50256203289](https://github.com/MacNite/audio-story-extension/actions/runs/50256203289) | **bestanden** – Prüfen, Bauen + Testen (Text-KI eingeschlossen); Veröffentlichen übersprungen (kein Standardzweig) |
+| `8fbbd29` | [50371038932](https://github.com/MacNite/audio-story-extension/actions/runs/50371038932) (PR #5), [50370907731](https://github.com/MacNite/audio-story-extension/actions/runs/50370907731) (Push) | **bestanden** – Prüfen, Bauen + Testen (Test-Stack mit `fake-sound`, API-Gesamtablauf, Playwright inkl. Soundstudio); Veröffentlichen übersprungen (kein Standardzweig). Screenshots im Artefakt `e2e-berichte` |
