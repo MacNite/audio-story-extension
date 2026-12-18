@@ -57,7 +57,19 @@ for name in allowed:
 ' "$1"
 }
 echo "• Text-KI-Schlüssel nur in api und worker (schreibgeschützt, nicht als Umgebungsvariable)"
+# Einstellungen, die api (Einrichtung/Statusprüfung) und Worker gleich sehen müssen
+check_shared_env() {
+  python3 -c '
+import json, sys
+s = json.load(sys.stdin)["services"]
+for key in ("HOERWERK_ASR_MODEL", "HOERWERK_LLM_MODEL", "HOERWERK_CPU_THREADS"):
+    vals = {n: (v.get("environment") or {}).get(key) for n, v in s.items() if n in ("api", "worker", "worker-asr", "worker-tts")}
+    if len(set(vals.values())) != 1 or None in vals.values():
+        sys.exit(f"Fehler: {key} unterscheidet sich zwischen Diensten: {vals}")
+'
+}
 COMPOSE_PROFILES=ollama-intern docker compose --env-file "$tmp/test.env" -f compose.yaml config --format json | check_textai prod
+COMPOSE_PROFILES=ollama-intern docker compose --env-file "$tmp/test.env" -f compose.yaml config --format json | check_shared_env
 COMPOSE_PROFILES='' docker compose --env-file "$tmp/test.env" -f compose.yaml -f deploy/compose.test.yaml config --format json \
   | check_textai test
 for f in deploy/truenas/*.yaml; do
@@ -70,6 +82,7 @@ for f in deploy/truenas/*.yaml; do
       | python3 -c "import json,sys; d=json.load(sys.stdin); print(sum(1 for v in d['services'].values() if v.get('ports')))")
   [ "$n" = "1" ] || { echo "Fehler: mehr als ein Dienst mit Ports in $f" >&2; exit 1; }
   docker compose -f "$tmp/nas.yaml" config --format json | check_textai prod
+  docker compose -f "$tmp/nas.yaml" config --format json | check_shared_env
   tags=$(grep -oE "ghcr.io/macnite/audio-story-extension-[a-z-]+:[A-Za-z0-9._-]+" "$f" | sed 's/.*://' | sort -u | wc -l)
   [ "$tags" = "1" ] || { echo "Fehler: uneinheitliche Image-Tags in $f" >&2; exit 1; }
 done

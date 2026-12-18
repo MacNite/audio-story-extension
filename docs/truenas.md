@@ -119,6 +119,8 @@ Optional anpassen:
 * `HOERWERK_CPU_THREADS` – Threads je Auftrag (z. B. Anzahl physischer Kerne minus 2).
 * `HOERWERK_LLM_MODEL` – Ollama-Modell (`qwen3:4b` Standard; `qwen3:8b` besser, braucht mehr RAM).
 * `HOERWERK_ASR_MODEL` – Whisper-Größe (`small` Standard; `base` schneller, `medium` genauer, langsamer).
+  Steht im gemeinsamen Block `x-env`, damit Einrichtung (`api`) und `worker-asr` dasselbe Modell prüfen
+  bzw. laden – nicht nur beim `worker-asr` setzen, sonst meldet die Einrichtung das Modell dauerhaft als fehlend.
 * `HOERWERK_TEXTAI_ALLOWED_TARGETS` – nur für **eigene** OpenAI-kompatible Server oder ein zusätzliches
   Ollama: kommagetrennte Freigabeliste genauer Ziele mit Port, z. B. `"192.168.1.30:8000=lokal"`. Cloud-Anbieter
   brauchen keinen Eintrag (feste HTTPS-Adressen). Siehe [text-ki.md](text-ki.md#eigene-server-freigabeliste).

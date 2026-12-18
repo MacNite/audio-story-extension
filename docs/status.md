@@ -30,6 +30,7 @@ als geprüft steht, gilt als nicht geprüft.
 | Prüfung | Ergebnis |
 |---|---|
 | `pytest` gegen PostgreSQL 16 + Redis (mit espeak-ng/ffmpeg) | 194 bestanden, 0 übersprungen (neu: `test_users.py` mit 6 Tests – Passwortwechsel-Pflicht, verbotene Admin-Endpunkte, Isolation privater Projekte inkl. Elternketten und Audio, Teilen/Privatstellen, Sperren/Zurücksetzen, Admin-Regeln und Löschen mit Übertragung, Live-Ereignisse; `test_external_ai_needs_account_permission`) |
+| `scripts/validate_compose.sh` (neu: gleiche Modell-/Thread-Einstellungen für api und Worker; `HOERWERK_ASR_MODEL` lag nur bei `worker-asr`, die Einrichtung prüfte deshalb immer `small`) | ohne Befund |
 | Ruff, Ruff-Format, Mypy (`hoerwerk`, 75 Dateien), `alembic check`, Migration 0002 → 0003 → 0002 → 0003 mit Daten | ohne Befund |
 | Frontend: Lint, Typecheck, Vitest, Build | ohne Befund, 84 Unit-Tests |
 | Playwright gegen `dev-local.sh` + Vite-Vorschau (Desktop + Pixel 7) | 32 bestanden (neu: 4 Desktop-Tests – Konto anlegen, eigenes Passwort beim ersten Anmelden, keine Einrichtung für Bearbeitung, privates Projekt für Administration unsichtbar und nach Teilen sichtbar, gesperrtes Konto) |
