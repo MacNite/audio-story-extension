@@ -75,6 +75,8 @@ class Settings(BaseSettings):
     diarization_threshold: float = 0.5
     diarization_window_seconds: int = 1800
     speaker_match_threshold: float = 0.62
+    # Ähnlichkeit, ab der fensterweise erkannte Sprecher zu einer Person gruppiert werden
+    speaker_cluster_threshold: float = 0.72
 
     # --- Text-KI (Ollama) ---
     ollama_url: str = "http://ollama:11434"

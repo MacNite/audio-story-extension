@@ -7,7 +7,7 @@ import {
   useSensors,
   type DragEndEvent,
 } from '@dnd-kit/core'
-import { SCRIPT_STATUS_LABEL } from './scriptLogic'
+import { missingCasting, SCRIPT_STATUS_LABEL } from './scriptLogic'
 import { SortableContext, arrayMove, sortableKeyboardCoordinates, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Clock, FileText, ListTree, Pencil, Plus, Sparkles, Trash2, Wand2 } from 'lucide-react'
@@ -31,9 +31,9 @@ import { formatDuration, formatNumber } from '../../../lib/format'
 import { BlockCard } from './BlockCard'
 
 
-function StatsBar({ version }: { version: ScriptVersionDetail }) {
+function StatsBar({ version, roles }: { version: ScriptVersionDetail; roles: Role[] }) {
   const st = version.stats
-  const missing = Object.entries(st.missing_casting)
+  const missing = missingCasting(version, new Map(roles.map((r) => [r.id, r.name])))
   return (
     <div className="space-y-2" data-testid="script-stats">
       <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm">
@@ -54,7 +54,7 @@ function StatsBar({ version }: { version: ScriptVersionDetail }) {
       </dl>
       {missing.length ? (
         <Notice tone="warning" icon={<AlertTriangle className="size-4" aria-hidden />} title="Fehlende Besetzung">
-          <span data-testid="missing-casting">{missing.map(([k, n]) => `${k} (${n} ${n === 1 ? 'Block' : 'Blöcke'})`).join(', ')}</span> – weise in Schritt 4
+          <span data-testid="missing-casting">{missing.map((m) => `${m.name} (${m.blocks} ${m.blocks === 1 ? 'Block' : 'Blöcke'})`).join(', ')}</span> – weise in Schritt 4
           jeder Rolle eine bestätigte Stimme zu.
         </Notice>
       ) : null}
@@ -428,6 +428,7 @@ export function ChapterEditor({
 export function VersionHeader({
   projectId,
   version,
+  roles = [],
   outlineJob,
   scenesJob,
   onFork,
@@ -435,6 +436,7 @@ export function VersionHeader({
 }: {
   projectId: string
   version: ScriptVersionDetail
+  roles?: Role[]
   outlineJob: Job | null
   scenesJob: Job | null
   onFork: () => void
@@ -462,7 +464,9 @@ export function VersionHeader({
   const outlineRunning = isActive(outlineJob)
   const scenesRunning = isActive(scenesJob)
   const totalScenes = (version.outline.chapters ?? []).reduce((n, c) => n + c.scenes.length, 0)
-  const writtenScenes = new Set(version.blocks.map((b) => b.scene_id).filter(Boolean)).size
+  // Nur Szenen des aktuellen Handlungsplans zählen (alte Szenen-IDs aus früheren Plänen nicht)
+  const planScenes = new Set((version.outline.chapters ?? []).flatMap((c) => c.scenes.map((sc) => sc.id)))
+  const writtenScenes = new Set(version.blocks.map((b) => b.scene_id).filter((id) => id && planScenes.has(id))).size
 
   return (
     <div className="space-y-3 rounded-2xl border border-line bg-surface-1 p-4">
@@ -500,7 +504,7 @@ export function VersionHeader({
           </Button>
         )}
       </div>
-      <StatsBar version={version} />
+      <StatsBar version={version} roles={roles} />
       {editable && version.mode === 'template' ? (
         <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -568,7 +572,10 @@ export function VersionHeader({
         onConfirm={() => outline.mutateAsync()}
       >
         <p>
-          Der Handlungsplan wird ersetzt. {version.blocks.length ? 'Bereits geschriebene Blöcke und Kapitel bleiben bestehen.' : 'Die Kapitel werden neu angelegt.'}
+          Der Handlungsplan wird ersetzt.{' '}
+          {version.blocks.length
+            ? 'Kapitel mit bereits geschriebenem Text bleiben samt ihren Blöcken erhalten; neu geplante Kapitel werden dahinter angefügt. Leere Kapitel werden durch den neuen Plan ersetzt.'
+            : 'Die Kapitel werden neu angelegt.'}
         </p>
       </ConfirmDialog>
     </div>

@@ -16,7 +16,8 @@ Spitzen-Speicher des zuständigen Workers und die Größe des geladenen Ollama-M
 4. Rollennamen (Ollama)
 5. Stimmdesign (Qwen3-TTS VoiceDesign 1.7B)
 6. Synthese mit der gewählten Designstimme (Qwen3-TTS Base 0.6B)
-7. Stimmklon aus einer Hörprobe (nur mit `--einwilligung-bestaetigt`)
+7. Stimmklon aus einer Hörprobe (nur mit `--einwilligung-bestaetigt`; dann Pflicht – ohne geeignete
+   Hörprobe scheitert die Abnahme, statt den Schritt auszulassen)
 8. Standardstimme (Piper)
 9. optional `--produktion`: Serienbibel, Plan und Szenen per Ollama sowie eine Produktion von etwa einer
    Minute mit allen Exporten
@@ -63,3 +64,18 @@ legt den Bericht als Artefakt und in der Zusammenfassung ab. Die Werte gelten f�
   nutzt den gemessenen Wert der Probesynthese in Schritt 6 für ihre Schätzung.
 * Wird ein Worker mit Exit 137 beendet, reicht die Speichergrenze nicht: Grenze erhöhen,
   `qwen3:4b` statt größerer Modelle verwenden oder VoiceDesign nur kurz nutzen.
+
+### Grenzen der Messwerte
+
+* **Worker-Spitzenwert:** Der Wert stammt aus `ru_maxrss` und ist der bisherige Höchstwert des
+  Worker-Prozesses. Nach einem großen Auftrag kann ein kleiner Schritt diesen Wert „erben“; FFmpeg und
+  der getrennte Ollama-Dienst sind darin nicht enthalten. Für die Entscheidung über Speichergrenzen
+  während des Laufs zusätzlich `sudo docker stats` für alle Container mitschreiben (z. B.
+  `while sleep 5; do date +%T; sudo docker stats --no-stream --format '{{.Name}} {{.MemUsage}}'; done`)
+  und die Werte den Zeitfenstern der Schritte zuordnen. Maßgeblich ist die Summe aller Container plus
+  Reserve für TrueNAS und den ZFS-Cache.
+* **Mehrstimmige Produktion:** `--produktion` besetzt die Rollen mit der Piper-Standardstimme. Für eine
+  Vollabnahme zusätzlich von Hand mindestens zwei Kapitel mit zwei verschiedenen Stimmen erzeugen,
+  darunter eine ausdrücklich erlaubte Qwen-Referenzstimme, und WAV, MP3 und M4B anhören (Übergänge,
+  Kapitelanfänge, letzter Satz, Titel und Cover).
+

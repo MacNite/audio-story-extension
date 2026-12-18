@@ -26,6 +26,13 @@ Gültigkeit geprüft.
   rechenintensiver Auftrag gleichzeitig (Ollama eingeschlossen), damit sich die Modelle den Speicher
   nicht gegenseitig wegnehmen. Die Speichergrenzen je Container stehen in der YAML (`deploy.resources`)
   und lassen sich anpassen.
+* **Wenig RAM (unter 16 GB für Apps):** Modelle nicht im Speicher halten, sondern zwischen den
+  Arbeitsschritten entladen: `HOERWERK_LLM_KEEP_ALIVE: "0"` (Ollama entlädt das Sprachmodell direkt nach
+  jeder Antwort – gilt auch für eine externe Ollama-Instanz) und `HOERWERK_MODEL_IDLE_UNLOAD_SECONDS: "60"`
+  (Whisper, Sprecheranalyse, Qwen3-TTS und Piper werden nach einer Minute Leerlauf freigegeben). Das kostet
+  bei jedem Schrittwechsel Ladezeit, senkt aber die gleichzeitige Belegung. Maßgeblich ist der
+  **Spitzenwert aller Container zusammen** plus Reserve für TrueNAS und den ZFS-Cache: während eines
+  Abnahmelaufs mit `sudo docker stats` beobachten (siehe [Abnahme](abnahme.md)).
 * **CPU:** x86-64 (linux/amd64). Mehr Kerne verkürzen Transkription und Synthese. Die Zahl der Threads
   je Auftrag steuert `HOERWERK_CPU_THREADS` (Standard 4).
 * **Speicherplatz:** Modelle ca. 8–10 GB (Whisper small, sherpa-onnx, Qwen3-TTS 0.6B + 1.7B, Piper,
@@ -138,10 +145,30 @@ den [Abnahmetest](abnahme.md) ausführen.
   (Datenbank, Valkey) bzw. nur mit ausgehendem Zugang (Worker, Ollama – für Modell-Downloads).
 * Die Anmeldung ist immer aktiv. Fehlversuche werden gebremst.
 * Für Zugriff von außerhalb des LANs **keine Portweiterleitung** im Router einrichten. Verwenden Sie
-  ein VPN (z. B. WireGuard/Tailscale) oder einen HTTPS-Reverse-Proxy. Bei HTTPS davor
-  `HOERWERK_COOKIE_SECURE: "true"` setzen. Reicht der Reverse-Proxy den ursprünglichen Host-Header
-  nicht weiter, werden Änderungen mit „Anfrage von fremder Herkunft abgelehnt“ blockiert; dann die
-  öffentliche Adresse eintragen: `HOERWERK_TRUSTED_ORIGINS: "https://hoerwerk.example.org"`.
+  ein VPN (z. B. WireGuard/Tailscale) oder einen HTTPS-Reverse-Proxy (siehe unten).
+* **Ohne HTTPS** gehen Anmeldung, Sitzungs-Cookie und Audiodaten unverschlüsselt durchs Netz. Die
+  Standardvorlage setzt deshalb ein vertrauenswürdiges, abgeschottetes LAN voraus.
+
+### HTTPS-Variante (empfohlen, sobald das Netz nicht vollständig vertrauenswürdig ist)
+
+1. **TLS terminieren** mit einem Reverse-Proxy auf dem NAS oder im LAN (z. B. Caddy, Traefik oder
+   Nginx Proxy Manager als TrueNAS-App) mit einem Zertifikat für einen festen Namen, etwa
+   `hoerwerk.heim.example`. Ziel ist `http://<NAS-IP>:8080`.
+2. **Direkten Port einschränken:** In der YAML statt `"LAN-IP-ERSETZEN:8080:8080"` nur die Adresse
+   eintragen, über die der Proxy zugreift – läuft der Proxy auf demselben NAS, `"127.0.0.1:8080:8080"`.
+   So ist die unverschlüsselte Oberfläche aus dem übrigen Netz nicht mehr erreichbar.
+3. **Sicheres Cookie und Herkunft:** `HOERWERK_COOKIE_SECURE: "true"` und
+   `HOERWERK_TRUSTED_ORIGINS: "https://hoerwerk.heim.example"` setzen (ohne Schrägstrich am Ende).
+   Fehlt die Herkunft, werden Änderungen mit „Anfrage von fremder Herkunft abgelehnt“ blockiert.
+4. **Proxy-Einstellungen:** Uploads bis 80 MiB je Teilstück (Musik/Geräusche bis 300 MiB am Stück)
+   zulassen, Zeitlimits für Anfragen auf mindestens 10 Minuten setzen und für `/api/events`
+   (Fortschrittsanzeige, Server-Sent Events) das Puffern abschalten. Die Login-Bremse zählt die Adresse,
+   die das nginx im Web-Container sieht (frei wählbare `X-Forwarded-For`-Einträge werden ignoriert).
+   Hinter einem Reverse-Proxy ist das dessen Adresse: alle Zugriffe teilen sich dann einen Zähler
+   (10 Fehlversuche, danach 15 Minuten Sperre).
+5. **Prüfen:** Im Browser über `https://…` anmelden, eine Quelle hochladen, eine Hörprobe abspielen und
+   einen laufenden Auftrag beobachten. Von einem anderen Gerät `http://<NAS-IP>:8080` aufrufen – das
+   muss scheitern.
 
 ## 7. Diagnose
 
@@ -178,12 +205,17 @@ sudo docker exec -it ix-hoerwerk-api-1 python -m hoerwerk reset-password --user 
 Die Images werden von GitHub Actions bei jedem grünen Stand auf dem Standardzweig mit drei Arten von
 Tags veröffentlicht: `latest`, `sha-<kurzer-commit>` und bei Releases `1.2.3` / `1.2`.
 Alle vier Images eines Stands tragen jeweils dieselben Tags – verwenden Sie immer **einen** Tag für alle.
+Die YAML verweist an **fünf** Stellen auf diese vier Images: `web`, `api`, `worker` (nutzt das API-Image),
+`worker-asr` und `worker-tts`.
 
+* **Empfohlen: feste Version.** Erzeugen Sie die YAML mit festem Tag neu, statt von Hand zu ersetzen:
+  `python3 scripts/gen_truenas.py --tag 1.2.3 --out /tmp/hoerwerk-yaml` und Ihre Werte (Passwörter,
+  LAN-IP) wieder eintragen. Von Hand: alle **fünf** `:latest` durch denselben Tag ersetzen
+  (z. B. `:sha-1a2b3c4` oder `:1.2.3`), App → **Edit**. Prüfen:
+  `grep -c "audio-story-extension-.*:1.2.3" hoerwerk.yaml` muss `5` ergeben.
 * **Update mit `latest`:** App → **Update** (bzw. *Pull images* / *Redeploy*). Migrationen laufen beim
-  Start automatisch.
-* **Empfohlen: feste Version.** In der YAML `:latest` an allen vier Stellen durch z. B. `:sha-1a2b3c4`
-  oder `:1.2.3` ersetzen (App → **Edit**). Mit `python3 scripts/gen_truenas.py --tag 1.2.3` erzeugen Sie
-  die Dateien mit festem Tag neu.
+  Start automatisch. `latest` folgt jedem grünen Stand des Standardzweigs – für den produktiven Betrieb
+  besser eine feste Version wählen.
 * **Vor jedem Update sichern** (Abschnitt 9) – Migrationen können nicht immer rückwärts laufen.
 * **Rollback:** App → Edit → vorherigen Tag eintragen → Save. Wenn das Update die Datenbank migriert
   hat, zusätzlich die Sicherung von vor dem Update einspielen.

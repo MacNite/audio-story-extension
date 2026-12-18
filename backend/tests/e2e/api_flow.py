@@ -407,6 +407,26 @@ def run(api: Api) -> None:
     )
     v = api.get(f"/api/script-versions/{vid}")
     ok("Manuelle Änderung geschützt", any(b["text"] == "Siehst du das Licht dort oben?" for b in v["blocks"]))
+    order = [b["scene_id"] for b in sorted(v["blocks"], key=lambda b: (b["chapter_id"], b["position"]))]
+    idx = [i for i, sid in enumerate(order) if sid == scene_id]
+    ok("Neu geschriebene Szene bleibt zusammenhängend", idx == list(range(idx[0], idx[-1] + 1)), order)
+    ok("Freigabeprüfung ohne Befund", v.get("approval_problems") == [], v.get("approval_problems"))
+    # Projektgrenzen: unbekannte Rolle wird abgelehnt
+    api.req(
+        "PATCH", f"/api/blocks/{blk['id']}", expect=(400, 404, 409, 422), json={"role_id": "gibt-es-nicht"}
+    )
+    # Regie in Klammern sperrt die Freigabe – serverseitig, nicht nur in der Oberfläche
+    probe = v["blocks"][2]
+    api.req("PATCH", f"/api/blocks/{probe['id']}", json={"text": "Komm her [flüstert] schnell."})
+    v = api.get(f"/api/script-versions/{vid}")
+    ok(
+        "Freigabeprüfung meldet Klammerregie",
+        any(pr["reason"] == "bracket_direction" for pr in v.get("approval_problems", [])),
+        v.get("approval_problems"),
+    )
+    blocked = api.req("POST", f"/api/script-versions/{vid}/approve", expect=(400, 409), json={})
+    ok("Freigabe mit Klammerregie abgelehnt", "Klammerregie" in str(blocked), blocked)
+    api.req("PATCH", f"/api/blocks/{probe['id']}", json={"text": probe["text"]})
     r = api.c.post(
         f"/api/projects/{pid}/production/start",
         json={"version_id": vid, "confirm": True},

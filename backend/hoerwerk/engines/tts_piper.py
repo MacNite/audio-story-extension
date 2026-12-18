@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any
 
 import numpy as np
@@ -20,6 +21,14 @@ PIPER_PARAMS = [
 
 _lock = threading.Lock()
 _voices: dict[str, Any] = {}
+_last_used = 0.0
+
+
+def unload_if_idle() -> None:
+    s = get_settings()
+    with _lock:
+        if _voices and time.monotonic() - _last_used > s.model_idle_unload_seconds:
+            _voices.clear()
 
 
 def installed_voices() -> list[str]:
@@ -54,7 +63,9 @@ class PiperTTS:
         )
 
     def _voice(self, name: str) -> Any:
+        global _last_used
         with _lock:
+            _last_used = time.monotonic()
             if name in _voices:
                 return _voices[name]
             try:

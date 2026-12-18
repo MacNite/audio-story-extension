@@ -114,6 +114,23 @@ class OllamaClient:
             raise self._unreachable(exc) from exc
 
     # ------------------------------------------------------------------
+    def _fit_messages(self, messages: list[dict[str, str]], reserve: int) -> list[dict[str, str]]:
+        """Kürzt den Korrekturverlauf; passt schon die Grundanfrage nicht, gibt es einen klaren Fehler."""
+        if _messages_tokens(messages) + reserve <= self.num_ctx:
+            return messages
+        base, history = messages[:2], messages[2:]
+        # nur die letzte Korrektur behalten (ohne die lange fehlerhafte Antwort)
+        trimmed = [*base, *history[-1:]] if history else base
+        if _messages_tokens(trimmed) + reserve <= self.num_ctx:
+            return trimmed
+        need = _messages_tokens(base) + reserve
+        raise UserFacingError(
+            f"Die Anfrage ist zu groß für das Kontextfenster des Textmodells (ca. {need} von "
+            f"{self.num_ctx} Tokens).",
+            "Erhöhe in der Einrichtung das Kontextfenster (num_ctx), wähle ein Modell mit größerem Kontext "
+            "oder kürze Vorlage, Serienbibel bzw. Zielwortzahl.",
+        )
+
     def chat_json(
         self,
         system: str,
@@ -124,7 +141,14 @@ class OllamaClient:
         temperature: float | None = None,
         seed: int | None = None,
         max_retries: int | None = None,
+        output_reserve: int = 1500,
     ) -> T:
+        """Strukturierte Anfrage mit Validierung und Korrekturschleife.
+
+        Die gesamte Anfrage (Anweisungen, Daten, Antwortschema, Korrekturverlauf) plus ``output_reserve``
+        Tokens für die Antwort muss ins Kontextfenster passen. Sonst würde Ollama den Anfang still
+        abschneiden (Anweisungen, Rollen) – stattdessen gibt es eine behebbare Fehlermeldung.
+        """
         s = get_settings()
         retries = s.llm_max_retries if max_retries is None else max_retries
         messages: list[dict[str, str]] = [
@@ -135,8 +159,10 @@ class OllamaClient:
             {"role": "user", "content": user},
         ]
         json_schema = schema.model_json_schema()
+        schema_tokens = estimate_tokens(json.dumps(json_schema, ensure_ascii=False))
         last_problem = ""
         for attempt in range(retries + 1):
+            messages = self._fit_messages(messages, schema_tokens + output_reserve)
             payload = {
                 "model": self.model,
                 "messages": messages,
@@ -165,7 +191,13 @@ class OllamaClient:
                     f"Ollama-Fehler (HTTP {r.status_code}).",
                     "Prüfe das Modell und den Arbeitsspeicher des Ollama-Containers.",
                 )
-            content = (r.json().get("message") or {}).get("content", "")
+            body = r.json()
+            content = (body.get("message") or {}).get("content", "")
+            if body.get("done_reason") == "length":
+                raise UserFacingError(
+                    "Die Antwort des Textmodells wurde abgeschnitten – das Kontextfenster ist zu klein.",
+                    "Kontextfenster (num_ctx) in der Einrichtung erhöhen oder die Zielwortzahl verringern.",
+                )
             problems: list[str]
             try:
                 parsed = schema.model_validate_json(content)
@@ -191,6 +223,10 @@ class OllamaClient:
             "Das Textmodell hat auch nach Wiederholungen keine gültige Antwort geliefert.",
             f"Letztes Problem: {last_problem[:200]}. Versuche es erneut oder wähle ein größeres Modell.",
         )
+
+
+def _messages_tokens(messages: list[dict[str, str]]) -> int:
+    return sum(estimate_tokens(m["content"]) + 8 for m in messages)
 
 
 def estimate_tokens(text: str) -> int:

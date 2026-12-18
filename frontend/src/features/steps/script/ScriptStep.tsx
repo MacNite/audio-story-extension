@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowRight, BadgeCheck, BookOpen, FilePlus2, History, PenLine } from 'lucide-react'
+import { ArrowRight, BadgeCheck, BookOpen, FilePlus2, History, Loader2, PenLine, RotateCcw } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router'
+import { ApiError } from '../../../api/client'
 import { scriptApi, speakerApi, voiceApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
 import type { ScriptVersionDetail, ScriptVersionSummary } from '../../../api/types'
@@ -13,6 +14,7 @@ import { Spinner } from '../../../components/ui/Spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../../components/ui/Tabs'
 import { useToast } from '../../../components/ui/Toast'
 import { useJobsOfKind, useProjectJobs } from '../../../hooks/useJobs'
+import { useSave } from '../../../hooks/useSave'
 import { StepHeader } from '../../project/StepHeader'
 import type { StepProps } from '../../project/stepProps'
 import { stepPath } from '../../project/steps'
@@ -21,7 +23,7 @@ import { AssetsPanel } from './AssetsPanel'
 import { BibleView } from './BibleView'
 import { NewVersionForm } from './NewVersionForm'
 import { ChapterEditor, ChapterTabs, VersionHeader } from './ScriptEditor'
-import { approvalBlockers } from './scriptLogic'
+import { approvalBlockers, isScriptSaveKey, saveApprovalBlocker } from './scriptLogic'
 import { VersionsPanel } from './VersionsPanel'
 
 type Tab = 'fassung' | 'bibel' | 'versionen'
@@ -30,6 +32,7 @@ export default function ScriptStep({ projectId, step }: StepProps) {
   const qc = useQueryClient()
   const navigate = useNavigate()
   const toast = useToast()
+  const save = useSave()
   const [params, setParams] = useSearchParams()
   const tab = (params.get('tab') as Tab | null) ?? 'fassung'
   const wantedId = params.get('v')
@@ -104,6 +107,26 @@ export default function ScriptStep({ projectId, step }: StepProps) {
 
   const blockers = version ? approvalBlockers(version, roleNames) : []
   const isDraft = version?.status === 'draft'
+  // Speicherstand: Fehlgeschlagene Speicherungen sperren die Freigabe, laufende werden vorher abgewartet.
+  const saveBlocker = isDraft ? saveApprovalBlocker(save) : null
+  const saveFailed = saveBlocker?.kind === 'failed'
+  const askApprove = () => {
+    // Wartende Eingaben sofort losschicken, während der Dialog offen ist
+    void save.flushAll(isScriptSaveKey)
+    setApproveAsk(true)
+  }
+  const confirmApprove = async () => {
+    if (!version) return
+    // Erst alles speichern und abwarten – sonst könnte die Freigabe ältere Inhalte festschreiben
+    if (!(await save.flushAll(isScriptSaveKey))) {
+      throw new ApiError(
+        0,
+        'Ungespeicherte Änderungen – bitte warten oder Fehler beheben.',
+        'Mindestens eine Änderung am Skript ist noch nicht gespeichert. Speichere sie erneut (Hinweis über dem Skript) und gib danach frei.',
+      )
+    }
+    await approve.mutateAsync(version.id)
+  }
   const hasApproved = !!list?.approved_ids.length
   const primary = (
     <div className="flex flex-wrap gap-2 sm:justify-end">
@@ -122,9 +145,10 @@ export default function ScriptStep({ projectId, step }: StepProps) {
         <Button
           size="lg"
           icon={<BadgeCheck className="size-4" aria-hidden />}
-          disabled={blockers.length > 0}
+          disabled={blockers.length > 0 || saveFailed}
           loading={approve.isPending}
-          onClick={() => setApproveAsk(true)}
+          onClick={askApprove}
+          aria-describedby={saveFailed ? 'freigabe-speicherfehler' : undefined}
           data-testid="approve-script"
         >
           Skript freigeben
@@ -139,8 +163,8 @@ export default function ScriptStep({ projectId, step }: StepProps) {
   return (
     <div className="space-y-6">
       <StepHeader n={5} info={step} projectId={projectId} actions={primary}>
-        Entwickle die Fortsetzung: Serienbibel aus den Transkripten, Handlungsplan, Szenen – oder importiere ein eigenes Manuskript. Regieanweisungen
-        stehen getrennt vom gesprochenen Text und werden nie vorgelesen. Erst eine freigegebene Version kann produziert werden.
+        Entwickle die Fortsetzung: Serienbibel aus den Transkripten, Handlungsplan, Szenen – oder importiere ein eigenes Manuskript. Regie-Notizen
+        stehen getrennt vom gesprochenen Text, werden nie vorgelesen und verändern die Sprechweise nicht. Erst eine freigegebene Version kann produziert werden.
       </StepHeader>
       <ToolPortal>
         <AssetsPanel projectId={projectId} />
@@ -151,6 +175,21 @@ export default function ScriptStep({ projectId, step }: StepProps) {
       {speakersQ.error ? <ErrorBox error={speakersQ.error} onRetry={() => void speakersQ.refetch()} /> : null}
       {approve.error ? <ErrorBox error={approve.error} onRetry={() => version && approve.mutate(version.id)} /> : null}
       {fork.error ? <ErrorBox error={fork.error} compact /> : null}
+      {saveBlocker?.kind === 'failed' ? (
+        <div data-testid="approve-save-blocker" id="freigabe-speicherfehler">
+          <Notice
+            tone="danger"
+            title={saveBlocker.message}
+            action={
+              <Button size="sm" variant="secondary" icon={<RotateCcw className="size-3.5" aria-hidden />} onClick={save.retryAll}>
+                Erneut speichern
+              </Button>
+            }
+          >
+            {saveBlocker.hint}
+          </Notice>
+        </div>
+      ) : null}
       {isDraft && blockers.length && version.blocks.length ? (
         <div data-testid="approve-blockers">
           <Notice tone="warning" title="Noch nicht freigabebereit">
@@ -203,6 +242,7 @@ export default function ScriptStep({ projectId, step }: StepProps) {
                 <VersionHeader
                   projectId={projectId}
                   version={version}
+                  roles={roles}
                   outlineJob={outlineJob.latest}
                   scenesJob={scenesJob.latest}
                   onFork={() => fork.mutate(version.id)}
@@ -268,9 +308,8 @@ export default function ScriptStep({ projectId, step }: StepProps) {
         onOpenChange={setApproveAsk}
         title={version ? `Version ${version.number} „${version.title}“ freigeben?` : 'Skript freigeben?'}
         confirmLabel="Skript freigeben"
-        onConfirm={async () => {
-          if (version) await approve.mutateAsync(version.id)
-        }}
+        confirmDisabled={saveFailed}
+        onConfirm={confirmApprove}
       >
         <p>
           Die Version wird schreibgeschützt und kann danach als Hörbuch produziert werden. Spätere Änderungen entstehen in einer neuen Version;
@@ -279,6 +318,16 @@ export default function ScriptStep({ projectId, step }: StepProps) {
         {version ? (
           <p className="mt-2 text-sm text-muted">
             {version.blocks.length} Blöcke · {version.stats.words} Wörter · {version.chapters.length} Kapitel
+          </p>
+        ) : null}
+        {saveBlocker ? (
+          <p
+            role="status"
+            className={saveBlocker.kind === 'failed' ? 'mt-2 font-medium text-danger' : 'mt-2 inline-flex items-center gap-1.5 font-medium text-fg'}
+            data-testid="approve-save-state"
+          >
+            {saveBlocker.kind === 'pending' ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : null}
+            {saveBlocker.message} {saveBlocker.kind === 'failed' ? saveBlocker.hint : null}
           </p>
         ) : null}
       </ConfirmDialog>

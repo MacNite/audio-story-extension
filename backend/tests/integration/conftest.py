@@ -78,10 +78,12 @@ def app(inline_jobs: list[str]) -> Any:
 def client(app: Any) -> Iterator[Any]:
     from fastapi.testclient import TestClient
 
+    from hoerwerk import security
     from hoerwerk.redis_client import get_redis
 
     for k in get_redis().scan_iter("hoerwerk:login:*"):
         get_redis().delete(k)
+    security._local.clear()
     with TestClient(app, base_url="http://testserver") as c:
         yield c
 

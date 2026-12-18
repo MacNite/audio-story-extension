@@ -52,6 +52,72 @@ def test_login_rate_limit(client: Any) -> None:
     assert codes[-1] == 429
 
 
+def test_login_rate_limit_ignores_spoofed_forwarded_for(client: Any) -> None:
+    """B02: Nur der von nginx angehängte letzte Eintrag zählt, frühere Einträge sind frei wählbar."""
+    codes = [
+        client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": f"x{i}-falsch"},
+            headers={"X-Forwarded-For": f"203.0.113.{i}, 192.0.2.7"},
+        ).status_code
+        for i in range(12)
+    ]
+    assert codes[-1] == 429
+    # Andere Clientadresse (letzter Eintrag) ist nicht betroffen
+    other = client.post(
+        "/api/auth/login",
+        json={"username": "admin", "password": "y-falsch"},
+        headers={"X-Forwarded-For": "192.0.2.8"},
+    )
+    assert other.status_code == 401
+
+
+def test_login_rate_limit_without_valkey(client: Any, monkeypatch: Any) -> None:
+    """B02: Fällt Valkey aus, bremst die lokale Zählung weiter."""
+    from hoerwerk import security
+
+    def broken() -> Any:
+        raise ConnectionError("valkey weg")
+
+    monkeypatch.setattr(security, "get_redis", broken)
+    codes = [
+        client.post("/api/auth/login", json={"username": "admin", "password": f"x{i}-falsch"}).status_code
+        for i in range(12)
+    ]
+    assert codes[-1] == 429
+
+
+def test_password_change_ends_other_sessions(app: Any, client: Any) -> None:
+    """B01: Passwortwechsel beendet andere Sitzungen und stellt die eigene neu aus."""
+    import os
+
+    from fastapi.testclient import TestClient
+
+    old_pw = os.environ["HOERWERK_ADMIN_PASSWORD"]
+    new_pw = "ganz-neues-passwort-123"
+    token_a = login(client)
+    with TestClient(app, base_url="http://testserver") as other:
+        login(other)
+        assert other.get("/api/projects").status_code == 200
+        r = client.post(
+            "/api/auth/password", json={"current": old_pw, "new": new_pw}, headers={"X-CSRF-Token": token_a}
+        )
+        assert r.status_code == 200, r.text
+        new_token = r.json()["csrf_token"]
+        assert new_token and new_token != token_a
+        assert client.cookies.get("hoerwerk_csrf") == new_token
+        # Das andere Gerät ist abgemeldet, dieses bleibt angemeldet
+        assert other.get("/api/projects").status_code == 401
+        assert client.get("/api/projects").status_code == 200
+        # Alte CSRF-Kennung gilt nicht mehr
+        stale = client.post("/api/projects", json={"title": "X"}, headers={"X-CSRF-Token": token_a})
+        assert stale.status_code == 403
+    back = client.post(
+        "/api/auth/password", json={"current": new_pw, "new": old_pw}, headers={"X-CSRF-Token": new_token}
+    )
+    assert back.status_code == 200, back.text
+
+
 def test_security_headers_and_unknown_api(authed: tuple[Any, dict[str, str]]) -> None:
     c, _h = authed
     r = c.get("/api/gibt-es-nicht")

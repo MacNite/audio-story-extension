@@ -10,7 +10,10 @@ import hashlib
 import json
 import re
 import subprocess
+import tempfile
 import time
+import wave
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -67,8 +70,14 @@ def split_sentences(text: str) -> list[str]:
     return out
 
 
-def cache_key(vv: VoiceVersion, text: str) -> str:
+def cache_key(vv: VoiceVersion, text: str, occurrence: str = "") -> str:
+    """Schlüssel einer Aufnahme.
+
+    ``occurrence`` (Block-ID und Satznummer) bindet Aufnahme und Take-Auswahl an genau eine Stelle im
+    Skript: zwei gleich lautende „Ja.“ in verschiedenen Szenen werden getrennt ausgewählt.
+    """
     payload = {
+        "occurrence": occurrence,
         "engine": vv.engine,
         "model": vv.model_id,
         "rev": vv.model_revision,
@@ -134,7 +143,7 @@ def build_plan(db: Session, v: ScriptVersion, block_ids: list[str] | None = None
             vv = db.get(VoiceVersion, voice.current_version_id)
             assert vv is not None
             for i, s in enumerate(sentences):
-                units.append(SentenceUnit(cache_key(vv, s), s, vv.id, b.stable_id, i))
+                units.append(SentenceUnit(cache_key(vv, s, f"{b.stable_id}:{i}"), s, vv.id, b.stable_id, i))
         cp.blocks.append(
             BlockPlan(b.id, b.stable_id, b.role_id, units, b.pause_ms or 0, list(b.sfx or []), b.music)
         )
@@ -176,6 +185,47 @@ def plan_to_json(plans: list[ChapterPlan]) -> dict[str, Any]:
             for c in plans
         ]
     }
+
+
+def plan_from_json(data: dict[str, Any]) -> list[ChapterPlan]:
+    """Gespeicherter Produktionsplan → Planobjekte (unveränderliche Besetzung einer Produktion)."""
+    out = []
+    for c in data.get("chapters", []):
+        blocks = [
+            BlockPlan(
+                b["block_id"],
+                b["stable_id"],
+                b.get("role_id"),
+                [
+                    SentenceUnit(s["key"], s["text"], s["voice_version_id"], b["stable_id"], s["index"])
+                    for s in b.get("sentences", [])
+                ],
+                int(b.get("pause_ms") or 0),
+                list(b.get("sfx") or []),
+                b.get("music"),
+            )
+            for b in c.get("blocks", [])
+        ]
+        out.append(ChapterPlan(int(c["idx"]), c["title"], blocks))
+    return out
+
+
+def plan_signature(plans: list[ChapterPlan]) -> list[tuple[str, int, str, str]]:
+    """Besetzung und Inhalt je Satz – gleiche Signatur = gleicher Klang."""
+    return [(s.block_stable_id, s.index, s.voice_version_id, s.key) for s in all_units(plans)]
+
+
+def casting_changes(db: Session, old: list[ChapterPlan], new: list[ChapterPlan]) -> list[str]:
+    """Rollen/Stimmen, deren Stimmversion sich gegenüber dem gespeicherten Plan geändert hat."""
+    before = {(s.block_stable_id, s.index): s.voice_version_id for s in all_units(old)}
+    names: set[str] = set()
+    for s in all_units(new):
+        prev = before.get((s.block_stable_id, s.index))
+        if prev is not None and prev != s.voice_version_id:
+            vv = db.get(VoiceVersion, s.voice_version_id)
+            vp = db.get(VoiceProfile, vv.voice_id) if vv else None
+            names.add(vp.name if vp else "Stimme")
+    return sorted(names)
 
 
 def all_units(plans: list[ChapterPlan]) -> list[SentenceUnit]:
@@ -230,34 +280,47 @@ def trim_silence(samples: np.ndarray, sr: int, thr_db: float = -50, keep_ms: int
 def render_unit(
     db: Session, project_id: str, unit: SentenceUnit, *, variant: int | None = None, max_attempts: int = 3
 ) -> RenderClip:
-    """Synthetisiert einen Satz (oder liefert den Cache-Treffer)."""
+    """Synthetisiert einen Satz (oder liefert den Cache-Treffer).
+
+    Die Berechtigung wird vor JEDER neuen Ausgabe geprüft – auch bei einem Cache-Treffer, damit eine
+    widerrufene Stimme nicht über bereits erzeugtes Audio wieder auftaucht.
+    """
+    vv = db.get(VoiceVersion, unit.voice_version_id)
+    if vv is None:
+        raise UserFacingError("Stimmversion nicht gefunden.")
+    voice_svc.ensure_synthesis_allowed(db, vv)
+    repaired = False
     if variant is None:
         hit = selected_clip(db, unit.key)
         if hit is not None and storage.resolve(hit.path).exists():
             return hit
-    vv = db.get(VoiceVersion, unit.voice_version_id)
-    if vv is None:
-        raise UserFacingError("Stimmversion nicht gefunden.")
+        if hit is not None:
+            # Datei des gewählten Takes fehlt: nie wieder auswählen, neu erzeugen, Auswahl korrigieren
+            hit.status = "failed"
+            hit.qc = {**(hit.qc or {}), "flags": [*(hit.qc or {}).get("flags", []), "Datei fehlt"]}
+            repaired = True
     existing = db.scalars(select(RenderClip.variant).where(RenderClip.cache_key == unit.key)).all()
     var = variant if variant is not None else (max(existing) + 1 if existing else 0)
     base_seed = voice_svc.version_seed(vv) + var * 7919
-    best: tuple[int, np.ndarray, int, Any, dict[str, Any], float] | None = None
+    best: tuple[tuple[int, int], np.ndarray, int, Any, dict[str, Any], float] | None = None
     for attempt in range(max_attempts):
         t0 = time.monotonic()
         res = voice_svc.synthesize(db, vv, unit.text, seed=base_seed + attempt)
         dt = time.monotonic() - t0
         samples = trim_silence(res.samples, res.sample_rate)
         qc = qc_check(samples, res.sample_rate, unit.text)
-        severity = len(
+        critical = len(
             [f for f in qc["flags"] if f in ("stumm", "abgeschnitten", "zu lang (mögliche Wiederholung)")]
         )
-        if best is None or severity < best[0]:
-            best = (severity, samples, res.sample_rate, res, qc, dt)
+        # zuerst Fehlerfreiheit, dann Schwere, dann Anzahl der Warnungen; bei Gleichstand der frühere
+        score = (critical, len(qc["flags"]))
+        if best is None or score < best[0]:
+            best = (score, samples, res.sample_rate, res, qc, dt)
         if not qc["flags"]:
             break
         qc["retried"] = attempt + 1
     assert best is not None
-    severity, samples, sr, res, qc, dt = best
+    _score, samples, sr, res, qc, dt = best
     target = storage.project_dir(project_id) / "renders" / unit.key[:2] / f"{unit.key}-{var}.wav"
     with storage.atomic_path(target) as tmp:
         audio.write_wav(tmp, samples, sr)
@@ -282,9 +345,22 @@ def render_unit(
     )
     db.add(clip)
     db.flush()
-    if db.get(RenderChoice, unit.key) is None and status != "failed":
-        db.add(RenderChoice(cache_key=unit.key, project_id=project_id, variant=var))
+    choice = db.get(RenderChoice, unit.key)
+    if status != "failed":
+        if choice is None:
+            db.add(RenderChoice(cache_key=unit.key, project_id=project_id, variant=var))
+        elif repaired or not _choice_usable(db, choice):
+            choice.variant = var  # Auswahl zeigte auf eine fehlende/fehlerhafte Datei
     return clip
+
+
+def _choice_usable(db: Session, choice: RenderChoice) -> bool:
+    clip = db.scalar(
+        select(RenderClip).where(
+            RenderClip.cache_key == choice.cache_key, RenderClip.variant == choice.variant
+        )
+    )
+    return clip is not None and clip.status != "failed" and storage.resolve(clip.path).exists()
 
 
 # ---------------------------------------------------------------------------
@@ -306,45 +382,88 @@ def chapter_fingerprint(db: Session, cp: ChapterPlan, mix_settings: dict[str, An
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
+Abort = Callable[[], None] | None
+
+
+def asset_usage_problems(db: Session, project_id: str, cp: ChapterPlan) -> list[str]:
+    """Fehlende Musik/Geräusche mit Blockangabe – die Mischung hält dann an, statt still auszulassen."""
+    assets = _assets(db, project_id)
+    out = []
+    for b in cp.blocks:
+        if b.music and not b.music.get("stop") and b.music.get("asset_id") not in assets:
+            out.append(f"Musik in Block {b.stable_id[:8]} ({cp.title})")
+        for ev in b.sfx:
+            if ev.get("asset_id") not in assets:
+                out.append(f"Geräusch in Block {b.stable_id[:8]} ({cp.title})")
+    return out
+
+
 def mix_chapter(
-    db: Session, project_id: str, cp: ChapterPlan, out_wav: Path, *, loudnorm: bool = True
+    db: Session,
+    project_id: str,
+    cp: ChapterPlan,
+    out_wav: Path,
+    *,
+    loudnorm: bool = True,
+    abort: Abort = None,
 ) -> dict[str, Any]:
-    """Montiert Dialoge mit Pausen und legt Musik (mit Ducking) und Geräusche darunter."""
+    """Montiert Dialoge mit Pausen und legt Musik (mit Ducking) und Geräusche darunter.
+
+    Der Dialog wird fortlaufend in eine Datei geschrieben (konstanter Speicherbedarf statt Kopien des
+    ganzen Kapitels im RAM). Nachlaufende Geräusche verlängern das Kapitel, statt abgeschnitten zu werden.
+    """
     s = get_settings()
     sr = s.export_sample_rate
-    pieces: list[np.ndarray] = [audio.silence(300, sr)]
-    t = 0.3
+    missing = asset_usage_problems(db, project_id, cp)
+    if missing:
+        raise UserFacingError(
+            "Tondatei fehlt: " + "; ".join(missing[:5]),
+            "Ersetze oder entferne den Ton in Schritt 5 (neue Version) und starte die Produktion erneut.",
+        )
+    assets = _assets(db, project_id)
+    tmpdir = storage.ensure_dir(out_wav.parent / ".tmp")
+    dialog_path = tmpdir / f"{out_wav.stem}-dialog.wav"
     sfx_events: list[tuple[float, dict[str, Any]]] = []
     music_events: list[tuple[float, dict[str, Any] | None]] = []
     block_times: list[dict[str, Any]] = []
-    for b in cp.blocks:
-        start_t = t
-        # Musik: {"asset_id", "gain_db"} startet ein Bett, {"stop": true} beendet es, None = unverändert
-        if b.music is not None:
-            music_events.append((t, None if b.music.get("stop") else b.music))
-        for ev in b.sfx:
-            sfx_events.append((t + float(ev.get("offset_ms", 0)) / 1000, ev))
-        for i, unit in enumerate(b.sentences):
-            clip = selected_clip(db, unit.key)
-            if clip is None:
-                raise UserFacingError("Für einen Satz fehlt die Synthese.", "Produktion erneut starten.")
-            data = audio.decode(storage.resolve(clip.path), sr=sr)
-            pieces.append(data)
-            t += data.size / sr
-            if i < len(b.sentences) - 1:
-                pieces.append(audio.silence(SENTENCE_GAP_MS, sr))
-                t += SENTENCE_GAP_MS / 1000
-        block_times.append({"stable_id": b.stable_id, "start": round(start_t, 3), "end": round(t, 3)})
-        if b.pause_ms:
-            pieces.append(audio.silence(b.pause_ms, sr))
-            t += b.pause_ms / 1000
-    pieces.append(audio.silence(700, sr))
-    dialog = np.concatenate(pieces) if pieces else audio.silence(1000, sr)
-    tmpdir = storage.ensure_dir(out_wav.parent / ".tmp")
-    dialog_path = tmpdir / f"{out_wav.stem}-dialog.wav"
-    audio.write_wav(dialog_path, dialog, sr)
-    total = dialog.size / sr
-    assets = _assets(db, project_id)
+    frames = 0
+    with wave.open(str(dialog_path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+
+        def put(x: np.ndarray) -> None:
+            nonlocal frames
+            w.writeframes(audio.pcm16(x))
+            frames += x.size
+
+        put(audio.silence(300, sr))
+        for bi, b in enumerate(cp.blocks):
+            if abort and bi % 20 == 0:
+                abort()
+            start_t = frames / sr
+            # Musik: {"asset_id", "gain_db"} startet ein Bett, {"stop": true} beendet es, None = unverändert
+            if b.music is not None:
+                music_events.append((start_t, None if b.music.get("stop") else b.music))
+            for ev in b.sfx:
+                sfx_events.append((start_t + float(ev.get("offset_ms", 0)) / 1000, ev))
+            for i, unit in enumerate(b.sentences):
+                clip = selected_clip(db, unit.key)
+                if clip is None or not storage.resolve(clip.path).exists():
+                    raise UserFacingError(
+                        f"Für einen Satz in „{cp.title}“ fehlt die Aufnahme.",
+                        "Produktion fortsetzen – fehlende Sätze werden neu vertont.",
+                    )
+                put(audio.decode(storage.resolve(clip.path), sr=sr))
+                if i < len(b.sentences) - 1:
+                    put(audio.silence(SENTENCE_GAP_MS, sr))
+            block_times.append(
+                {"stable_id": b.stable_id, "start": round(start_t, 3), "end": round(frames / sr, 3)}
+            )
+            if b.pause_ms:
+                put(audio.silence(b.pause_ms, sr))
+        put(audio.silence(700, sr))
+    total = frames / sr
     inputs = ["-i", str(dialog_path)]
     filters: list[str] = ["[0:a]aformat=channel_layouts=stereo,asplit=2[dlg][key]"]
     mix_labels = ["[dlg]"]
@@ -352,7 +471,7 @@ def mix_chapter(
     # Musik: Abschnitte von Start bis zum nächsten Musikwechsel, mit Blenden und Ducking
     music_parts: list[str] = []
     for i, (start, spec) in enumerate(music_events):
-        if not spec or spec.get("asset_id") not in assets:
+        if not spec:
             continue
         end = music_events[i + 1][0] if i + 1 < len(music_events) else total
         dur = max(0.5, end - start)
@@ -376,10 +495,9 @@ def mix_chapter(
         mix_labels.append("[ducked]")
     else:
         filters.append("[key]anullsink")
+    out_total = total
     for start, ev in sfx_events:
-        sfx_asset = assets.get(ev.get("asset_id", ""))
-        if sfx_asset is None:
-            continue
+        sfx_asset = assets[ev["asset_id"]]
         inputs += ["-i", str(storage.resolve(sfx_asset.path))]
         gain = float(ev.get("gain_db", -6))
         lbl = f"s{n_in}"
@@ -388,9 +506,13 @@ def mix_chapter(
             f"adelay={int(start * 1000)}|{int(start * 1000)}[{lbl}]"
         )
         mix_labels.append(f"[{lbl}]")
+        # Nachlauf eines spät einsetzenden Geräuschs gehört zum Kapitel
+        out_total = max(out_total, start + float(sfx_asset.duration_s or 0) + 0.2)
         n_in += 1
     if len(mix_labels) > 1:
-        filters.append(f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0[mix]")
+        filters.append(
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:normalize=0[mix]"
+        )
     else:
         filters.append("[dlg]anull[mix]")
     final = "[mix]"
@@ -412,25 +534,50 @@ def mix_chapter(
             "-map",
             final,
             "-t",
-            f"{total:.3f}",
+            f"{out_total:.3f}",
             "-ar",
             str(sr),
+            "-ac",
+            "2",
             "-c:a",
             "pcm_s16le",
+            "-rf64",
+            "auto",
             "-f",
             "wav",
             str(tmp),
         ]
-        _ffmpeg(cmd)
-    dialog_path.unlink(missing_ok=True)
-    return {"duration": total, "blocks": block_times}
+        try:
+            _ffmpeg(cmd, abort=abort)
+        finally:
+            dialog_path.unlink(missing_ok=True)
+    return {"duration": out_total, "blocks": block_times}
 
 
-def _ffmpeg(cmd: list[str]) -> None:
-    res = subprocess.run(cmd, capture_output=True, check=False)
-    if res.returncode != 0:
-        tail = res.stderr.decode(errors="replace").strip().splitlines()[-3:]
-        raise UserFacingError("FFmpeg-Mischung fehlgeschlagen: " + " | ".join(tail)[:300])
+def _ffmpeg(cmd: list[str], abort: Abort = None, poll_seconds: float = 1.0) -> None:
+    """Führt FFmpeg aus; ``abort`` wird regelmäßig aufgerufen und beendet den Prozess bei Abbruch."""
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err)
+        try:
+            while True:
+                try:
+                    rc = proc.wait(timeout=poll_seconds)
+                    break
+                except subprocess.TimeoutExpired:
+                    if abort:
+                        abort()
+        except BaseException:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            raise
+        if rc != 0:
+            err.seek(0)
+            tail = err.read().decode(errors="replace").strip().splitlines()[-3:]
+            raise UserFacingError("FFmpeg-Verarbeitung fehlgeschlagen: " + " | ".join(tail)[:300])
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +607,62 @@ def _meta_args(project: Project, title: str, extra_comment: str, track: str | No
     return args
 
 
+EXPORT_FORMAT_VERSION = 2  # erhöhen, wenn sich Exportparameter ändern
+
+
+def export_fingerprint(project: Project, mix_fps: dict[str, Any], titles: list[str]) -> str:
+    """Schlüssel für die Wiederverwendung eines Exports aus ALLEN wirksamen Eingaben.
+
+    Eine reine Titel- oder Coveränderung erneuert nur den Export, nicht die Sprachsynthese.
+    """
+    s = get_settings()
+    cover_sha = ""
+    if project.cover_path:
+        cover = storage.resolve(project.cover_path)
+        if cover.exists():
+            cover_sha = hashlib.sha256(cover.read_bytes()).hexdigest()
+    meta = project.meta or {}
+    payload = {
+        "format": EXPORT_FORMAT_VERSION,
+        "mix": mix_fps,
+        "titles": titles,
+        "project_title": project.title,
+        "author": meta.get("author"),
+        "narrator": meta.get("narrator"),
+        "cover": cover_sha,
+        "sample_rate": s.export_sample_rate,
+        "lufs": s.export_loudness_lufs,
+        "tp": s.export_true_peak_db,
+        "test_mode": s.test_mode,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _gap_wav(path: Path, ms: int, sr: int, abort: Abort = None) -> None:
+    """Pause im selben Format wie die Kapitel (Stereo, gleiche Rate, 16 Bit) – Voraussetzung für concat."""
+    _ffmpeg(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"anullsrc=r={sr}:cl=stereo",
+            "-t",
+            f"{ms / 1000:.3f}",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            str(path),
+        ],
+        abort=abort,
+    )
+
+
 def export_all(
     db: Session,
     project: Project,
@@ -468,12 +671,18 @@ def export_all(
     out_dir: Path,
     fingerprint: str,
     progress: Any = None,
+    abort: Abort = None,
 ) -> list[ExportFile]:
-    """Erzeugt WAV-Master, MP3 je Kapitel und gesamt sowie M4B mit Kapitelmarken."""
+    """Erzeugt WAV-Master, MP3 je Kapitel und gesamt sowie M4B mit Kapitelmarken.
+
+    ``out_dir`` ist ein eigenes Verzeichnis je Lauf. Die bisherigen Katalogeinträge werden in derselben
+    Transaktion ersetzt – scheitert ein Schritt, bleiben Einträge UND Dateien des letzten Exports gültig.
+    """
     s = get_settings()
     test_note = "TESTMODUS – keine echte Sprachsynthese" if s.test_mode else ""
     storage.ensure_dir(out_dir)
-    gap = audio.silence(1500, s.export_sample_rate)
+    sr = s.export_sample_rate
+    gap_ms = 1500
     exports: list[ExportFile] = []
     for old in db.scalars(select(ExportFile).where(ExportFile.production_id == production_id)).all():
         db.delete(old)
@@ -482,7 +691,8 @@ def export_all(
     chapters_meta: list[tuple[float, float, str]] = []
     concat_list = out_dir / ".concat.txt"
     gap_path = out_dir / ".gap.wav"
-    audio.write_wav(gap_path, gap, s.export_sample_rate)
+    _gap_wav(gap_path, gap_ms, sr, abort)
+    gap_s = audio.wav_duration(gap_path)
     lines = []
     t = 0.0
     for n, (_idx, title, wav) in enumerate(chapter_wavs):
@@ -492,7 +702,7 @@ def export_all(
         t += d
         if n < len(chapter_wavs) - 1:
             lines.append(f"file '{gap_path.resolve()}'")
-            t += gap.size / s.export_sample_rate
+            t += gap_s
     concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
     master = out_dir / "master.wav"
     with storage.atomic_path(master) as tmp:
@@ -512,14 +722,18 @@ def export_all(
                 "-ac",
                 "2",
                 "-ar",
-                str(s.export_sample_rate),
+                str(sr),
                 "-c:a",
                 "pcm_s16le",
+                # über 4 GiB automatisch RF64 statt ungültiger RIFF-Längen
+                "-rf64",
+                "auto",
                 *_meta_args(project, project.title, test_note),
                 "-f",
                 "wav",
                 str(tmp),
-            ]
+            ],
+            abort=abort,
         )
     exports.append(_register(db, production_id, "wav_master", None, project.title, master, fingerprint))
     if progress:
@@ -548,7 +762,8 @@ def export_all(
                     "-f",
                     "mp3",
                     str(tmp),
-                ]
+                ],
+                abort=abort,
             )
         exports.append(_register(db, production_id, "mp3_chapter", idx, title, mp3, fingerprint))
     if progress:
@@ -575,7 +790,8 @@ def export_all(
                 "-f",
                 "mp3",
                 str(tmp),
-            ]
+            ],
+            abort=abort,
         )
     exports.append(_register(db, production_id, "mp3_full", None, project.title, full, fingerprint))
     # 4) M4B mit Kapitelmarken, Metadaten und Cover
@@ -628,11 +844,11 @@ def export_all(
             "mp4",
             str(tmp),
         ]
-        _ffmpeg(cmd)
+        _ffmpeg(cmd, abort=abort)
     exports.append(_register(db, production_id, "m4b", None, project.title, m4b, fingerprint))
     for p in (concat_list, gap_path, ffmeta):
         p.unlink(missing_ok=True)
-    verify_exports(exports, expected_chapters=len(chapter_wavs))
+    verify_exports(exports, expected_chapters=len(chapter_wavs), expected_seconds=t)
     return exports
 
 
@@ -669,12 +885,22 @@ def _register(
     return e
 
 
-def verify_exports(exports: list[ExportFile], expected_chapters: int) -> None:
-    """Prüft alle Ausgaben mit ffprobe: Dauer, Codec, Kapitelmarken, Kennzeichnung synthetischer Sprache."""
+def verify_exports(
+    exports: list[ExportFile], expected_chapters: int, expected_seconds: float | None = None
+) -> None:
+    """Prüft alle Ausgaben mit ffprobe: Dauer, Codec, Kapitelmarken, Kennzeichnung synthetischer Sprache.
+
+    Gesamtausgaben müssen die erwartete Länge (Kapitel + Pausen) haben – WAV exakt, komprimierte
+    Formate mit Codec-Toleranz (Encoder-Vorlauf, Rahmengröße).
+    """
     problems = []
     for e in exports:
         if e.duration_s <= 0.5:
             problems.append(f"{e.kind}: Dauer zu kurz")
+        if expected_seconds and e.kind in ("wav_master", "mp3_full", "m4b"):
+            tol = 0.05 if e.kind == "wav_master" else 0.25
+            if abs(e.duration_s - expected_seconds) > tol:
+                problems.append(f"{e.kind}: Dauer {e.duration_s:.2f} s statt {expected_seconds:.2f} s")
         tags = {k.lower(): v for k, v in (e.probe.get("tags") or {}).items()}
         if (
             "synthetische sprache" not in (tags.get("comment", "") + tags.get("synthetic_speech", "")).lower()

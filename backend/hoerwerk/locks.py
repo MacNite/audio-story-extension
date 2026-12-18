@@ -63,6 +63,8 @@ class HeavySlot:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.acquired = False
+        # Wird gesetzt, wenn die Lease nicht erneuert werden konnte (abgelaufen/fremd übernommen).
+        self.lost = False
 
     def _try(self) -> bool:
         r = get_redis()
@@ -84,10 +86,18 @@ class HeavySlot:
 
     def _renew_loop(self) -> None:
         r = get_redis()
+        last_ok = time.monotonic()
         while not self._stop.wait(self.ttl / 3):
             try:
-                r.eval(_RENEW, 1, KEY, time.time() + self.ttl, self.holder)
-            except Exception:  # noqa: S112 – nächster Versuch folgt
+                if r.eval(_RENEW, 1, KEY, time.time() + self.ttl, self.holder):
+                    last_ok = time.monotonic()
+                else:
+                    self.lost = True  # Lease abgelaufen – ein anderer Auftrag kann den Platz haben
+                    return
+            except Exception:  # nächster Versuch folgt
+                if time.monotonic() - last_ok > self.ttl:
+                    self.lost = True
+                    return
                 continue
 
     def release(self) -> None:

@@ -78,11 +78,9 @@ def _load(repo: str) -> tuple[Any, str]:
             )
         torch = _torch()
         torch.set_num_threads(max(1, s.cpu_threads))
-        # Speicher schonen: nur so viele Modelle wie konfiguriert gleichzeitig laden
-        while len(_models) >= max(1, s.tts_max_loaded_models):
-            old, _ = _models.popitem(last=False)
-            for k in [k for k in _prompts if k.startswith(old + "|")]:
-                _prompts.pop(k, None)
+        # Speicher schonen: nur so viele Modelle wie konfiguriert gleichzeitig laden. Alte Modelle
+        # vollständig freigeben, bevor das nächste geladen wird (sonst zwei Modelle im RAM).
+        _evict_models(max(1, s.tts_max_loaded_models) - 1)
         dtype = torch.float32 if s.tts_dtype == "float32" else torch.bfloat16
         model = Qwen3TTSModel.from_pretrained(
             str(path), device_map="cpu", dtype=dtype, attn_implementation="sdpa"
@@ -90,6 +88,25 @@ def _load(repo: str) -> tuple[Any, str]:
         _models[repo] = (model, hf_revision(path))
         _last_used = time.monotonic()
         return _models[repo]
+
+
+def _evict_models(keep: int) -> None:
+    """Entfernt die ältesten Modelle samt Prompts, bis höchstens ``keep`` geladen sind.
+
+    Eigene Funktion, damit keine lokale Variable das entfernte Modell bis nach dem nächsten
+    ``from_pretrained`` festhält.
+    """
+    evicted = False
+    while len(_models) > keep:
+        repo = next(iter(_models))
+        del _models[repo]
+        for k in [k for k in _prompts if k.startswith(repo + "|")]:
+            del _prompts[k]
+        evicted = True
+    if evicted:
+        import gc
+
+        gc.collect()
 
 
 def unload_if_idle() -> None:
@@ -148,7 +165,8 @@ class QwenTTS:
             raise UserFacingError("Für die Stimmnachbildung fehlt der exakte Referenztext.")
         model, rev = _load(s.tts_clone_model)
         torch = _torch()
-        pkey = f"{s.tts_clone_model}|{cache_key}"
+        # Modellrevision gehört zum Prompt-Schlüssel (der cache_key enthält Version, Audio- und Text-Hash)
+        pkey = f"{s.tts_clone_model}|{rev}|{cache_key}"
         with _lock:
             prompt = _prompts.get(pkey)
             if prompt is None:

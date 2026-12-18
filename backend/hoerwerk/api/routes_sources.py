@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import zlib
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from .. import audio, jobs, storage
 from ..config import get_settings
@@ -79,6 +81,37 @@ class UploadIn(BaseModel):
     size: int = Field(gt=0)
 
 
+def _lock_upload(db: Any, upload_id: str) -> None:
+    """Anfügen, Abschließen und Abbrechen je Upload nacheinander (Transaktionssperre in PostgreSQL)."""
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    ok = db.scalar(text("SELECT pg_try_advisory_xact_lock(hashtext(:k))"), {"k": f"upload:{upload_id}"})
+    if not ok:
+        raise Conflict(
+            "Für diese Datei läuft gerade eine andere Übertragung.",
+            "Die Datei nur in einem Tab hochladen – der Upload setzt danach automatisch fort.",
+        )
+
+
+PROBE_BYTES = 1024 * 1024
+
+
+def upload_probe(path: Path, received: int) -> dict[str, int]:
+    """CRC32 über Anfang und Ende der empfangenen Bytes.
+
+    Der Browser vergleicht beides mit der lokal gewählten Datei, bevor er fortsetzt – zwei verschiedene,
+    gleich große Dateien mit gleichem Namen werden so nicht zusammengesetzt.
+    """
+    n = min(received, PROBE_BYTES)
+    if n <= 0 or not path.exists():
+        return {"probe_bytes": 0, "head_crc32": 0, "tail_crc32": 0}
+    with open(path, "rb") as f:
+        head = zlib.crc32(f.read(n))
+        f.seek(received - n)
+        tail = zlib.crc32(f.read(n))
+    return {"probe_bytes": n, "head_crc32": head, "tail_crc32": tail}
+
+
 def _upload_path(upload_id: str) -> Path:
     if not upload_id.isalnum():
         raise UserFacingError("Ungültige Upload-ID.")
@@ -135,7 +168,7 @@ def get_upload(upload_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
     actual = p.stat().st_size if p.exists() else 0
     if actual != u.received_bytes:
         u.received_bytes = actual
-    return upload_to_dict(u)
+    return {**upload_to_dict(u), **upload_probe(p, actual if u.status == "open" else 0)}
 
 
 @router.patch("/uploads/{upload_id}")
@@ -146,6 +179,7 @@ async def append_chunk(
     u = db.get(Upload, upload_id)
     if u is None or u.status != "open":
         raise NotFound("Offener Upload")
+    _lock_upload(db, u.id)
     path = _upload_path(u.id)
     current = path.stat().st_size if path.exists() else 0
     if upload_offset != current:
@@ -170,8 +204,12 @@ def complete_upload(upload_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
     u = db.get(Upload, upload_id)
     if u is None:
         raise NotFound("Upload")
+    _lock_upload(db, u.id)
+    db.refresh(u)
     if u.status == "complete" and u.source_id:
         return source_to_dict(db, get_source(db, u.source_id))
+    if u.status != "open":
+        raise Conflict("Dieser Upload wurde abgebrochen.", "Datei erneut hochladen.")
     path = _upload_path(u.id)
     size = path.stat().st_size if path.exists() else 0
     if size != u.size_bytes:
@@ -180,15 +218,22 @@ def complete_upload(upload_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
     try:
         info = audio.validate_audio_file(path, ext)
     except UserFacingError:
-        path.unlink(missing_ok=True)
+        # Abweisung in einer eigenen, abgeschlossenen Transaktion festhalten (sonst bliebe der Upload
+        # nach dem Rollback „offen“ – ohne Datei)
         u.status = "aborted"
+        db.commit()
+        path.unlink(missing_ok=True)
         raise
+    # Laufzeitbasierte Platzprüfung: Analysefassung (16 kHz, 16 Bit) + Zwischenstände, unabhängig davon,
+    # wie stark das Original komprimiert ist
+    storage.require_free_space(int(float(info["duration"] or 0) * 32000 * 1.5))
     sha = storage.sha256_file(path)
     dup = db.scalar(select(Source).where(Source.project_id == u.project_id, Source.sha256 == sha))
     order = (
         int(db.scalar(select(func.max(Source.sort_order)).where(Source.project_id == u.project_id)) or 0) + 1
     )
     src = Source(
+        id=u.id,  # stabiler Zielpfad: ein erneuter Abschluss nach einem Fehler landet am selben Ort
         project_id=u.project_id,
         original_filename=u.filename,
         display_name=Path(u.filename).stem[:300],
@@ -210,24 +255,29 @@ def complete_upload(upload_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
     db.flush()
     target = storage.project_dir(u.project_id) / "sources" / src.id / f"original.{ext}"
     storage.ensure_dir(target.parent)
-    os.replace(path, target)
+    # Die Upload-Datei bleibt bis nach dem Commit erhalten: erst verknüpfen (oder kopieren), dann entfernen.
+    # Ein verwaister Rest eines früheren, gescheiterten Abschlusses wird ersetzt.
+    target.unlink(missing_ok=True)
+    try:
+        os.link(path, target)
+    except OSError:
+        shutil.copyfile(path, target)
     os.chmod(target, 0o440)  # Original bleibt unverändert
     src.stored_path = storage.rel(target)
-    chapters = info["chapters"] or [{"start": 0.0, "end": info["duration"], "title": "Gesamt"}]
+    # Kapitelmarken lückenlos/überlappungsfrei machen: jede Passage wird genau einmal transkribiert
+    chapters = audio.normalize_chapters(info["chapters"], info["duration"])
     for i, c in enumerate(chapters):
         db.add(
             SourceChapter(
-                source_id=src.id,
-                idx=i,
-                title=c["title"][:300],
-                start_s=c["start"],
-                end_s=min(c["end"], info["duration"]) if c["end"] else info["duration"],
+                source_id=src.id, idx=i, title=str(c["title"])[:300], start_s=c["start"], end_s=c["end"]
             )
         )
     u.status = "complete"
     u.source_id = src.id
     db.flush()
+    # create_job bestätigt die Transaktion (Quelle, Kapitel, Auftrag) – erst danach die Upload-Datei löschen
     jobs.create_job(db, "analyze_source", u.project_id, {"source_id": src.id}, dedupe=src.id)
+    path.unlink(missing_ok=True)
     return source_to_dict(db, src)
 
 
@@ -236,8 +286,14 @@ def abort_upload(upload_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
     u = db.get(Upload, upload_id)
     if u is None:
         raise NotFound("Upload")
-    _upload_path(u.id).unlink(missing_ok=True)
+    _lock_upload(db, u.id)
+    if u.status == "complete":
+        raise Conflict(
+            "Der Upload ist bereits abgeschlossen.", "Die Quelle kann in der Liste gelöscht werden."
+        )
     u.status = "aborted"
+    db.commit()
+    _upload_path(u.id).unlink(missing_ok=True)
     return {"ok": True}
 
 
@@ -312,8 +368,19 @@ def confirm_rights(source_id: str, body: RightsIn, _: AuthDep, db: DB) -> dict[s
 def delete_source(source_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
     s = get_source(db, source_id)
     folder = storage.project_dir(s.project_id) / "sources" / s.id
+    # Hörproben dieser Quelle liegen im projektweiten Clip-Ordner: Pfade vorher ermitteln, nach dem Commit
+    # nur die nicht mehr referenzierten Dateien entfernen
+    from ..models import SpeakerClip
+
+    clip_paths = [
+        c.path for c in db.scalars(select(SpeakerClip).where(SpeakerClip.source_id == s.id)) if c.path
+    ]
     db.delete(s)
-    db.flush()
+    db.commit()
+    still_used = set(db.scalars(select(SpeakerClip.path).where(SpeakerClip.path.in_(clip_paths))).all())
+    for rel in clip_paths:
+        if rel not in still_used:
+            storage.resolve(rel).unlink(missing_ok=True)
     storage.remove_tree(folder)
     return {"ok": True}
 

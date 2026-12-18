@@ -118,6 +118,7 @@ function ModelsSection({ setup, jobs }: { setup: SetupOverview; jobs: Job[] }) {
               {setup.piper_voices.map((v) => (
                 <option key={v.id} value={v.id}>
                   {v.label}
+                  {v.installed ? ' – installiert' : ''}
                 </option>
               ))}
             </Select>

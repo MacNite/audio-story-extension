@@ -411,8 +411,17 @@ def run(args: argparse.Namespace) -> int:
         api.post(f"/api/voice-versions/{sel['version_id']}/confirm")
         _tts_test(api, rep, "Synthese mit Designstimme (Qwen3-TTS Base 0.6B)", sel["version_id"])
 
-        if args.einwilligung_bestaetigt and sp["speakers"]:
-            speaker = max(sp["speakers"], key=lambda x: x.get("speech_seconds") or 0)
+        if args.einwilligung_bestaetigt:
+            # Mit bestätigter Einwilligung ist der Klontest Pflicht: fehlende Hörproben lassen die Abnahme
+            # scheitern, statt den Schritt still auszulassen (C01).
+            speaker = (
+                max(sp["speakers"], key=lambda x: x.get("speech_seconds") or 0) if sp["speakers"] else None
+            )
+            if speaker is None or not speaker.get("clips"):
+                raise Fail(
+                    "Stimmklon-Test nicht möglich: keine geeignete Hörprobe gefunden. Längere Aufnahme mit "
+                    "klar verständlicher Einzelstimme verwenden oder ohne --einwilligung-bestaetigt starten."
+                )
             if speaker.get("clips"):
                 v_ref = api.post(
                     f"/api/projects/{pid}/voices", {"name": "Abnahme Referenz", "kind": "reference"}

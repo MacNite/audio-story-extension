@@ -75,9 +75,32 @@ def _flag_clips(db: Any, seg: Segment) -> None:
             clip.warnings = [*(clip.warnings or []), note]
 
 
+def _project_of(db: Any, seg: Segment) -> str:
+    src = db.get(Source, seg.source_id)
+    assert src is not None
+    return src.project_id
+
+
+def _check_refs(db: Any, project_id: str, speaker_id: str | None, role_id: str | None) -> Speaker | None:
+    """Sprecher und Rollen müssen zum Projekt des Abschnitts gehören."""
+    from ..models import Role
+
+    spk = None
+    if speaker_id:
+        spk = db.get(Speaker, speaker_id)
+        if spk is None or spk.project_id != project_id:
+            raise UserFacingError("Sprecher nicht gefunden.")
+    if role_id:
+        role = db.get(Role, role_id)
+        if role is None or role.project_id != project_id:
+            raise UserFacingError("Rolle nicht gefunden.")
+    return spk
+
+
 @router.patch("/segments/{segment_id}")
 def patch_segment(segment_id: str, body: SegmentPatch, _: AuthDep, db: DB) -> dict[str, Any]:
     seg = tr.get_segment(db, segment_id)
+    _check_refs(db, _project_of(db, seg), body.speaker_id, None if body.clear_role else body.role_id)
     if body.text is not None:
         tr.edit_text(db, seg, body.text)
         _flag_clips(db, seg)
@@ -124,10 +147,21 @@ class BulkRoleIn(BaseModel):
 @router.post("/segments/bulk-assign")
 def bulk_assign(body: BulkRoleIn, _: AuthDep, db: DB) -> dict[str, int]:
     segs = db.scalars(select(Segment).where(Segment.id.in_(body.segment_ids))).all()
+    if len(segs) != len(set(body.segment_ids)):
+        raise UserFacingError("Mindestens ein Abschnitt wurde nicht gefunden.", "Ansicht neu laden.")
+    # Gesamte Auswahl vor dem Schreiben prüfen: ein Projekt, passende Sprecher/Rollen – sonst keine Änderung
+    projects = {
+        p
+        for p in db.scalars(select(Source.project_id).where(Source.id.in_({s.source_id for s in segs}))).all()
+    }
+    if len(projects) != 1:
+        raise UserFacingError("Die Auswahl umfasst Abschnitte aus mehreren Projekten.")
+    spk = _check_refs(db, next(iter(projects)), body.speaker_id, body.role_id or None)
+    target_speaker = (spk.merged_into_id or spk.id) if spk else None
     for s in segs:
         if body.speaker_id:
             tr.record_speaker_change(db, s)
-            s.speaker_id = body.speaker_id
+            s.speaker_id = target_speaker
             s.speaker_manual = True
             s.speaker_ambiguous = False
         if body.role_id is not None:

@@ -46,6 +46,8 @@ def plan(project_id: str, _: AuthDep, db: DB, version_id: str | None = None) -> 
     get_project(db, project_id)
     problems: list[dict[str, str]] = []
     v = ss.get_version(db, version_id) if version_id else _latest_approved(db, project_id)
+    if v is not None and v.project_id != project_id:
+        raise NotFound("Skriptversion")
     draft = db.scalar(
         select(ScriptVersion).where(ScriptVersion.project_id == project_id, ScriptVersion.status == "draft")
     )
@@ -156,10 +158,49 @@ class PreviewIn(BaseModel):
 @router.post("/projects/{project_id}/production/preview")
 def start_preview(project_id: str, body: PreviewIn, _: AuthDep, db: DB) -> dict[str, Any]:
     get_project(db, project_id)
-    v = ss.get_version(db, body.version_id)
+    v = ss.get_version(db, body.version_id, lock=True)
     if v.project_id != project_id:
         raise NotFound("Skriptversion")
-    return job_to_dict(jobs.create_job(db, "preview", project_id, {"version_id": v.id}, dedupe=v.id))
+    # Die Vorschau wird vorab angelegt: Wiederholungen und „Fortsetzen“ nutzen genau diesen Datensatz
+    # und bleiben eine Vorschau (nie ein vollständiger Buchlauf, keine verwaisten Datensätze).
+    p = Production(project_id=project_id, script_version_id=v.id, kind="preview", status="queued")
+    db.add(p)
+    db.flush()
+    job = jobs.create_job(
+        db,
+        "preview",
+        project_id,
+        {"version_id": v.id, "production_id": p.id},
+        dedupe=v.id,
+        on_created=lambda j: setattr(p, "job_id", j.id),
+    )
+    if (job.params or {}).get("production_id") != p.id:
+        db.delete(p)  # es lief bereits eine Vorschau dieser Fassung
+    return job_to_dict(job)
+
+
+def _queue_production_job(db: Any, p: Production) -> Job:
+    """Startet den passenden Auftrag für eine Produktion – Art und Datensatz bleiben erhalten.
+
+    Produktion und Auftrag werden in derselben Transaktion verknüpft, bevor der Auftrag versendet wird.
+    """
+    kind = "preview" if p.kind == "preview" else "production"
+    params: dict[str, Any] = {"production_id": p.id}
+    if kind == "preview":
+        params["version_id"] = p.script_version_id
+
+    def link(j: Job) -> None:
+        p.job_id = j.id
+        p.status = "queued"
+
+    return jobs.create_job(
+        db,
+        kind,
+        p.project_id,
+        params,
+        dedupe=p.script_version_id if kind == "preview" else p.id,
+        on_created=link,
+    )
 
 
 class StartIn(BaseModel):
@@ -173,7 +214,9 @@ class StartIn(BaseModel):
 def start_production(project_id: str, body: StartIn, _: AuthDep, db: DB) -> dict[str, Any]:
     """„Hörbuch erzeugen“ – der Server prüft die Freigabe unabhängig von der Oberfläche."""
     project = get_project(db, project_id)
-    v = ss.get_version(db, body.version_id)
+    # Zeilensperre: gleichzeitige Startanfragen derselben Fassung laufen nacheinander und sehen die
+    # Produktion der jeweils anderen (höchstens ein aktiver Lauf je Fassung)
+    v = ss.get_version(db, body.version_id, lock=True)
     if v.project_id != project_id:
         raise NotFound("Skriptversion")
     if v.status != "approved":
@@ -203,6 +246,11 @@ def start_production(project_id: str, body: StartIn, _: AuthDep, db: DB) -> dict
             raise Conflict(
                 "Für diese Version läuft bereits eine Produktion.", "Fortschritt im Auftrag ansehen."
             )
+    if p is not None and (p.plan or {}).get("chapters"):
+        stored = prod.plan_from_json(p.plan)
+        if prod.plan_signature(stored) != prod.plan_signature(plans):
+            # Besetzung geändert: die bisherige Produktion bleibt reproduzierbar, es entsteht eine neue
+            p = None
     if p is None:
         p = Production(
             project_id=project_id,
@@ -213,9 +261,7 @@ def start_production(project_id: str, body: StartIn, _: AuthDep, db: DB) -> dict
         )
         db.add(p)
         db.flush()
-    job = jobs.create_job(db, "production", project_id, {"production_id": p.id}, dedupe=p.id)
-    p.job_id = job.id
-    p.status = "queued"
+    job = _queue_production_job(db, p)
     project.last_step = 6
     return {"production_id": p.id, "job": job_to_dict(job)}
 
@@ -361,12 +407,9 @@ def control(production_id: str, body: ControlIn, _: AuthDep, db: DB) -> dict[str
         raise NotFound("Auftrag")
     if body.action == "resume" and job.status in ("failed", "cancelled"):
         v = db.get(ScriptVersion, p.script_version_id)
-        if v is None or v.status != "approved":
+        if p.kind == "full" and (v is None or v.status != "approved"):
             raise UserFacingError("Die Version ist nicht mehr freigegeben.", None, 403)
-        job = jobs.create_job(db, "production", p.project_id, {"production_id": p.id}, dedupe=p.id)
-        p.job_id = job.id
-        p.status = "queued"
-        return job_to_dict(job)
+        return job_to_dict(_queue_production_job(db, p))
     return job_to_dict(jobs.request_control(db, job, body.action))
 
 
@@ -374,13 +417,20 @@ def control(production_id: str, body: ControlIn, _: AuthDep, db: DB) -> dict[str
 def update_production(production_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
     """Nach Satzkorrektur oder Variantenwahl: nur betroffene Kapitel neu mischen und Exporte erneuern."""
     p = _production(db, production_id)
+    if p.kind != "full":
+        raise Conflict("Vorschauen werden nicht aktualisiert.", "Starte eine neue Vorschau.")
     v = db.get(ScriptVersion, p.script_version_id)
     if v is None or v.status != "approved":
         raise UserFacingError("Nur freigegebene Versionen können aktualisiert werden.", None, 403)
-    job = jobs.create_job(db, "production", p.project_id, {"production_id": p.id}, dedupe=p.id)
-    p.job_id = job.id
-    p.status = "queued"
-    return job_to_dict(job)
+    if (p.plan or {}).get("chapters"):
+        changed = prod.casting_changes(db, prod.plan_from_json(p.plan), prod.build_plan(db, v))
+        if changed:
+            raise Conflict(
+                "Die Besetzung hat sich seit dieser Produktion geändert: " + ", ".join(changed) + ".",
+                "„Aktualisieren“ behält die bisherige Besetzung nicht bei. Starte mit „Hörbuch erzeugen“ "
+                "eine neue Produktion – diese bleibt unverändert erhalten.",
+            )
+    return job_to_dict(_queue_production_job(db, p))
 
 
 @router.delete("/productions/{production_id}")

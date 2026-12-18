@@ -127,6 +127,33 @@ def fingerprint(obj: Any) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _fit_json(obj: Any, max_chars: int) -> str:
+    """Serialisiert ``obj`` innerhalb eines Zeichenbudgets.
+
+    Statt mitten im JSON abzuschneiden, werden zuerst lange Listen (Ereignisse, Beziehungen) und
+    Beschreibungen gekürzt; Figurennamen bleiben so lange wie möglich erhalten.
+    """
+    txt = json.dumps(obj, ensure_ascii=False)
+    if len(txt) <= max_chars or not isinstance(obj, dict):
+        return txt[:max_chars]
+    work = json.loads(txt)
+    for key in ("events", "open_threads", "relationships"):
+        while (
+            isinstance(work.get(key), list)
+            and work[key]
+            and len(json.dumps(work, ensure_ascii=False)) > max_chars
+        ):
+            work[key] = work[key][1:]  # ältere Einträge zuerst
+    for limit in (400, 200, 100, 0):
+        if len(json.dumps(work, ensure_ascii=False)) <= max_chars:
+            break
+        for c in work.get("characters") or []:
+            if isinstance(c, dict):
+                c["description"] = str(c.get("description", ""))[:limit]
+    txt = json.dumps(work, ensure_ascii=False)
+    return txt[:max_chars]
+
+
 def split_for_context(text: str, budget_tokens: int) -> list[str]:
     """Teilt langen Kapiteltext an Absatz-/Satzgrenzen in Stücke, die ins Kontextfenster passen."""
     if estimate_tokens(text) <= budget_tokens:
@@ -154,12 +181,31 @@ def suggest_roles(client: OllamaClient, speakers: list[dict[str, Any]]) -> RoleS
     """speakers: [{label, name, samples: [{segment_id, text, context}]}]"""
     valid_labels = {s["label"] for s in speakers}
     texts = {seg["segment_id"]: seg["text"] for s in speakers for seg in s["samples"]}
-    lines = []
-    for s in speakers:
-        lines.append(f"## Sprecher {s['label']} (bisher: {s['name']})")
-        for seg in s["samples"]:
-            ctx = f" [Kontext davor: {seg['context'][:200]}]" if seg.get("context") else ""
-            lines.append(f"- ({seg['segment_id']}) {seg['text'][:400]}{ctx}")
+    reserve = 400 + 250 * len(speakers)
+    budget = max(500, client.num_ctx - reserve - 900)  # 900 ≈ Anweisungen + Antwortschema
+
+    def build(n_samples: int, max_len: int) -> list[str]:
+        out = []
+        for s in speakers:
+            out.append(f"## Sprecher {s['label']} (bisher: {s['name']})")
+            for seg in s["samples"][:n_samples]:
+                ctx = f" [Kontext davor: {seg['context'][:150]}]" if seg.get("context") else ""
+                out.append(f"- ({seg['segment_id']}) {seg['text'][:max_len]}{ctx}")
+        return out
+
+    # Bei vielen Sprechern weniger/kürzere Proben statt stiller Kürzung durch das Modell
+    lines = build(8, 400)
+    for n_samples, max_len in ((6, 300), (4, 250), (3, 200), (2, 160), (1, 160)):
+        if estimate_tokens("\n".join(lines)) <= budget:
+            break
+        lines = build(n_samples, max_len)
+    shown = {
+        seg["segment_id"]
+        for s in speakers
+        for seg in s["samples"]
+        if f"({seg['segment_id']})" in "\n".join(lines)
+    }
+    texts = {k: v for k, v in texts.items() if k in shown}
     system = (
         "Du bist Dramaturg für deutschsprachige Hörbücher. Ordne jedem akustischen Sprecher einen "
         "Rollennamen zu (Erzähler oder Figur). Belege jeden Vorschlag mit Fundstellen (segment_id und "
@@ -187,14 +233,20 @@ def suggest_roles(client: OllamaClient, speakers: list[dict[str, Any]]) -> RoleS
             problems.append("Fehlende Sprecher: " + ", ".join(sorted(missing)))
         return problems
 
-    return client.chat_json(system, user, RoleSuggestions, validate=validate, temperature=0.2, seed=7)
+    return client.chat_json(
+        system, user, RoleSuggestions, validate=validate, temperature=0.2, seed=7, output_reserve=reserve
+    )
 
 
 # ---------------------------------------------------------------------------
 # Serienbibel
 # ---------------------------------------------------------------------------
+NOTES_RESERVE = 1800
+
+
 def chapter_notes(client: OllamaClient, title: str, text: str, ref: str) -> ChapterNotes:
-    budget = max(1000, client.num_ctx - 2500)
+    # Anweisungen + Schema (~700) + bisherige Notizen (bis ~950) + Antwortreserve
+    budget = max(1000, client.num_ctx - NOTES_RESERVE - 1700)
     pieces = split_for_context(text, budget)
     notes: ChapterNotes | None = None
     for i, piece in enumerate(pieces):
@@ -205,13 +257,15 @@ def chapter_notes(client: OllamaClient, title: str, text: str, ref: str) -> Chap
             f"Setze source_ref auf {ref!r}."
         )
         user = f"Kapitel: {title} (Teil {i + 1}/{len(pieces)}){prev}\n{data_block(piece)}"
-        notes = client.chat_json(system, user, ChapterNotes, temperature=0.2, seed=11)
+        notes = client.chat_json(
+            system, user, ChapterNotes, temperature=0.2, seed=11, output_reserve=NOTES_RESERVE
+        )
     assert notes is not None
     return notes
 
 
 def reduce_bible(client: OllamaClient, notes: list[tuple[str, ChapterNotes]]) -> Bible:
-    budget = max(1500, client.num_ctx - 3000)
+    budget = max(1500, client.num_ctx - 2600 - 900)  # Antwortreserve + Anweisungen/Schema
     serialized = [f"[{ref}] {n.model_dump_json()}" for ref, n in notes]
     # Bei langen Werken stufenweise verdichten
     while estimate_tokens("\n".join(serialized)) > budget and len(serialized) > 1:
@@ -228,6 +282,7 @@ def reduce_bible(client: OllamaClient, notes: list[tuple[str, ChapterNotes]]) ->
                 ChapterNotes,
                 temperature=0.2,
                 seed=13,
+                output_reserve=NOTES_RESERVE,
             )
             merged.append(f"[zusammengefasst] {n.model_dump_json()}")
         serialized = merged
@@ -236,7 +291,9 @@ def reduce_bible(client: OllamaClient, notes: list[tuple[str, ChapterNotes]]) ->
         "Ton, Figuren mit Beschreibung, Beziehungen, wichtige Ereignisse und offene Handlungsstränge. "
         "Behalte Quellenbezüge (source_ref) bei Ereignissen und offenen Strängen bei."
     )
-    return client.chat_json(system, data_block("\n".join(serialized)), Bible, temperature=0.2, seed=17)
+    return client.chat_json(
+        system, data_block("\n".join(serialized)), Bible, temperature=0.2, seed=17, output_reserve=2600
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -268,12 +325,11 @@ def make_outline(
         f"und der Vorlage. Plane genau {chapters} Kapitel mit insgesamt etwa {words_total} gesprochenen "
         "Wörtern. Nutze nur die verfügbaren Rollen (Rollennamen exakt übernehmen)."
     )
-    user = (
-        "Serienbibel:\n"
-        + data_block(json.dumps(bible, ensure_ascii=False)[:12000])
-        + "\nVorlage:\n"
-        + data_block(template_text(settings, role_names))
-    )
+    reserve = 500 + 700 * chapters
+    template = data_block(template_text(settings, role_names))
+    overhead = estimate_tokens(system + template) + 900  # Anweisungen + Antwortschema
+    bible_chars = int(max(800, client.num_ctx - reserve - overhead) * 3.2)
+    user = "Serienbibel:\n" + data_block(_fit_json(bible, bible_chars)) + "\nVorlage:\n" + template
     names = {_norm(n) for n in role_names}
 
     def validate(o: Outline) -> list[str]:
@@ -291,7 +347,9 @@ def make_outline(
                         problems.append(f"Unbekannte Rolle {r!r} in Szene {sc.id}")
         return problems
 
-    return client.chat_json(system, user, Outline, validate=validate, temperature=0.6, seed=23)
+    return client.chat_json(
+        system, user, Outline, validate=validate, temperature=0.6, seed=23, output_reserve=reserve
+    )
 
 
 def write_scene(
@@ -305,13 +363,13 @@ def write_scene(
     role_names: list[str],
     settings: dict[str, Any],
     fixed_blocks: list[dict[str, Any]] | None = None,
+    removed_texts: list[str] | None = None,
     instruction: str = "",
 ) -> Scene:
     names = {_norm(n): n for n in role_names}
-    budget_chars = int(max(2000, client.num_ctx - 3500) * 3.2)
-    bible_txt = json.dumps(bible, ensure_ascii=False)
-    if len(bible_txt) > budget_chars // 2:
-        bible_txt = bible_txt[: budget_chars // 2]
+    target = int(scene.get("target_words", 250) or 250)
+    # Antwort: Wörter → Tokens plus JSON-Gerüst je Block
+    reserve = int(target * 2.2) + 600
     system = (
         "Du schreibst eine Szene eines deutschsprachigen Hörspiels. Gib die Szene als Folge von Blöcken aus: "
         "role = exakter Rollenname, text = nur der gesprochene Text, direction = Regieanweisung (wird NIE "
@@ -323,18 +381,27 @@ def write_scene(
     fixed = ""
     if fixed_blocks:
         fixed = (
-            "\nDiese manuell bearbeiteten Blöcke bleiben unverändert und müssen inhaltlich anschließen:\n"
+            "\nDiese manuell bearbeiteten Blöcke bleiben unverändert erhalten (sie werden an ihrer Stelle "
+            "eingefügt, gib sie NICHT erneut aus); die neuen Blöcke müssen inhaltlich anschließen:\n"
             + data_block(json.dumps(fixed_blocks, ensure_ascii=False))
         )
-    user = (
+    if removed_texts:
+        fixed += "\nDiese Passagen hat der Nutzer bewusst entfernt – nicht wieder aufnehmen:\n" + data_block(
+            json.dumps(removed_texts, ensure_ascii=False)
+        )
+    head = (
         f"Kapitel: {chapter_title}\nSzene {scene.get('id')}: {scene.get('summary')}\n"
-        f"Ziel: etwa {scene.get('target_words', 250)} Wörter.\n"
+        f"Ziel: etwa {target} Wörter.\n"
         f"Bisheriger Verlauf (fortgeschrieben): {running_summary or 'Beginn der Fortsetzung.'}\n"
         f"Verfügbare Rollen: {', '.join(role_names)}\n"
-        f"Serienbibel (Auszug):\n{data_block(bible_txt)}\n"
-        f"Handlungsplan (Titel): {outline.get('title', '')}{fixed}\n"
-        + (f"Zusätzliche Anweisung des Nutzers: {instruction[:500]}\n" if instruction else "")
     )
+    tail = f"Handlungsplan (Titel): {outline.get('title', '')}{fixed}\n" + (
+        f"Zusätzliche Anweisung des Nutzers: {instruction[:500]}\n" if instruction else ""
+    )
+    # Rollen, Vorgeschichte und Anweisungen haben Vorrang; die Bibel bekommt den verbleibenden Platz
+    overhead = estimate_tokens(system + head + tail) + 700  # + Antwortschema
+    bible_chars = int(max(300, client.num_ctx - reserve - overhead) * 3.2)
+    user = head + f"Serienbibel (Auszug):\n{data_block(_fit_json(bible, bible_chars))}\n" + tail
 
     def validate(sc: Scene) -> list[str]:
         problems = []
@@ -345,7 +412,9 @@ def write_scene(
                 problems.append(f"Block {i}: Regie gehört in direction, nicht in text")
         return problems
 
-    result = client.chat_json(system, user, Scene, validate=validate, temperature=0.75, seed=29)
+    result = client.chat_json(
+        system, user, Scene, validate=validate, temperature=0.75, seed=29, output_reserve=reserve
+    )
     for b in result.blocks:
         b.role = names[_norm(b.role)]
     return result

@@ -134,10 +134,20 @@ def setup_overview(_: AuthDep) -> dict[str, Any]:
         "disk_models": storage.disk_status(s.models_dir) if s.models_dir.exists() else None,
         "ollama": {**health, "settings": current_ollama_settings(), "options": LLM_OPTIONS},
         "tts_engines": tts_caps,
-        "piper_voices": PIPER_VOICES,
+        "piper_voices": _piper_voices(),
         "prerequisites": prereq,
         "ready": not prereq or s.test_mode,
     }
+
+
+def _piper_voices() -> list[dict[str, Any]]:
+    """Piper-Stimmen mit eigenem Installationsstatus (Datei und Konfiguration vorhanden)."""
+    base = get_settings().piper_dir
+    out = []
+    for v in PIPER_VOICES:
+        files = [base / f"{v['id']}{ext}" for ext in (".onnx", ".onnx.json")]
+        out.append({**v, "installed": all(f.is_file() and f.stat().st_size > 0 for f in files)})
+    return out
 
 
 class DownloadIn(BaseModel):
@@ -151,16 +161,23 @@ def download_models(body: DownloadIn, _: AuthDep, db: DB) -> list[dict[str, Any]
     unknown = [k for k in body.keys if k not in specs]
     if unknown:
         raise UserFacingError("Unbekannte Modelle: " + ", ".join(unknown))
+    voice = None
+    if "tts-piper" in body.keys:
+        voice = body.piper_voice or get_settings().piper_default_voice
+        if voice not in {v["id"] for v in PIPER_VOICES}:
+            raise UserFacingError("Unbekannte Piper-Stimme.", "Wähle eine Stimme aus der Liste.")
     out = []
     for worker in ("asr", "tts"):
         keys = sorted(k for k in body.keys if specs[k]["worker"] == worker)
         if keys:
+            # Die Piper-Stimme gehört zum Auftrag: zwei verschiedene Stimmen sind zwei Aufträge
+            dedupe = ",".join(keys) + (f"|piper:{voice}" if voice and "tts-piper" in keys else "")
             job = jobs.create_job(
                 db,
                 f"model_download_{worker}",
                 None,
-                {"keys": keys, "piper_voice": body.piper_voice},
-                dedupe=",".join(keys),
+                {"keys": keys, "piper_voice": voice if "tts-piper" in keys else None},
+                dedupe=dedupe,
             )
             out.append(job_to_dict(job))
     return out

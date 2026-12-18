@@ -49,6 +49,9 @@ x-env: &env
   HOERWERK_LLM_MODEL: "qwen3:4b"
   HOERWERK_CPU_THREADS: "4"
   HOERWERK_MAX_HEAVY_JOBS: "1"
+  # Haltezeiten (wenig RAM: "0" bzw. "60", siehe docs/truenas.md)
+  HOERWERK_LLM_KEEP_ALIVE: "10m"
+  HOERWERK_MODEL_IDLE_UNLOAD_SECONDS: "600"
   HOERWERK_TEST_MODE: "false"
   HOERWERK_LOG_LEVEL: "INFO"
   HOME: /tmp
@@ -221,6 +224,8 @@ OLLAMA_SERVICE = """
       OLLAMA_NUM_PARALLEL: "1"
       OLLAMA_MAX_LOADED_MODELS: "1"
       OLLAMA_KEEP_ALIVE: 10m
+      # Keine Cloud-Modelle/-Funktionen: Texte bleiben auf dem eigenen Server
+      OLLAMA_NO_CLOUD: "1"
     volumes:
       - type: bind
         source: /mnt/DEIN_POOL/hoerwerk/ollama

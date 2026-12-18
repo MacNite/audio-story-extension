@@ -15,6 +15,7 @@ from ..engines.catalog import hf_revision, hf_snapshot_path
 from ..errors import NotFound, UserFacingError
 from ..models import (
     Role,
+    Source,
     SpeakerClip,
     VoiceConsent,
     VoiceDesignCandidate,
@@ -24,6 +25,7 @@ from ..models import (
 )
 from ..serializers import job_to_dict
 from ..services import voices as vs
+from ..services.purpose import require_source
 from .deps import DB, AuthDep, get_project
 
 router = APIRouter(prefix="/api", tags=["Stimmen"])
@@ -99,13 +101,13 @@ class VoiceIn(BaseModel):
 @router.post("/projects/{project_id}/voices")
 def create_voice(project_id: str, body: VoiceIn, _: AuthDep, db: DB) -> dict[str, Any]:
     get_project(db, project_id)
+    r = db.get(Role, body.role_id) if body.role_id else None
+    if body.role_id and (r is None or r.project_id != project_id):
+        raise UserFacingError("Rolle nicht gefunden.")
     v = VoiceProfile(project_id=project_id, name=body.name.strip(), kind=body.kind, role_id=body.role_id)
     db.add(v)
     db.flush()
-    if body.role_id:
-        r = db.get(Role, body.role_id)
-        if r is None or r.project_id != project_id:
-            raise UserFacingError("Rolle nicht gefunden.")
+    if r is not None:
         r.voice_id = v.id
     return voice_to_dict(db, v)
 
@@ -206,16 +208,24 @@ def consent(voice_id: str, body: ConsentIn, auth: AuthDep, db: DB) -> dict[str, 
         speaker_id=body.speaker_id,
         source_ids=body.source_ids,
     )
-    # Unbestätigte Versionen dieser Stimme an die neue Berechtigung binden
+    # Nur unbestätigte Versionen binden, deren tatsächliche Herkunft (Clip, Sprecher, Quelle) vom Umfang
+    # der neuen Berechtigung gedeckt ist – alle anderen bleiben bis zu einer passenden Freigabe gesperrt.
     for vv in db.scalars(
         select(VoiceVersion).where(VoiceVersion.voice_id == v.id, VoiceVersion.confirmed_at.is_(None))
     ).all():
-        vv.consent_id = c.id
+        if vs.origin_scope_problem(db, v, vv.origin, c) is None:
+            vv.consent_id = c.id
     # Nach erneuter Bestätigung: aktuelle Version als neue, nachvollziehbare Version an die neue
-    # Berechtigung binden (gleiche Referenz, gleiche Parameter). Bestätigte Versionen bleiben unverändert.
+    # Berechtigung binden (gleiche Referenz, gleiche Parameter) – nur wenn ihre Herkunft gedeckt ist.
+    # Bestätigte Versionen bleiben unverändert.
     renewed = None
     cur = db.get(VoiceVersion, v.current_version_id) if v.current_version_id else None
-    if cur is not None and cur.consent_id != c.id and cur.ref_audio_path:
+    if (
+        cur is not None
+        and cur.consent_id != c.id
+        and cur.ref_audio_path
+        and vs.origin_scope_problem(db, v, cur.origin, c) is None
+    ):
         renewed = vs.new_version(
             db,
             v,
@@ -268,6 +278,9 @@ def create_version(voice_id: str, body: VersionIn, _: AuthDep, db: DB) -> dict[s
                 raise UserFacingError(
                     "Bestätige zuerst deine Berechtigung zur Nachbildung dieser Stimme.", None, 403
                 )
+            problem = vs.origin_scope_problem(db, v, base.origin, active)
+            if problem:
+                raise UserFacingError(problem, "Bestätige die Berechtigung für diese Herkunft neu.", 403)
             consent_id = active.id
         vv = vs.new_version(
             db,
@@ -304,6 +317,25 @@ def create_version(voice_id: str, body: VersionIn, _: AuthDep, db: DB) -> dict[s
         clip = db.get(SpeakerClip, body.clip_id) if body.clip_id else None
         if clip is None:
             raise UserFacingError("Wähle eine Hörprobe als Referenz.")
+        src = db.get(Source, clip.source_id)
+        if src is None or src.project_id != v.project_id:
+            raise NotFound("Hörprobe")
+        require_source(src, "voice")
+        # Herkunft serverseitig aus dem Clip ermitteln (nie aus der Eingabe übernehmen)
+        origin = {
+            "type": "reference",
+            "clip_id": clip.id,
+            "speaker_id": vs.resolve_speaker(db, clip.speaker_id),
+            "source_id": clip.source_id,
+            "start": clip.start_s,
+            "end": clip.end_s,
+            "clip_sha256": storage.sha256_file(storage.resolve(clip.path)) if clip.path else None,
+        }
+        problem = vs.origin_scope_problem(db, v, origin, c)
+        if problem:
+            raise UserFacingError(
+                problem, "Wähle eine Hörprobe der berechtigten Person oder erneuere die Berechtigung.", 403
+            )
         engine, model, rev = clone_engine()
         vv = vs.new_version(
             db,
@@ -315,14 +347,7 @@ def create_version(voice_id: str, body: VersionIn, _: AuthDep, db: DB) -> dict[s
             ref_text=body.ref_text or clip.ref_text,
             params=params,
             consent_id=c.id,
-            origin={
-                "type": "reference",
-                "clip_id": clip.id,
-                "speaker_id": clip.speaker_id,
-                "source_id": clip.source_id,
-                "start": clip.start_s,
-                "end": clip.end_s,
-            },
+            origin=origin,
         )
     else:
         raise UserFacingError("Für Design-Stimmen wähle eine Hörprobe aus dem Stimmdesign.")

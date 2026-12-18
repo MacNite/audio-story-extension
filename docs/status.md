@@ -1,6 +1,7 @@
 # Stand und offene Punkte
 
-Stand: 17.12.2026 · Zweig `claude/sleepy-franklin-s6t0y6` · Version 0.1.0
+Stand: 17.12.2026 · Zweig `claude/quirky-fermat-jql6g1` · Version 0.1.0 · Umsetzung der
+[Codeprüfung Dezember 2026](audit-2026-12.md)
 
 Diese Datei trennt strikt zwischen **geprüft** (mit Ort und Art der Prüfung) und **offen**. Was hier nicht
 als geprüft steht, gilt als nicht geprüft.
@@ -16,12 +17,27 @@ als geprüft steht, gilt als nicht geprüft.
 | Schritt 5 – Skript | Serienbibel, Handlungsplan, Szenen, Manuskript-Import, Fassung aus Transkripten, Blockeditor mit getrenntem Regiefeld, Versionen mit Vergleich, Freigabesperre (fehlende Besetzung, Regie in Klammern, leere Blöcke) |
 | Schritt 6 – Produktion | Messung des Echtzeitfaktors auf dem Server, Schätzung nur aus Messwerten, Vorschau, Satz-Cache, QC je Satz, Varianten, Teil-Neuberechnung, Export M4B (Kapitelmarken), MP3 gesamt/je Kapitel, WAV-Master, Kennzeichnung „synthetische Sprache“ in den Metadaten |
 | Betrieb | Aufträge mit Fortschritt, Checkpoints, Wiederaufnahme nach Worker-Neustart, ein Schwerlast-Auftrag gleichzeitig, Live-Fortschritt per SSE mit Rückfall auf Abfragen, Einrichtung der Modelle über Aufträge, Projektlöschung inkl. abgeleiteter Stimmdateien, Sicherung/Wiederherstellung |
-| Sicherheit | Anmeldung (Argon2), Sitzungscookie HttpOnly/SameSite=strict, CSRF-Token + Origin-Prüfung, Anmeldebremse, Pfadauflösung gegen Ausbrüche, keine Inhalte in Logs, Testmodus überall sichtbar |
+| Sicherheit | Anmeldung (Argon2), Sitzungscookie HttpOnly/SameSite=strict, CSRF-Token + Origin-Prüfung, Anmeldebremse (auch ohne Valkey, nicht per `X-Forwarded-For` umgehbar), Passwortwechsel beendet andere Sitzungen, Pfadauflösung gegen Ausbrüche, keine Inhalte in Logs, Testmodus überall sichtbar |
 | Bereitstellung | Vier Images (web, api, worker-asr, worker-tts), Compose für lokalen Build, TrueNAS-YAML mit Registry-Images (intern/extern Ollama), nur `web` veröffentlicht, UID 568, `read_only`, `cap_drop: ALL` |
 
 ## Geprüft
 
-### Lokal in der Entwicklungsumgebung (ohne Docker-Stack)
+### Nach Umsetzung der Codeprüfung (dieser Zweig, ohne Docker-Stack)
+
+Bewertung und Stand je Befund: [audit-2026-12.md](audit-2026-12.md).
+
+| Prüfung | Ergebnis |
+| --- | --- |
+| Ruff (Lint + Format), Mypy | bestanden |
+| Pytest (Unit + Integration mit PostgreSQL 16 und Redis, inkl. API-Gesamtablauf im Prozess) | 48 bestanden |
+| `alembic check` auf frisch migrierter Datenbank | keine Änderungen (keine Schemaänderung nötig) |
+| Frontend: ESLint, TypeScript, Vitest, Produktions-Build | bestanden (70 Unit-Tests) |
+| `scripts/validate_compose.sh` inkl. fester Tag für alle fünf Image-Verweise und `OLLAMA_NO_CLOUD` | bestanden |
+| nginx-Vorlage: `nginx -t` und Upload von 50 MB über den Asset-Pfad (ungepuffert) | bestanden |
+| shellcheck `scripts/backup.sh`, `scripts/restore.sh`, `scripts/validate_compose.sh` | bestanden |
+| Docker-Test-Stack, Playwright, Sicherung/Wiederherstellung im Stack | **nicht** lokal ausgeführt – läuft in CI |
+
+### Lokal in der Entwicklungsumgebung (ohne Docker-Stack, Stand vor der Codeprüfung)
 
 | Prüfung | Ergebnis |
 | --- | --- |
@@ -35,7 +51,7 @@ als geprüft steht, gilt als nicht geprüft.
 | Qwen3-TTS/Piper: Installation des Extras `tts` (CPU-PyTorch 2.9.1) und API-Abgleich mit dem Engine-Code | bestanden (Import und Signaturen; ohne Modellgewichte, keine Synthese) |
 | `scripts/validate_compose.sh`, actionlint, shellcheck | bestanden |
 
-### Lokal mit dem vollständigen Docker-Test-Stack (wie in CI)
+### Lokal mit dem vollständigen Docker-Test-Stack (wie in CI, Stand vor der Codeprüfung)
 
 Alle vier Images lokal gebaut (`web`, `api`, `worker-asr`, `worker-tts` mit CPU-PyTorch) und mit
 `compose.yaml` + `deploy/compose.test.yaml` gestartet (Testmodus, Test-Ollama; Container schreibgeschützt,
@@ -94,6 +110,19 @@ Weitere Läufe stehen im Abschnitt „CI-Läufe“ unten; spätere reine Doku-Co
   bzw. der Start des internen Ollama-Containers.
 * Wiedergabe der M4B-Exporte (Kapitelmarken, Metadaten) in verbreiteten Hörbuch-Apps.
 * Installation über die TrueNAS-Oberfläche (Apps → Discover → Install via YAML) auf echter Hardware.
+
+### Aus der Codeprüfung offen
+
+* **C03:** Veröffentlichte Images entstehen in einem zweiten Build. Ziel: einmal bauen, per Digest testen,
+  als zusammengehörigen Satz freigeben.
+* **M03:** Manifest mit Revision, Dateigrößen und Prüfsummen je Modell; bisher wird nur die Revision
+  gegen die bestätigte Stimmversion geprüft.
+* **M06:** Eigener Offline-Modus mit geprüften Zieladressen; bisher `OLLAMA_NO_CLOUD=1` für die interne
+  Ollama und die Empfehlung, den Internetzugang nach den Modell-Downloads zu sperren.
+* **S10:** Die Regie-Notiz beeinflusst die Sprechweise nicht (so beschriftet); eine Steuerung über
+  Qwen-Instruktionen ist nicht umgesetzt.
+* **C01:** Vollabnahme mit zwei Kapiteln und zwei Qwen-Stimmen ist beschrieben, aber nicht automatisiert.
+* Messungen auf dem Zielserver für M01 (Modellwechsel), M05 (RAM-Profil) und A06 (WAV-Master über 4 GiB).
 
 ### Entscheidungen für den Repository-Eigentümer
 

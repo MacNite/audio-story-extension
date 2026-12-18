@@ -35,6 +35,7 @@ import { Spinner } from '../../../components/ui/Spinner'
 import { useToast } from '../../../components/ui/Toast'
 import { isActive, useJobsOfKind } from '../../../hooks/useJobs'
 import { useSave } from '../../../hooks/useSave'
+import { useWindowedList } from '../../../hooks/useWindowedList'
 import { cn } from '../../../lib/cn'
 import { formatClock, formatNumber, plural } from '../../../lib/format'
 import { StepHeader } from '../../project/StepHeader'
@@ -43,6 +44,19 @@ import { stepPath } from '../../project/steps'
 import { findSegmentAt, sourceTrack } from '../common'
 
 const UNCERTAIN_P = 0.5
+/** Ab so vielen Abschnitten wird die Liste gefenstert gerendert (nur sichtbare Zeilen plus Puffer). */
+const VIRTUALIZE_FROM = 200
+
+/** Grobe Höhenschätzung einer noch nicht gemessenen Zeile (wird nach dem Rendern durch die Messung ersetzt). */
+function estimateSegmentHeight(seg: Segment, listWidth: number): number {
+  const width = listWidth || 720
+  const narrow = width < 600 // Aktionen stehen dann in einer eigenen Zeile
+  const textWidth = Math.max(160, width - (narrow ? 110 : 180))
+  const perLine = Math.max(20, Math.floor(textWidth / 7.8))
+  const lines = Math.max(1, Math.ceil(seg.text.length / perLine))
+  const badges = seg.edited || seg.uncertain || seg.speaker_overlap || seg.speaker_ambiguous
+  return Math.max(64, 26 + lines * 25 + (badges ? 26 : 4) + (narrow ? 36 : 0))
+}
 
 type SpeakerLook = { name: string; color: string }
 
@@ -127,6 +141,9 @@ interface RowProps {
   editing: boolean
   readOnly: boolean
   isLast: boolean
+  /** Nur in gefensterten Listen: Position und Gesamtzahl für Screenreader; Sprünge scrollen dann sofort */
+  posInSet?: number
+  setSize?: number
   speaker: SpeakerLook | undefined
   onSeek: (t: number, segEnd?: number) => void
   onEdit: (id: string | null) => void
@@ -142,6 +159,8 @@ const SegmentRow = memo(function SegmentRow({
   editing,
   readOnly,
   isLast,
+  posInSet,
+  setSize,
   speaker,
   onSeek,
   onEdit,
@@ -150,9 +169,20 @@ const SegmentRow = memo(function SegmentRow({
   onMerge,
 }: RowProps) {
   const ref = useRef<HTMLLIElement>(null)
+  const isVirtual = setSize !== undefined
   useEffect(() => {
-    if (focused) ref.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-  }, [focused])
+    if (!focused) return
+    const el = ref.current
+    if (!isVirtual) {
+      el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      return
+    }
+    // Gefenstert: Die Zeile steht an ihrer berechneten Stelle. Sofort hinscrollen und, sobald die
+    // Nachbarzeilen gemessen sind (Platzhalter angepasst), noch einmal nachjustieren.
+    el?.scrollIntoView({ block: 'center' })
+    const id = window.setTimeout(() => el?.scrollIntoView({ block: 'center' }), 160)
+    return () => window.clearTimeout(id)
+  }, [focused, isVirtual])
   const uncertainWords = seg.words.filter((w) => w.p != null && w.p < UNCERTAIN_P).length
   return (
     <li
@@ -161,6 +191,8 @@ const SegmentRow = memo(function SegmentRow({
       data-testid="segment"
       data-segment-id={seg.id}
       data-active={active || undefined}
+      aria-posinset={posInSet}
+      aria-setsize={setSize}
       className={cn(
         'group relative grid grid-cols-[4.5rem_1fr] gap-x-3 rounded-xl border px-3 py-2.5 transition-colors sm:grid-cols-[5.5rem_1fr_auto]',
         active ? 'border-accent/50 bg-accent-soft/60' : 'border-transparent hover:border-line hover:bg-surface-2',
@@ -365,7 +397,20 @@ function SegmentList({
   const current = player.isCurrent(trackId)
   const activeIdx = current ? findSegmentAt(segs, t) : -1
   const activeId = activeIdx >= 0 ? segs[activeIdx].id : null
+  // Zeile mit Tastaturfokus: bleibt eingehängt, auch wenn sie aus dem sichtbaren Fenster scrollt
+  const [focusedRow, setFocusedRow] = useState<string | null>(null)
+  const keys = useMemo(() => segs.map((s) => s.id), [segs])
+  const estimate = useCallback((i: number, width: number) => estimateSegmentHeight(segs[i], width), [segs])
   const listRef = useRef<HTMLOListElement>(null)
+  const list = useWindowedList({
+    listRef,
+    keys,
+    enabled: segs.length >= VIRTUALIZE_FROM,
+    estimate,
+    // Nie aushängen: Bearbeitung (ungespeicherte Eingabe), Fokus, Sprungziel, aktuelle Abspielstelle
+    pinned: [editing, focusedRow, focusId, activeId],
+    rowKeyAttribute: 'data-segment-id',
+  })
 
   useEffect(() => {
     if (!follow || !activeId || !player.playing || editing) return
@@ -440,24 +485,38 @@ function SegmentList({
       <div className="flex justify-end">
         <Switch checked={follow} onCheckedChange={setFollow} label="Beim Abspielen mitlaufen" />
       </div>
-      <ol ref={listRef} className="space-y-1" aria-label={`Abschnitte von ${source.display_name}`}>
-        {segs.map((seg) => (
-          <SegmentRow
-            key={seg.id}
-            seg={seg}
-            active={seg.id === activeId}
-            focused={seg.id === focusId}
-            editing={seg.id === editing}
-            readOnly={readOnly}
-            isLast={lastInChapter.has(seg.id)}
-            speaker={seg.speaker_id ? speakers.get(seg.speaker_id) : undefined}
-            onSeek={onSeek}
-            onEdit={setEditing}
-            onSaveText={onSaveText}
-            onSplit={onSplit}
-            onMerge={onMerge}
-          />
-        ))}
+      <ol
+        ref={listRef}
+        className={list.virtual ? 'flex flex-col gap-1' : 'space-y-1'}
+        aria-label={`Abschnitte von ${source.display_name}`}
+        onFocus={(e) => setFocusedRow(e.target.closest('[data-segment-id]')?.getAttribute('data-segment-id') ?? null)}
+        onBlur={(e) => {
+          if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setFocusedRow(null)
+        }}
+      >
+        {list.items.map((item) => {
+          if (item.kind === 'spacer') return <li key={item.key} aria-hidden="true" className="shrink-0" style={{ height: item.height }} />
+          const seg = segs[item.index]
+          return (
+            <SegmentRow
+              key={seg.id}
+              seg={seg}
+              active={seg.id === activeId}
+              focused={seg.id === focusId}
+              editing={seg.id === editing}
+              readOnly={readOnly}
+              isLast={lastInChapter.has(seg.id)}
+              posInSet={list.virtual ? item.index + 1 : undefined}
+              setSize={list.virtual ? segs.length : undefined}
+              speaker={seg.speaker_id ? speakers.get(seg.speaker_id) : undefined}
+              onSeek={onSeek}
+              onEdit={setEditing}
+              onSaveText={onSaveText}
+              onSplit={onSplit}
+              onMerge={onMerge}
+            />
+          )
+        })}
       </ol>
     </div>
   )

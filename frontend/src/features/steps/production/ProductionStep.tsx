@@ -62,6 +62,8 @@ const PROD_STATUS: Record<string, string> = {
   exporting: 'Export läuft',
   done: 'Fertig',
   failed: 'Fehlgeschlagen',
+  cancelled: 'Abgebrochen',
+  paused: 'Pausiert',
 }
 
 const QC_TONE = { ok: 'success', warn: 'warning', failed: 'danger' } as const
@@ -364,8 +366,10 @@ function ProductionCard({
       toast.info('Produktion wird aktualisiert', 'Nur geänderte Sätze und betroffene Kapitel werden neu erzeugt.')
     },
   })
-  const paused = job?.status === 'paused'
-  const failed = job?.status === 'failed' || job?.status === 'cancelled'
+  // Auftragsstatus hat Vorrang; ohne Auftrag (z. B. nach Neuladen) zählt der gespeicherte Produktionsstatus
+  const status = job?.status ?? summary.status
+  const paused = status === 'paused'
+  const failed = status === 'failed' || status === 'cancelled'
   const title = summary.version ? `Version ${summary.version.number} – ${summary.version.title}` : 'Produktion'
   return (
     <article className="hw-card space-y-3 p-4" data-testid="production-card" data-status={summary.status}>
@@ -373,7 +377,7 @@ function ProductionCard({
         <Clapperboard className="size-5 text-accent-text" aria-hidden />
         <h3 className="min-w-0 flex-1 font-display text-lg font-semibold">{title}</h3>
         <Badge tone={summary.status === 'done' ? 'success' : failed ? 'danger' : running ? 'info' : 'neutral'}>
-          {paused ? 'Pausiert' : failed ? 'Unterbrochen' : PROD_STATUS[summary.status] ?? summary.status}
+          {paused ? 'Pausiert' : failed ? (status === 'cancelled' ? 'Abgebrochen' : 'Unterbrochen') : PROD_STATUS[summary.status] ?? summary.status}
         </Badge>
         {running && !paused ? (
           <Button size="sm" variant="secondary" icon={<Pause className="size-3.5" aria-hidden />} loading={control.isPending} onClick={() => control.mutate('pause')}>
