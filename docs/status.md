@@ -42,7 +42,7 @@ Test-Server (`scripts/fake_ollama.py`) um.
 | Playwright gegen `dev-local.sh` + Vite-Vorschau (Desktop + Pixel 7) | 28 bestanden (neu: 9 Desktop-Tests Text-KI – Standard lokal, Anbieter anlegen, Verbindungstest, Modellwahl, Schematest mit Kostenvorschau, Vorlage mit Vorschau, Projekt überschreiben/zurücksetzen, Übertragungsvorschau ablehnen/freigeben, Fehler mit Abhilfe „Modell wechseln“ auch nach Neuladen, Widerruf, Verbrauch, Löschen; 2 Mobil-Tests Einrichtung und Projekt-KI mit Vorschau) |
 | `scripts/validate_compose.sh` (inkl. ohne Ollama, `compose.offline.yaml`, Text-KI-Variablen und Secrets nur in `api`/`worker`, keine Schlüssel-Variablen in Produktiv-Dateien) | bestanden |
 | shellcheck `scripts/*.sh` | bestanden |
-| Docker-Test-Stack mit Test-Cloud-Schlüssel, Playwright im Stack | **nicht** lokal ausgeführt – läuft in CI |
+| Docker-Test-Stack mit Test-Cloud-Schlüssel (GitHub Actions, Lauf [50256203289](https://github.com/MacNite/audio-story-extension/actions/runs/50256203289) für `a098622`) | bestanden: vier Images, API-Gesamtablauf über nginx 81 Prüfungen, interne Ollama erreichbar (Freigabeliste), Playwright Desktop + Mobil 28 bestanden, Sicherung/Wiederherstellung |
 
 ### Nach Umsetzung der Codeprüfung (dieser Zweig, ohne Docker-Stack)
 
@@ -189,3 +189,5 @@ Weitere Läufe stehen im Abschnitt „CI-Läufe“ unten; spätere reine Doku-Co
 | `9f75bfc` | [50117251590](https://github.com/MacNite/audio-story-extension/actions/runs/50117251590) | fehlgeschlagen – shellcheck SC2015 in `restore.sh`, Extra `tts` fehlte für das TTS-Image |
 | `ddcf01b` | [50137073466](https://github.com/MacNite/audio-story-extension/actions/runs/50137073466) | „Prüfen“ bestanden; „Bauen + Testen“: alle vier Images gebaut, Importprüfung scheiterte an numba im schreibgeschützten Container |
 | `7150106` | [50142996846](https://github.com/MacNite/audio-story-extension/actions/runs/50142996846) | **bestanden** – Prüfen, Bauen + Testen, Veröffentlichen (GHCR: `latest`, `sha-7150106`) |
+| `d7a45ee` | [50231787917](https://github.com/MacNite/audio-story-extension/actions/runs/50231787917) | fehlgeschlagen – interne Ollama im Test-Stack nicht in der Freigabeliste (neuer Zielschutz wirkte wie vorgesehen) |
+| `a098622` | [50256203289](https://github.com/MacNite/audio-story-extension/actions/runs/50256203289) | **bestanden** – Prüfen, Bauen + Testen (Text-KI eingeschlossen); Veröffentlichen übersprungen (kein Standardzweig) |
