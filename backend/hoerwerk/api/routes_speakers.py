@@ -362,9 +362,11 @@ def delete_role(role_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
 
 
 @router.post("/projects/{project_id}/roles/suggest")
-def suggest(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def suggest(project_id: str, _: AuthDep, db: DB, plan_id: str | None = None) -> dict[str, Any]:
+    from ..textai.plan import start_text_job
+
     get_project(db, project_id)
-    return job_to_dict(jobs.create_job(db, "suggest_roles", project_id))
+    return job_to_dict(start_text_job(db, project_id, "suggest_roles", {}, plan_id=plan_id))
 
 
 @router.post("/projects/{project_id}/speakers/confirm")

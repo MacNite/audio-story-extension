@@ -19,6 +19,7 @@ from ..events import STREAM
 from ..models import ACTIVE_JOB_STATES, Job
 from ..redis_client import get_async_redis
 from ..serializers import job_to_dict
+from ..textai.plan import is_text_job, start_text_job
 from .deps import DB, AuthDep
 
 router = APIRouter(prefix="/api", tags=["Aufträge"])
@@ -57,8 +58,12 @@ def control_job(job_id: str, body: ControlIn, _: AuthDep, db: DB) -> dict[str, A
     return job_to_dict(jobs.request_control(db, j, body.action))
 
 
+class RetryIn(BaseModel):
+    plan_id: str | None = None
+
+
 @router.post("/jobs/{job_id}/retry")
-def retry_job(job_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def retry_job(job_id: str, _: AuthDep, db: DB, body: RetryIn | None = None) -> dict[str, Any]:
     """Startet einen fehlgeschlagenen/abgebrochenen Auftrag erneut (Checkpoints bleiben erhalten)."""
     j = db.get(Job, job_id)
     if j is None:
@@ -97,6 +102,18 @@ def retry_job(job_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
             on_created=link,
         )
         return job_to_dict(new)
+    if is_text_job(j.kind) and j.project_id:
+        # Gleicher Weg wie der direkte Start: aktuelle Zuordnung, Freigabe- und Budgetprüfung
+        return job_to_dict(
+            start_text_job(
+                db,
+                j.project_id,
+                j.kind,
+                jobs.user_params(j),
+                dedupe=j.dedupe_key.split(":", 2)[2] or None,
+                plan_id=body.plan_id if body else None,
+            )
+        )
     new = jobs.create_job(
         db, j.kind, j.project_id, jobs.user_params(j), dedupe=j.dedupe_key.split(":", 2)[2] or None
     )

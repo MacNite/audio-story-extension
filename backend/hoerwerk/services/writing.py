@@ -3,7 +3,8 @@
 * Rollennamen aus dem Kontext mit belegenden Fundstellen
 * Serienbibel kapitelweise (Map) und zusammengeführt (Reduce) – passend zum Kontextfenster
 * Handlungsplan aus Bibel + Vorlage, danach Szenen mit fortgeschriebener Zusammenfassung
-Importierte Texte werden als Daten markiert (siehe DATA_GUARD).
+Importierte Texte werden als Daten markiert (siehe DATA_GUARD). Quellen erscheinen in Anfragen nur mit
+neutralen Bezügen (z. B. ``Q1-K2``, ``S3``) – die Zuordnung zu Dateien und Segmenten bleibt lokal.
 """
 
 from __future__ import annotations
@@ -12,11 +13,37 @@ import hashlib
 import json
 import re
 import unicodedata
-from typing import Any
+from collections.abc import Callable
+from typing import Any, Protocol, TypeVar
 
 from pydantic import BaseModel, Field
 
-from ..engines.llm_ollama import OllamaClient, estimate_tokens
+from ..engines.llm_ollama import estimate_tokens
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class TextClient(Protocol):
+    """Anbieterunabhängige Schnittstelle (``hoerwerk.textai.structured.TextClient``, Test-Clients).
+
+    Die Fachlogik kennt weder HTTP-Format noch Anbieter: Sie braucht nur das Kontextbudget und eine
+    strukturierte, validierte Antwort.
+    """
+
+    num_ctx: int
+
+    def chat_json(
+        self,
+        system: str,
+        user: str,
+        schema: type[T],
+        *,
+        validate: Callable[[T], list[str]] | None = None,
+        temperature: float | None = None,
+        seed: int | None = None,
+        max_retries: int | None = None,
+        output_reserve: int = 1500,
+    ) -> T: ...
 
 
 # ---------------------------------------------------------------------------
@@ -177,7 +204,7 @@ def split_for_context(text: str, budget_tokens: int) -> list[str]:
 # ---------------------------------------------------------------------------
 # Rollennamen
 # ---------------------------------------------------------------------------
-def suggest_roles(client: OllamaClient, speakers: list[dict[str, Any]]) -> RoleSuggestions:
+def suggest_roles(client: TextClient, speakers: list[dict[str, Any]]) -> RoleSuggestions:
     """speakers: [{label, name, samples: [{segment_id, text, context}]}]"""
     valid_labels = {s["label"] for s in speakers}
     texts = {seg["segment_id"]: seg["text"] for s in speakers for seg in s["samples"]}
@@ -244,7 +271,7 @@ def suggest_roles(client: OllamaClient, speakers: list[dict[str, Any]]) -> RoleS
 NOTES_RESERVE = 1800
 
 
-def chapter_notes(client: OllamaClient, title: str, text: str, ref: str) -> ChapterNotes:
+def chapter_notes(client: TextClient, title: str, text: str, ref: str) -> ChapterNotes:
     # Anweisungen + Schema (~700) + bisherige Notizen (bis ~950) + Antwortreserve
     budget = max(1000, client.num_ctx - NOTES_RESERVE - 1700)
     pieces = split_for_context(text, budget)
@@ -264,7 +291,7 @@ def chapter_notes(client: OllamaClient, title: str, text: str, ref: str) -> Chap
     return notes
 
 
-def reduce_bible(client: OllamaClient, notes: list[tuple[str, ChapterNotes]]) -> Bible:
+def reduce_bible(client: TextClient, notes: list[tuple[str, ChapterNotes]]) -> Bible:
     budget = max(1500, client.num_ctx - 2600 - 900)  # Antwortreserve + Anweisungen/Schema
     serialized = [f"[{ref}] {n.model_dump_json()}" for ref, n in notes]
     # Bei langen Werken stufenweise verdichten
@@ -315,7 +342,7 @@ def template_text(settings: dict[str, Any], role_names: list[str]) -> str:
 
 
 def make_outline(
-    client: OllamaClient, bible: dict[str, Any], settings: dict[str, Any], role_names: list[str]
+    client: TextClient, bible: dict[str, Any], settings: dict[str, Any], role_names: list[str]
 ) -> Outline:
     chapters = int(settings.get("chapters") or 2)
     minutes = float(settings.get("target_minutes") or 10)
@@ -353,7 +380,7 @@ def make_outline(
 
 
 def write_scene(
-    client: OllamaClient,
+    client: TextClient,
     *,
     bible: dict[str, Any],
     outline: dict[str, Any],

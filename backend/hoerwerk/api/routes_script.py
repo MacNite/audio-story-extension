@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Form, UploadFile
 from pydantic import BaseModel, Field
@@ -17,6 +17,7 @@ from ..serializers import job_to_dict
 from ..services import script as ss
 from ..services.production import latest_benchmarks
 from ..services.steps import bible_fingerprint
+from ..textai.plan import start_text_job
 from .deps import DB, AuthDep, get_project
 
 router = APIRouter(prefix="/api", tags=["Skript"])
@@ -38,11 +39,27 @@ def get_bible(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
         "edited": b.edited,
         "stale": bool(b.content) and b.input_fingerprint != current_fp,
         "updated_at": b.updated_at.isoformat(),
+        "provenance": b.provenance or {},
+        "candidate": b.candidate,
+        "refs": _refs(db, project_id),
     }
+
+
+def _refs(db: Any, project_id: str) -> dict[str, str]:
+    """Neutrale Quellenbezüge (Q1-K2) → lokale Anzeigenamen (nur für die Anzeige)."""
+    from ..models import Source
+    from ..textai.inputs import neutral_refs
+
+    names = {s.id: s.display_name for s in db.scalars(select(Source).where(Source.project_id == project_id))}
+    return {ref: names.get(sid, "") for sid, ref in neutral_refs(db, project_id).items()}
 
 
 class BibleIn(BaseModel):
     content: dict[str, Any]
+
+
+class CandidateIn(BaseModel):
+    action: Literal["accept", "discard"]
 
 
 @router.put("/projects/{project_id}/bible")
@@ -58,14 +75,36 @@ def put_bible(project_id: str, body: BibleIn, _: AuthDep, db: DB) -> dict[str, A
     b.content = body.content
     b.version = (b.version or 0) + 1
     b.edited = True
+    b.provenance = {**(b.provenance or {}), "manual": True}
     b.updated_at = utcnow()
     return {"ok": True, "version": b.version}
 
 
 @router.post("/projects/{project_id}/bible/generate")
-def generate_bible(project_id: str, _: AuthDep, db: DB, force: bool = False) -> dict[str, Any]:
+def generate_bible(
+    project_id: str, _: AuthDep, db: DB, force: bool = False, plan_id: str | None = None
+) -> dict[str, Any]:
     get_project(db, project_id)
-    return job_to_dict(jobs.create_job(db, "bible", project_id, {"force": force}))
+    params = {"force": True} if force else {}
+    return job_to_dict(start_text_job(db, project_id, "bible", params, plan_id=plan_id))
+
+
+@router.post("/projects/{project_id}/bible/candidate")
+def bible_candidate(project_id: str, body: CandidateIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    """Spätes Ergebnis nach Konflikt übernehmen oder verwerfen (der bearbeitete Stand blieb erhalten)."""
+    get_project(db, project_id)
+    b = db.scalar(select(SeriesBible).where(SeriesBible.project_id == project_id).with_for_update())
+    if b is None or not b.candidate:
+        raise UserFacingError("Kein offenes Ergebnis zur Prüfung.")
+    if body.action == "accept":
+        b.content = dict(b.candidate.get("content") or {})
+        b.provenance = dict(b.candidate.get("provenance") or {})
+        b.version = (b.version or 0) + 1
+        b.edited = False
+        b.input_fingerprint = bible_fingerprint(db, project_id)
+        b.updated_at = utcnow()
+    b.candidate = None
+    return {"ok": True, "version": b.version}
 
 
 # ---------------------------------------------------------------------------
@@ -231,10 +270,12 @@ def import_text(version_id: str, body: ImportIn, _: AuthDep, db: DB) -> dict[str
 
 
 @router.post("/script-versions/{version_id}/outline")
-def gen_outline(version_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def gen_outline(version_id: str, _: AuthDep, db: DB, plan_id: str | None = None) -> dict[str, Any]:
     v = ss.get_version(db, version_id)
     ss.ensure_editable(v)
-    return job_to_dict(jobs.create_job(db, "outline", v.project_id, {"version_id": v.id}, dedupe=v.id))
+    return job_to_dict(
+        start_text_job(db, v.project_id, "outline", {"version_id": v.id}, dedupe=v.id, plan_id=plan_id)
+    )
 
 
 class OutlineIn(BaseModel):
@@ -260,10 +301,12 @@ def put_outline(version_id: str, body: OutlineIn, _: AuthDep, db: DB) -> dict[st
 
 
 @router.post("/script-versions/{version_id}/scenes")
-def gen_scenes(version_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def gen_scenes(version_id: str, _: AuthDep, db: DB, plan_id: str | None = None) -> dict[str, Any]:
     v = ss.get_version(db, version_id)
     ss.ensure_editable(v)
-    return job_to_dict(jobs.create_job(db, "scenes", v.project_id, {"version_id": v.id}, dedupe=v.id))
+    return job_to_dict(
+        start_text_job(db, v.project_id, "scenes", {"version_id": v.id}, dedupe=v.id, plan_id=plan_id)
+    )
 
 
 class RewriteIn(BaseModel):
@@ -271,16 +314,19 @@ class RewriteIn(BaseModel):
 
 
 @router.post("/script-versions/{version_id}/scenes/{scene_id}/rewrite")
-def rewrite(version_id: str, scene_id: str, body: RewriteIn, _: AuthDep, db: DB) -> dict[str, Any]:
+def rewrite(
+    version_id: str, scene_id: str, body: RewriteIn, _: AuthDep, db: DB, plan_id: str | None = None
+) -> dict[str, Any]:
     v = ss.get_version(db, version_id)
     ss.ensure_editable(v)
     return job_to_dict(
-        jobs.create_job(
+        start_text_job(
             db,
-            "rewrite_scene",
             v.project_id,
+            "rewrite_scene",
             {"version_id": v.id, "scene_id": scene_id, "instruction": body.instruction},
             dedupe=f"{v.id}:{scene_id}",
+            plan_id=plan_id,
         )
     )
 
