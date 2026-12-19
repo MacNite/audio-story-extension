@@ -40,9 +40,10 @@ GitHub Actions (siehe „CI-Läufe“).
 | Prüfung | Ergebnis |
 | --- | --- |
 | Ruff (Prüfung + Format), Mypy (97 Dateien) | ohne Befund |
-| Pytest (Unit + Integration inkl. Gesamtablauf) | 286 bestanden (nach Zusammenführung mit dem Besetzungsabgleich, inkl. neuer Figuren über den externen Chat); neu `tests/unit/test_external_chat.py` (JSON-Erkennung, gemeinsame Fachregeln, gleiche Prompts) und `tests/integration/test_external_chat.py` (Bestätigung, Berechtigung, Ausgangswächter gegen Transkript/Dateiname, Plan → Kapitel → Szene → Bibel mit Korrektur, Teilergebnisse, manuelle Blöcke bleiben, freigegebene Fassung gesperrt) |
+| Pytest (Unit + Integration inkl. Gesamtablauf) | 287 bestanden (nach Zusammenführung mit dem Besetzungsabgleich, inkl. neuer Figuren über den externen Chat); neu `tests/unit/test_external_chat.py` (JSON-Erkennung, gemeinsame Fachregeln, gleiche Prompts) und `tests/integration/test_external_chat.py` (Bestätigung, Berechtigung, Ausgangswächter gegen Transkript/Dateiname, Plan → Kapitel → Szene → Bibel mit Korrektur, Teilergebnisse, manuelle Blöcke bleiben, freigegebene Fassung gesperrt) |
 | Frontend: ESLint, TypeScript, Vitest, Build | ohne Befund; 116 Tests, neu `externalChat.test.tsx` |
 | Oberfläche im Browser | Dialog manuell gegen `scripts/dev-local.sh` + `vite preview` durchgeklickt (Paket, Fehlerliste mit Korrektur-Prompt, Übernahme mit Teilergebnis); kein Playwright-Test für den Dialog |
+| Gleichzeitige Plananlage (Soundstudio) | CI-Lauf für `e20a894` scheiterte im API-Ablauf mit 500 bei `POST /sound/plan`: Skriptfreigabe startet die automatische Planung im Worker, die gleichzeitig `ensure_plan` aufruft → doppelte Plannummer. Behoben durch Sperre der Projektzeile mit erneuter Prüfung (`sound/plans.py`); Regressionstest `test_concurrent_plan_creation_yields_one_plan` scheitert ohne die Änderung mit genau diesem Fehler |
 
 ### Besetzungsabgleich (früherer Zweig, ohne Docker-Stack)
 

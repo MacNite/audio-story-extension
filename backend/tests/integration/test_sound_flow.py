@@ -494,3 +494,42 @@ def test_autopilot_online_rule() -> None:
     assert autopilot_online(s, False) is False, "nie ohne Freigabe"
     s.auto_search, s.automation = False, "automatic"
     assert autopilot_online(s, True) is True
+
+
+def test_concurrent_plan_creation_yields_one_plan(api: Any) -> None:
+    """Skriptfreigabe startet die automatische Planung im Worker, während die Oberfläche den Plan abruft:
+    Beide legen gleichzeitig an – ohne Sperre doppelte Plannummer (500) oder zwei Pläne je Fassung."""
+    import threading
+
+    from hoerwerk.models import Project, SoundPlan
+    from hoerwerk.sound import plans
+
+    pid = _project(api)
+    vid = _script(pid)
+    result: dict[str, Any] = {}
+
+    def second() -> None:
+        try:
+            with session_scope() as db2:
+                p2 = db2.get(Project, pid)
+                v2 = db2.get(ScriptVersion, vid)
+                assert p2 is not None and v2 is not None
+                result["id"] = plans.ensure_plan(db2, p2, v2).id
+        except Exception as exc:  # pragma: no cover – Fehler im Thread sichtbar machen
+            result["error"] = exc
+
+    with session_scope() as db1:
+        p1 = db1.get(Project, pid)
+        v1 = db1.get(ScriptVersion, vid)
+        assert p1 is not None and v1 is not None
+        first = plans.ensure_plan(db1, p1, v1).id  # noch nicht festgeschrieben, Sperre gehalten
+        t = threading.Thread(target=second)
+        t.start()
+        t.join(0.5)
+        assert t.is_alive(), "Zweiter Vorgang muss auf die Sperre warten"
+    t.join(10)
+    assert "error" not in result, result.get("error")
+    assert result["id"] == first
+    with session_scope() as db:
+        n = db.query(SoundPlan).filter_by(project_id=pid, script_version_id=vid).count()
+    assert n == 1
