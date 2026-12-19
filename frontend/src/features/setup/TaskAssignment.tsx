@@ -108,7 +108,12 @@ function TaskEditor({ t, ov, layout }: { t: GlobalTask; ov: Overview; layout: 'r
       id={id}
       aria-label={id ? undefined : `Modell für ${t.label}`}
       value={s.model}
-      placeholder={chosen?.default_model || (isDefault ? 'Standardmodell der Verbindung' : 'erben')}
+      // Wirksames (ggf. geerbtes) Modell zeigen, solange die gespeicherte Verbindung gewählt ist
+      placeholder={
+        (s.profile_id === base.profile_id && eff?.model) ||
+        chosen?.default_model ||
+        (isDefault ? 'Standardmodell der Verbindung' : 'erben')
+      }
       onChange={(e) => setS({ ...s, model: e.target.value })}
       data-testid="task-model"
     />

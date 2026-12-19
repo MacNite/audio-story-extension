@@ -32,6 +32,15 @@ als geprüft steht, gilt als nicht geprüft.
 
 ## Geprüft
 
+### Modellvererbung der Text-KI-Zuordnung (dieser Zweig, ohne Docker-Stack)
+
+Fehlerbild: Aufgabe „Vertonung planen“ nutzte `qwen3:4b` (Voreinstellung der Verbindung „Ollama (bisher)“),
+obwohl im Standard `qwen3.5:9b` eingetragen war – Aufgabenzeilen mit Verbindung, aber ohne Modell (z. B. nach
+der Vorlage „Nur lokal“) erbten das Modell nicht. Jetzt erbt eine Ebene ohne Modell das Modell der
+allgemeineren Ebene, solange diese dieselbe Verbindung meint; die Zuordnungstabelle zeigt das wirksame Modell
+als Platzhalter. Neuer Integrationstest `test_task_inherits_model_from_standard_for_same_connection`;
+Backend `pytest` (PostgreSQL 16 + Redis lokal) 286 bestanden, Ruff, Mypy, Frontend Lint/Typecheck/Vitest grün.
+
 ### Externer Chat (dieser Zweig, ohne Docker-Stack)
 
 Lokal mit PostgreSQL 16, Redis, espeak-ng und FFmpeg; Docker-Images, Test-Stack und Playwright laufen in
