@@ -18,6 +18,7 @@ from ..config import apply_thread_limits, get_settings
 from ..errors import UserFacingError
 from . import (
     routes_auth,
+    routes_casting,
     routes_jobs,
     routes_media,
     routes_production,
@@ -151,6 +152,7 @@ def create_app(*, run_startup: bool = True) -> FastAPI:
         routes_transcript,
         routes_speakers,
         routes_voices,
+        routes_casting,
         routes_script,
         routes_production,
         routes_sound,

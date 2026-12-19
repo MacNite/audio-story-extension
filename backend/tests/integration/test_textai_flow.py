@@ -272,6 +272,8 @@ def test_local_mode_sends_nothing_external(api: Any, wire: Wire, fake_ollama: st
     local, ext = profiles(api, fake_ollama)
     all_local(api, local)
     wire.clear()
+    # Der Testserver zählt über die ganze Sitzung: nur Zuwächse dieses Tests zählen
+    before = httpx.get(f"{fake_ollama}/_stats").json()["paths"]
     # Seitenaufrufe und Statusabfragen lösen keine Anfragen aus
     api.get("/api/textai")
     assert wire.requests == []
@@ -302,7 +304,8 @@ def test_local_mode_sends_nothing_external(api: Any, wire: Wire, fake_ollama: st
         body = r.content.decode()
         assert "Wiebke" not in body and "Hinnerk" not in body
     stats = httpx.get(f"{fake_ollama}/_stats").json()["paths"]
-    assert not any(p.startswith(("/v1", "/v1beta")) for p in stats)
+    grown = [p for p, n in stats.items() if n > before.get(p, 0)]
+    assert not any(p.startswith(("/v1", "/v1beta")) for p in grown)
     usage = api.get(f"/api/textai/usage?project_id={pid}")
     assert usage["summary"] and all(g["locality"] == "local" and g["cost"] is None for g in usage["summary"])
 

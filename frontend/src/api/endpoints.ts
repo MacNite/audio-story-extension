@@ -5,6 +5,8 @@ import type {
   Bible,
   BibleContent,
   BoundaryCheck,
+  CastingDesignResult,
+  CastingOverview,
   Clip,
   Consent,
   DiffEntry,
@@ -230,7 +232,19 @@ export const speakerApi = {
     api.post<Role>(`/api/projects/${enc(pid)}/roles`, body),
   patchRole: (
     id: string,
-    body: Partial<{ name: string; kind: 'character' | 'narrator'; description: string; speaker_ids: string[]; confirmed: boolean; color: string; voice_id: string | null }>,
+    body: Partial<{
+      name: string
+      kind: 'character' | 'narrator'
+      description: string
+      speaker_ids: string[]
+      confirmed: boolean
+      color: string
+      voice_id: string | null
+      /** Verknüpfung mit einer Bibel-Figur; leer löst sie. */
+      bible_name: string
+      voice_instruct: string
+      voice_sample: string
+    }>,
   ) => api.patch<Role>(`/api/roles/${enc(id)}`, body),
   deleteRole: (id: string) => api.delete<{ ok: boolean }>(`/api/roles/${enc(id)}`),
   suggestRoles: (pid: string, planId?: string | null) =>
@@ -239,6 +253,26 @@ export const speakerApi = {
 }
 
 // ------------------------------------------------------------------ Schritt 4
+/** Besetzungsabgleich: Personen der Geschichte ohne Rolle oder Stimme finden und besetzen. */
+export const castingApi = {
+  overview: (pid: string) => api.get<CastingOverview>(`/api/projects/${enc(pid)}/casting`),
+  rolesFromBible: (pid: string, names: string[], withBriefs = true) =>
+    api.post<CastingOverview & { created: Role[] }>(`/api/projects/${enc(pid)}/casting/roles`, {
+      names,
+      with_briefs: withBriefs,
+    }),
+  ignore: (pid: string, name: string, ignored: boolean) =>
+    api.post<CastingOverview>(`/api/projects/${enc(pid)}/casting/ignore`, { name, ignored }),
+  /** Regelbasierte Vorgaben antworten sofort; mit der Text-KI entsteht ein Auftrag (Freigabe über planId). */
+  briefs: (pid: string, body: { role_ids: string[]; method: 'rules' | 'ai'; overwrite?: boolean }, planId?: string) =>
+    api.post<Partial<CastingOverview> & { updated: number; job: Job | null }>(
+      `/api/projects/${enc(pid)}/casting/briefs${planId ? `?plan_id=${enc(planId)}` : ''}`,
+      body,
+    ),
+  designVoices: (pid: string, roleIds: string[], count = 2) =>
+    api.post<CastingDesignResult>(`/api/projects/${enc(pid)}/casting/voices`, { role_ids: roleIds, count }),
+}
+
 export const voiceApi = {
   list: (pid: string) => api.get<VoiceList>(`/api/projects/${enc(pid)}/voices`),
   create: (pid: string, body: { name: string; kind: 'design' | 'standard' | 'reference'; role_id?: string | null }) =>

@@ -43,6 +43,7 @@ JOB_STEP = {
     "transcribe": 2,
     "diarize": 3,
     "suggest_roles": 3,
+    "voice_briefs": 4,
     "voice_design": 4,
     "voice_test": 4,
     "bible": 5,
