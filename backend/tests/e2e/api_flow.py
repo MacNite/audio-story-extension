@@ -618,7 +618,9 @@ def run(api: Api) -> None:
     # ---- Schritt 6 (Hörspiel): Soundstudio -----------------------------------------------------
     radio_play(api, pid)
 
-    # Löschen inkl. abgeleiteter Dateien
+    # Löschen inkl. abgeleiteter Dateien – erst, wenn kein Auftrag mehr rechnet (die Skriptfreigabe im
+    # Soundstudio-Teil startet die automatische Vertonungsplanung; Löschen währenddessen ergäbe 409)
+    api.wait_all(pid)
     api.req("DELETE", f"/api/projects/{pid}")
     r = api.c.get(f"/api/projects/{pid}")
     ok("Projekt gelöscht", r.status_code == 404)
