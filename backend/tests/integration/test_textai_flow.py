@@ -1177,3 +1177,29 @@ def test_external_ai_needs_account_permission(api: Any, wire: Wire, app: Any, fa
     api.patch(f"/api/users/{u['id']}", {"allow_external_ai": True})
     r = uc.post(f"/api/projects/{pid}/bible/generate", headers=uh)
     assert r.status_code == 200, r.text
+
+
+def test_task_inherits_model_from_standard_for_same_connection(
+    api: Any, wire: Wire, fake_ollama: str
+) -> None:
+    """Vorlage „Nur lokal“ setzt je Aufgabe nur die Verbindung – das Modell des Standards muss gelten,
+    nicht das Voreinstellungsmodell der Verbindung (Fehlerbild: qwen3:4b trotz qwen3.5:9b)."""
+    local, _ = profiles(api, fake_ollama)
+    other = api.post(
+        "/api/textai/profiles",
+        {"name": "Lokal zwei", "kind": "ollama", "base_url": fake_ollama, "default_model": "klein:1b"},
+    )
+    all_local(api, local)
+    api.put("/api/textai/tasks/_default", {"profile_id": local["id"], "model": "qwen3.5:9b"})
+    tasks = {t["task"]: t for t in api.get("/api/textai")["tasks"]}
+    eff = tasks["sound_design"]["effective"]
+    assert eff["model"] == "qwen3.5:9b" and eff["model_origin"] == "standard"
+    # Projektebene ohne Modell erbt ebenfalls
+    pid = seed_project(api)
+    api.put(f"/api/projects/{pid}/textai/tasks/sound_design", {"profile_id": local["id"]})
+    with session_scope() as db:
+        assert store.effective(db, pid, "sound_design").model == "qwen3.5:9b"
+        # Eine andere Verbindung übernimmt nie das Modell einer fremden Verbindung
+        store.upsert_task_setting(db, pid, "sound_design", {"profile_id": other["id"], "model": None})
+        e = store.effective(db, pid, "sound_design")
+        assert e.model == "klein:1b" and e.model_origin == "verbindung"

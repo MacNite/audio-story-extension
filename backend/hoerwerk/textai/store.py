@@ -315,13 +315,25 @@ def effective(db: Session, project_id: str | None, task: str) -> Effective:
     rows = _rows(db, project_id, task)
     eff = Effective(task=task)
     model_cand: tuple[str, str] | None = None
-    for origin, row in rows:
+    for i, (origin, row) in enumerate(rows):
         if row is None:
             continue
         if model_cand is None and row.model:
             model_cand = (row.model, origin)
         if row.profile_id and eff.profile_id is None:
             eff.profile_id, eff.origin = row.profile_id, origin
+            if model_cand is None:
+                # Modell auch aus allgemeineren Ebenen erben, solange diese dieselbe Verbindung meinen
+                # (z. B. Aufgabe → Ollama ohne Modell, Standard → Ollama + qwen3.5:9b). Das Modell einer
+                # anderen Verbindung passt nicht und wird nie übernommen.
+                for later_origin, later in rows[i + 1 :]:
+                    if later is None:
+                        continue
+                    if later.profile_id not in (None, row.profile_id):
+                        break
+                    if later.model:
+                        model_cand = (later.model, later_origin)
+                        break
             break
     fb_set = False
     for _origin, row in rows:
