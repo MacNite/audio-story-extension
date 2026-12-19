@@ -98,6 +98,9 @@ EXAMPLES: dict[str, Any] = {
                 "scenes": [{"id": "k1s1", "summary": "…", "roles": ["Erzähler"], "target_words": 250}],
             }
         ],
+        "new_characters": [
+            {"name": "Neue Figur (nur falls nötig)", "description": "Alter, Art, Sprechweise"}
+        ],
     },
     "scene": {
         "blocks": [
@@ -470,6 +473,7 @@ def _apply(
         problems = writing.outline_problems(parsed, dict(version.settings or {}), role_names)
         if problems:
             raise ReplyProblems(problems)
+        writing.finalize_outline(parsed, role_names)
         bver = db.scalar(select(SeriesBible.version).where(SeriesBible.project_id == project_id))
         res = ss.apply_outline(
             db, version, parsed.model_dump(), bver, provenance={**PROVENANCE, "at": _now()}

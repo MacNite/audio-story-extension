@@ -28,6 +28,7 @@ export const qk = {
   speakers: (pid: string) => ['p', pid, 'speakers'] as const,
   speakerSegments: (pid: string, speakerId: string) => ['p', pid, 'speaker-segments', speakerId] as const,
   voices: (pid: string) => ['p', pid, 'voices'] as const,
+  casting: (pid: string) => ['p', pid, 'casting'] as const,
   bible: (pid: string) => ['p', pid, 'bible'] as const,
   scriptList: (pid: string) => ['p', pid, 'script'] as const,
   scriptVersion: (pid: string, vid: string) => ['p', pid, 'script-version', vid] as const,

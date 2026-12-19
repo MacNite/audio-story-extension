@@ -314,11 +314,18 @@ function VersionRow({
 }
 
 // ---------------------------------------------------------------------------- Stimmarten
-function DesignPanel({ projectId, voice, roleName }: { projectId: string; voice: Voice; roleName: string }) {
+export interface RoleBrief {
+  instruct: string
+  sample: string
+}
+
+function DesignPanel({ projectId, voice, roleName, brief }: { projectId: string; voice: Voice; roleName: string; brief?: RoleBrief }) {
   const qc = useQueryClient()
   const toast = useToast()
-  const [instruct, setInstruct] = useState(voice.candidates[0]?.instruct ?? '')
-  const [text, setText] = useState(voice.candidates[0]?.text ?? `Ich bin ${roleName}. ${DEFAULT_TEST_SENTENCE}`)
+  // Startwerte: zuletzt entworfene Variante, sonst die Stimmvorgabe der Rolle (Besetzungsabgleich)
+  const [instruct, setInstruct] = useState(voice.candidates[0]?.instruct ?? (brief?.instruct || ''))
+  const [text, setText] = useState(voice.candidates[0]?.text ?? (brief?.sample || `Ich bin ${roleName}. ${DEFAULT_TEST_SENTENCE}`))
+  const briefDiffers = !!brief?.instruct && (brief.instruct !== instruct || (!!brief.sample && brief.sample !== text))
   const [count, setCount] = useState(3)
   const job = useJobsOfKind(projectId, 'voice_design', (j) => j.params.voice_id === voice.id)
   const design = useMutation({
@@ -336,6 +343,21 @@ function DesignPanel({ projectId, voice, roleName }: { projectId: string; voice:
   const valid = instruct.trim().length >= 5 && text.trim().length >= 5
   return (
     <div className="space-y-3">
+      {briefDiffers && brief ? (
+        <p className="flex flex-wrap items-center gap-2 text-xs text-muted" data-testid="brief-differs">
+          Die Stimmvorgabe der Rolle weicht von diesen Feldern ab.
+          <Button
+            size="sm"
+            variant="subtle"
+            onClick={() => {
+              setInstruct(brief.instruct)
+              if (brief.sample) setText(brief.sample)
+            }}
+          >
+            Vorgabe übernehmen
+          </Button>
+        </p>
+      ) : null}
       <Field label="Stimme beschreiben" help="Z. B. „Junge Frau, Anfang zwanzig, warm, neugierig, leicht nordisch gefärbt, ruhiges Tempo“. Mindestens 5 Zeichen.">
         {({ id, describedBy }) => (
           <Textarea id={id} aria-describedby={describedBy} value={instruct} onChange={(e) => setInstruct(e.target.value)} rows={2} data-testid="design-instruct" />
@@ -495,6 +517,7 @@ export function VoiceEditor({
   engines,
   piperVoices,
   roleName,
+  brief,
   roleClips,
   consentSlot,
 }: {
@@ -503,6 +526,8 @@ export function VoiceEditor({
   engines: TtsEngine[]
   piperVoices: { id: string; label: string }[]
   roleName: string
+  /** Stimmvorgabe der Rolle als Startwert für das Stimmdesign. */
+  brief?: RoleBrief
   roleClips: { clip: Clip; speaker: Speaker }[]
   consentSlot?: ReactNode
 }) {
@@ -515,7 +540,7 @@ export function VoiceEditor({
   return (
     <div className="space-y-5">
       {consentSlot}
-      {voice.kind === 'design' ? <DesignPanel projectId={projectId} voice={voice} roleName={roleName} /> : null}
+      {voice.kind === 'design' ? <DesignPanel projectId={projectId} voice={voice} roleName={roleName} brief={brief} /> : null}
       {voice.kind === 'standard' ? <StandardPanel projectId={projectId} voice={voice} piperVoices={piperVoices} /> : null}
       {voice.kind === 'reference' ? (
         <ReferencePanel projectId={projectId} voice={voice} clips={roleClips} consentActive={voice.consent_active && !voice.locked} />

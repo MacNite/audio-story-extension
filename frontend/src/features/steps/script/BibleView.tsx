@@ -1,7 +1,7 @@
-import { useQueryClient } from '@tanstack/react-query'
-import { BookOpen, MessagesSquare, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
-import { useState } from 'react'
-import { scriptApi } from '../../../api/endpoints'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { BookOpen, MessagesSquare, Pencil, Plus, RefreshCw, Trash2, UserPlus } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { castingApi, scriptApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
 import type { Bible, BibleContent, Job } from '../../../api/types'
 import { InlineJob } from '../../../components/jobs/JobCard'
@@ -16,6 +16,8 @@ import { Input, Textarea } from '../../../components/ui/Field'
 import { isActive } from '../../../hooks/useJobs'
 import { useSave } from '../../../hooks/useSave'
 import { formatDateTime } from '../../../lib/format'
+import { STATUS_TONE } from '../voices/castingLogic'
+import { useCastingHint } from '../voices/useCastingHint'
 import { ExternalChatDialog } from './ExternalChatDialog'
 
 const EMPTY: BibleContent = {
@@ -170,6 +172,21 @@ export function BibleView({ projectId, bible, job }: { projectId: string; bible:
   const running = isActive(job)
   const c = bible?.content
   const start = () => (bible?.edited ? setForceAsk(true) : void generate(false))
+  // Rückkopplung zur Besetzung: welche Figur hat schon eine Rolle und eine Stimme?
+  const qc = useQueryClient()
+  const casting = useCastingHint(projectId)
+  const byFigure = useMemo(
+    () => new Map((casting.overview?.persons ?? []).filter((p) => p.bible_name).map((p) => [p.bible_name as string, p])),
+    [casting.overview],
+  )
+  const missing = (c?.characters ?? []).filter((ch) => {
+    const p = byFigure.get(ch.name)
+    return p && !p.role_id && !p.ignored
+  })
+  const adopt = useMutation({
+    mutationFn: (names: string[]) => castingApi.rolesFromBible(projectId, names),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['p', projectId] }),
+  })
 
   return (
     <section className="space-y-4" aria-labelledby="bible-title" data-testid="bible-view">
@@ -244,14 +261,52 @@ export function BibleView({ projectId, bible, job }: { projectId: string; bible:
           </div>
           {c.characters.length ? (
             <div>
-              <h3 className="hw-eyebrow mb-2">Figuren</h3>
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                <h3 className="hw-eyebrow flex-1">Figuren</h3>
+                {missing.length > 1 ? (
+                  <Button
+                    size="sm"
+                    icon={<UserPlus className="size-3.5" aria-hidden />}
+                    loading={adopt.isPending && (adopt.variables?.length ?? 0) > 1}
+                    disabled={adopt.isPending}
+                    onClick={() => adopt.mutate(missing.map((ch) => ch.name))}
+                    data-testid="bible-adopt-all"
+                  >
+                    Alle ohne Rolle übernehmen ({missing.length})
+                  </Button>
+                ) : null}
+              </div>
+              {adopt.error ? <ErrorBox error={adopt.error} compact className="mb-2" /> : null}
               <ul className="grid gap-2 md:grid-cols-2">
-                {c.characters.map((ch, i) => (
-                  <li key={i} className="rounded-xl border border-line bg-surface-1 p-3 text-sm">
-                    <p className="font-semibold">{ch.name}</p>
-                    <p className="text-muted">{ch.description}</p>
-                  </li>
-                ))}
+                {c.characters.map((ch, i) => {
+                  const p = byFigure.get(ch.name)
+                  return (
+                    <li key={i} className="space-y-1.5 rounded-xl border border-line bg-surface-1 p-3 text-sm" data-testid="bible-character" data-name={ch.name}>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="flex-1 font-semibold">{ch.name}</p>
+                        {p && casting.overview ? (
+                          <Badge tone={p.ignored ? 'neutral' : STATUS_TONE[p.status]}>
+                            {p.ignored ? 'ausgeblendet' : p.role_id && p.name !== ch.name ? `${casting.overview.status_labels[p.status]} (${p.name})` : casting.overview.status_labels[p.status]}
+                          </Badge>
+                        ) : null}
+                      </div>
+                      <p className="text-muted">{ch.description}</p>
+                      {p && !p.role_id && !p.ignored ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={<UserPlus className="size-3.5" aria-hidden />}
+                          loading={adopt.isPending && adopt.variables?.length === 1 && adopt.variables[0] === ch.name}
+                          disabled={adopt.isPending}
+                          onClick={() => adopt.mutate([ch.name])}
+                          aria-label={`${ch.name} als Rolle übernehmen`}
+                        >
+                          Als Rolle übernehmen
+                        </Button>
+                      ) : null}
+                    </li>
+                  )
+                })}
               </ul>
             </div>
           ) : null}

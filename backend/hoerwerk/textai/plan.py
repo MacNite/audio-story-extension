@@ -55,6 +55,11 @@ PLAN_TTL = timedelta(hours=2)
 # Quellenstand und Cache-Schlüssel (eine Berechnung für Lesen, Schreiben und Anzeige)
 # ---------------------------------------------------------------------------
 def task_source_fp(db: Session, project_id: str, task: str) -> str:
+    if task == "voice_briefs":
+        from ..services.casting import brief_fingerprint
+
+        # Freigaben binden an die Freigabefassung der Bibel und die übertragbaren Rollenangaben
+        return brief_fingerprint(db, project_id)
     if task == "sound_design":
         # Freigaben binden an den Skriptstand (Texte, Regie, Rollen) aller Fassungen des Projekts
         rows = db.execute(
@@ -192,6 +197,34 @@ def _estimate(
         out["rules"].append(
             "Eine Anfrage mit kurzen Textproben je Sprecher; Sprecher und Proben nur mit neutralen "
             "Kennungen (P1, S1 …)."
+        )
+    elif task == "voice_briefs":
+        from ..services import casting
+
+        bi_ = casting.brief_input(db, project_id, list(params.get("role_ids") or []), external=external)
+        batches = bi_.batches()
+        first_batch = batches[0]
+        cap = capture(
+            lambda c: writing.voice_briefs(c, first_batch, tone=bi_.tone, setting=bi_.setting), num_ctx
+        )
+        out["requests"] = len(batches)
+        if cap:
+            # erste Anfrage gemessen, weitere Stapel anteilig nach Anzahl der Rollen
+            first_tokens = estimate_tokens(cap[0] + cap[1]) + 900
+            out["input_tokens"] = sum(
+                int(first_tokens * max(0.3, len(b) / len(first_batch))) for b in batches
+            )
+            out["output_tokens"] = sum(300 + 220 * len(b) for b in batches)
+            out["preview"] = preview_text(cap[0], cap[1])
+        out["rules"].append(
+            f"Je bis zu {casting.BRIEF_BATCH} Rollen eine Anfrage: Rollenname, Art (Erzähler/Figur), "
+            "Beschreibung"
+            + (
+                " aus der Freigabefassung der Serienbibel bzw. aus von dir angelegten Rollen"
+                if external
+                else ""
+            )
+            + ", Ton und Schauplatz. Keine Transkripte, keine Hörproben, keine Stimmdaten."
         )
     elif task in ("chapter_notes", "series_bible"):
         bi = bible_input(db, project_id)

@@ -932,7 +932,9 @@ def put_policy(project_id: str, body: PolicyIn, auth: AuthDep, db: DB) -> dict[s
 
 
 class PlanIn(BaseModel):
-    job_kind: Literal["suggest_roles", "bible", "outline", "scenes", "rewrite_scene", "sound_design"]
+    job_kind: Literal[
+        "suggest_roles", "voice_briefs", "bible", "outline", "scenes", "rewrite_scene", "sound_design"
+    ]
     params: dict[str, Any] = Field(default_factory=dict)
 
 

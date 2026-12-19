@@ -302,6 +302,14 @@ class Role(Base):
     confirmed: Mapped[bool] = mapped_column(Boolean, default=True)
     confidence: Mapped[float | None] = mapped_column(Float)
     evidence: Mapped[list[Any]] = mapped_column(JSONType, default=list)
+    # Herkunft: speaker (Rollenvorschlag) | manual | import (Manuskript) | bible | outline | "" (Altbestand)
+    origin: Mapped[str] = mapped_column(String(20), default="", server_default="")
+    # Ausdrückliche Verknüpfung mit einer Figur der Serienbibel (Name wie in der Bibel)
+    bible_name: Mapped[str | None] = mapped_column(String(120))
+    # Textvorgabe für das Stimmdesign: Beschreibung und Probesatz; Herkunft rules | ai | manual
+    voice_instruct: Mapped[str] = mapped_column(Text, default="", server_default="")
+    voice_sample: Mapped[str] = mapped_column(Text, default="", server_default="")
+    voice_brief_origin: Mapped[str] = mapped_column(String(20), default="", server_default="")
     created_at: Mapped[datetime] = _ts()
 
 

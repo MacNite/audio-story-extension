@@ -294,7 +294,7 @@ def apply_outline(
     outline_d: dict[str, Any],
     bible_version: int | None,
     provenance: dict[str, Any] | None = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Übernimmt einen geprüften Handlungsplan (Modell oder externer Chat) samt Kapiteln."""
     vid = v.id
     existing = chapters(db, vid)
@@ -337,7 +337,18 @@ def apply_outline(
     v.bible_version = bible_version
     v.title = str(outline_d.get("title") or v.title)[:200]
     v.updated_at = utcnow()
-    return {"chapters": len(chapter_ids), "kept_chapters": offset, "renamed_scene_ids": renamed}
+    # Rückkopplung zur Besetzung: neue Figuren werden Rollen (ohne Stimme → Besetzungsabgleich)
+    from . import casting
+
+    new_roles = casting.ensure_outline_roles(db, v.project_id, outline_d.get("new_characters") or [])
+    casting.apply_rule_briefs(db, v.project_id, [r.id for r in new_roles], overwrite=False, only_empty=True)
+    return {
+        "chapters": len(chapter_ids),
+        "kept_chapters": offset,
+        "renamed_scene_ids": renamed,
+        # nur IDs, keine Namen im Auftragsergebnis
+        "new_role_ids": [r.id for r in new_roles],
+    }
 
 
 def new_scene_block(
@@ -499,7 +510,14 @@ def ensure_narrator(db: Session, project_id: str) -> Role:
     if r:
         return r
     count = len(db.scalars(select(Role.id).where(Role.project_id == project_id)).all())
-    r = Role(project_id=project_id, name="Erzähler", kind="narrator", color=color_for(count), confirmed=True)
+    r = Role(
+        project_id=project_id,
+        name="Erzähler",
+        kind="narrator",
+        color=color_for(count),
+        confirmed=True,
+        origin="manual",
+    )
     db.add(r)
     db.flush()
     return r
@@ -567,6 +585,7 @@ def import_manuscript(db: Session, v: ScriptVersion, text: str) -> dict[str, int
                     kind="character",
                     color=color_for(len(roles)),
                     confirmed=True,
+                    origin="import",
                 )
                 db.add(role)
                 db.flush()

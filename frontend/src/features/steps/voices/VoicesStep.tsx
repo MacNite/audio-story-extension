@@ -20,6 +20,8 @@ import { StepHeader } from '../../project/StepHeader'
 import type { StepProps } from '../../project/stepProps'
 import { stepPath } from '../../project/steps'
 import { ToolPortal } from '../../project/ToolSlot'
+import { CastingPanel } from './CastingPanel'
+import { roleAnchor } from './castingLogic'
 import { ConsentPanel } from './ConsentPanel'
 import { VoiceEditor } from './VoiceEditor'
 import { DELETE_LIMITS, describeDeletion, REFERENCE_DELETE_SCOPE } from './voiceLogic'
@@ -217,7 +219,8 @@ function RoleVoiceCard({
 
   return (
     <article
-      className={cn('hw-card overflow-hidden', voice?.locked && 'border-danger/50')}
+      id={roleAnchor(role.id)}
+      className={cn('hw-card scroll-mt-20 overflow-hidden', voice?.locked && 'border-danger/50')}
       style={{ borderLeftColor: role.color, borderLeftWidth: 4 }}
       data-testid="role-voice-card"
       data-role-name={role.name}
@@ -282,6 +285,7 @@ function RoleVoiceCard({
             engines={engines}
             piperVoices={piperVoices}
             roleName={role.name}
+            brief={{ instruct: role.voice_instruct, sample: role.voice_sample }}
             roleClips={roleClips}
             consentSlot={
               voice.kind === 'reference' ? (
@@ -388,6 +392,7 @@ export default function VoicesStep({ projectId, project, step }: StepProps) {
           Alle Stimmen werden mit der deterministischen Test-Engine erzeugt – das sind Testtöne, keine echte Sprache.
         </Notice>
       ) : null}
+      <CastingPanel projectId={projectId} />
       {blockReason && roles.length ? (
         <p className="text-sm text-muted" data-testid="block-reason">
           {blockReason}
@@ -399,7 +404,8 @@ export default function VoicesStep({ projectId, project, step }: StepProps) {
       {voicesQ.error ? <ErrorBox error={voicesQ.error} onRetry={() => void voicesQ.refetch()} /> : null}
       {overview.data && !roles.length ? (
         <EmptyState title="Noch keine Rollen" action={<Button onClick={() => navigate(stepPath(projectId, 3))}>Zu Sprecher & Hörproben</Button>}>
-          Stimmen werden Rollen zugewiesen. Lege die Rollen in Schritt 3 an.
+          Stimmen werden Rollen zugewiesen. Lege die Rollen in Schritt 3 an oder übernimm Figuren der Serienbibel oben im
+          Besetzungsabgleich.
         </EmptyState>
       ) : null}
       {voicesQ.data && overview.data ? (

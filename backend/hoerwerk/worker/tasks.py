@@ -46,12 +46,12 @@ from ..models import (
     new_id,
     utcnow,
 )
+from ..services import casting, writing
 from ..services import production as prod
 from ..services import script as script_svc
 from ..services import speakers as spk
 from ..services import transcript as tr
 from ..services import voices as voice_svc
-from ..services import writing
 from ..services.purpose import require_source, source_allows
 from ..sound import credits as sound_credits
 from ..sound import plans as sound_plans
@@ -443,6 +443,7 @@ def suggest_roles(ctx: JobContext) -> dict[str, Any]:
                     confidence=sug.confidence,
                     evidence=ev,
                     description=sug.reason,
+                    origin="speaker",
                 )
                 db.add(role)
                 roles[name.lower()] = role
@@ -454,6 +455,38 @@ def suggest_roles(ctx: JobContext) -> dict[str, Any]:
                     role.evidence = [*(role.evidence or []), *ev][:8]
         events.project_event(project_id, "roles")
     return {"suggestions": len(result.roles), "created": created, "textai": [run.summary()]}
+
+
+@handler("voice_briefs")
+def voice_briefs(ctx: JobContext) -> dict[str, Any]:
+    """Textvorgaben für das Stimmdesign (Beschreibung + Probesatz) je Rolle über die Text-KI."""
+    project_id = ctx.project_id
+    assert project_id
+    run = _task_run(ctx, "voice_briefs")
+    role_ids = [str(x) for x in ctx.params.get("role_ids") or []]
+    overwrite = bool(ctx.params.get("overwrite"))
+    with session_scope() as db:
+        bi = casting.brief_input(db, project_id, role_ids, external=run.sel.get("locality") == "external")
+    batches = bi.batches()
+    results: dict[str, Any] = {}
+    for i, batch in enumerate(batches):
+        ctx.check()
+        ctx.progress(
+            step=f"Stimmen beschreiben ({_target_label(run)})", done=i, total=len(batches), force=True
+        )
+        res = run.call(functools.partial(_briefs_unit, batch, bi.tone, bi.setting))
+        results.update({b.ref: b for b in res.briefs})
+    ctx.check()
+    with session_scope() as db:
+        n = casting.store_ai_briefs(db, project_id, bi.items, results, overwrite=overwrite)
+        events.project_event(project_id, "roles")
+    return {"roles": len(bi.items), "updated": n, "textai": [run.summary()]}
+
+
+def _briefs_unit(
+    batch: list[dict[str, Any]], tone: str, setting: str, c: writing.TextClient
+) -> writing.VoiceBriefs:
+    return writing.voice_briefs(c, batch, tone=tone, setting=setting)
 
 
 # ---------------------------------------------------------------------------
@@ -670,6 +703,8 @@ def outline(ctx: JobContext) -> dict[str, Any]:
         v = _late_write_guard(db, vid, bver)
         res = script_svc.apply_outline(db, v, o.model_dump(), bver)
         events.project_event(v.project_id, "script")
+        if res["new_role_ids"]:
+            events.project_event(v.project_id, "roles")
     return {**res, "textai": [run.summary()]}
 
 

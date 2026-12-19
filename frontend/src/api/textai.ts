@@ -14,17 +14,26 @@ export type Locality = 'local' | 'external'
 export type TextAIMode = 'local' | 'hybrid' | 'external'
 export type TaskId =
   | 'suggest_roles'
+  | 'voice_briefs'
   | 'chapter_notes'
   | 'series_bible'
   | 'outline'
   | 'scenes'
   | 'rewrite_scene'
   | 'sound_design'
-export type AiJobKind = 'suggest_roles' | 'bible' | 'outline' | 'scenes' | 'rewrite_scene' | 'sound_design'
+export type AiJobKind =
+  | 'suggest_roles'
+  | 'voice_briefs'
+  | 'bible'
+  | 'outline'
+  | 'scenes'
+  | 'rewrite_scene'
+  | 'sound_design'
 export type DataScope = 'local_only' | 'summaries' | 'excerpts'
 
 export const TASK_ORDER: TaskId[] = [
   'suggest_roles',
+  'voice_briefs',
   'chapter_notes',
   'series_bible',
   'outline',
@@ -34,6 +43,7 @@ export const TASK_ORDER: TaskId[] = [
 ]
 export const JOB_TASKS: Record<AiJobKind, TaskId[]> = {
   suggest_roles: ['suggest_roles'],
+  voice_briefs: ['voice_briefs'],
   bible: ['chapter_notes', 'series_bible'],
   outline: ['outline'],
   scenes: ['scenes'],

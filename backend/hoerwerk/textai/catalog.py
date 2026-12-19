@@ -27,6 +27,15 @@ TASKS: dict[str, TaskDef] = {
             "Kurze Textproben je Sprecher (mit Kontext davor) aus freigegebenen Transkripten.",
         ),
         TaskDef(
+            "voice_briefs",
+            "Stimmen beschreiben",
+            "voice_briefs",
+            1,
+            ("zusammenfassungen", "schreibvorgaben"),
+            "Figurennamen mit Beschreibung aus der Freigabefassung der Serienbibel bzw. aus deinen "
+            "Rollenangaben, Ton und Schauplatz – keine Transkripte, keine Audiodateien, keine Stimmen.",
+        ),
+        TaskDef(
             "chapter_notes",
             "Kapitel analysieren",
             "bible",
@@ -82,6 +91,7 @@ DEFAULT_TASK = "_default"
 
 JOB_TASKS: dict[str, list[str]] = {
     "suggest_roles": ["suggest_roles"],
+    "voice_briefs": ["voice_briefs"],
     "bible": ["chapter_notes", "series_bible"],
     "outline": ["outline"],
     "scenes": ["scenes"],
@@ -116,7 +126,7 @@ TEMPLATES = {
     "external": "Text-KI extern",
 }
 # Vorlage „Lokal analysieren, extern schreiben“
-HYBRID_LOCAL_TASKS = ("suggest_roles", "chapter_notes", "series_bible", "sound_design")
+HYBRID_LOCAL_TASKS = ("suggest_roles", "voice_briefs", "chapter_notes", "series_bible", "sound_design")
 HYBRID_EXTERNAL_TASKS = ("outline", "scenes", "rewrite_scene")
 
 # Prompt- und Schemaversion für Cache-Schlüssel (bei inhaltlichen Prompt-Änderungen erhöhen)

@@ -32,7 +32,10 @@ Produktion. Übertragen werden dabei nur Geräuschsuchbegriffe. Siehe [docs/soun
    Stimmabgleich, Zusammenführen/Aufteilen, Rollennamen mit Belegstellen (Text-KI), ausgewählte Hörproben.
 4. **Stimmstudio** – Stimmen aus Hörproben (nur mit Einwilligung, Widerruf jederzeit), neue Stimmen aus
    einer Beschreibung (Qwen3-TTS VoiceDesign) oder leichte Standardstimmen (Piper); Testsätze, Versionen,
-   Vergleich. Die verwendete Engine ist immer sichtbar; es wird nie still ersetzt.
+   Vergleich. Die verwendete Engine ist immer sichtbar; es wird nie still ersetzt. Der
+   **Besetzungsabgleich** findet Figuren aus Serienbibel und Handlungsplan ohne Rolle oder Stimme, erzeugt
+   aus ihren Beschreibungen Stimmvorgaben und entwirft daraus Stimmvarianten
+   ([docs/besetzung.md](docs/besetzung.md)).
 5. **Skript** – Serienbibel, Handlungsplan und Szenen mit der Text-KI (lokal mit Ollama oder je Aufgabe
    über einen externen Anbieter; JSON-Schemata, Validierung) oder per manuellem Skriptimport,
    blockweiser Editor mit Rollen, Regie, Pausen, Musik und Geräuschen, Versionen, Vergleich,

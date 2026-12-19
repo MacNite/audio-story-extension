@@ -1,8 +1,9 @@
 # Stand und offene Punkte
 
 Stand: 19.12.2026 · Zweig `claude/quirky-thompson-mmqlax` · Version 0.1.0 · „Externer Chat“: Schreibaufgaben
-ohne API über ein Markdown-Paket und geprüften JSON-Import ([text-ki.md](text-ki.md#ohne-api-externer-chat-kopieren-und-einfügen)); davor optionales Hörspiel-Soundstudio mit
-Freesound und Openverse ([soundstudio.md](soundstudio.md)), Download aller Hörproben, einstellbare
+ohne API über ein Markdown-Paket und geprüften JSON-Import ([text-ki.md](text-ki.md#ohne-api-externer-chat-kopieren-und-einfügen)); davor Besetzungsabgleich mit
+Stimmvorgaben und Rückkopplung aus Serienbibel und Handlungsplan ([besetzung.md](besetzung.md)); davor
+optionales Hörspiel-Soundstudio mit Freesound und Openverse ([soundstudio.md](soundstudio.md)), Download aller Hörproben, einstellbare
 Höchstzahl erkannter Sprecher; davor Benutzerverwaltung mit privaten
 und geteilten Projekten ([benutzer.md](benutzer.md)); davor Text-KI lokal, hybrid oder extern ([text-ki.md](text-ki.md)); davor Umsetzung der [Codeprüfung Dezember 2026](audit-2026-12.md)
 
@@ -16,8 +17,8 @@ als geprüft steht, gilt als nicht geprüft.
 | Schritt 1 – Quellen | Fortsetzbare Uploads in Teilen (bis 20 GiB), Formatprüfung per ffprobe, Abweisung von DRM-Codecs, Duplikaterkennung, Kapitel aus M4B, Wellenform, Reihenfolge, Verwendung (Text/Stimme/beides), Rechtebestätigung je Datei (serverseitig erzwungen) |
 | Schritt 2 – Transkript | faster-whisper (small, INT8), Wortzeiten, unsichere Stellen, Bearbeiten mit Autospeichern, Teilen/Zusammenfügen, Rückgängig, Suche über alle Transkripte, Nahtstellenprüfung, Export TXT/SRT/JSON, Freigabe |
 | Schritt 3 – Sprecher | sherpa-onnx (Segmentierung + Sprecher-Embeddings), Höchstzahl erkannter Sprecher je Quelle (Standard 10, je Projekt 1–50; kleinere Stimmgruppen werden der ähnlichsten Stimme zugeordnet, nichts wird verworfen; Migration `0005`), Hörproben mit Eignungsbewertung, Zusammenführen über Bücher (nur nach Bestätigung), Abschnitte umhängen/abtrennen, Rollenvorschläge mit Belegen über die zugeordnete Text-KI |
-| Schritt 4 – Stimmen | Qwen3-TTS VoiceDesign (Varianten), Qwen3-TTS Base (Referenzstimme nur mit gespeicherter Einwilligung, Widerruf sperrt sofort, Löschen der Referenzdaten), Piper-Standardstimmen, unveränderliche Versionen, Testsätze |
-| Schritt 5 – Skript | Serienbibel, Handlungsplan, Szenen, Manuskript-Import, Fassung aus Transkripten, Blockeditor mit getrenntem Regiefeld, Versionen mit Vergleich, Freigabesperre (fehlende Besetzung, Regie in Klammern, leere Blöcke) |
+| Schritt 4 – Stimmen | Qwen3-TTS VoiceDesign (Varianten), Qwen3-TTS Base (Referenzstimme nur mit gespeicherter Einwilligung, Widerruf sperrt sofort, Löschen der Referenzdaten), Piper-Standardstimmen, unveränderliche Versionen, Testsätze; Besetzungsabgleich Rollen ↔ Serienbibel ↔ Handlungsplan (Verknüpfung, gleicher Name, eindeutiger Teilname), Rollen aus Bibel-Figuren, Ausblenden stummer Figuren, Stimmvorgaben je Rolle aus Regeln oder über die KI-Aufgabe „Stimmen beschreiben“ (`voice_briefs`, gleiche Freigaben wie die übrige Text-KI, extern nur Freigabefassung der Bibel), „Stimmen entwerfen“ für mehrere Rollen in einem Durchgang (Auswahl und Bestätigung bleiben manuell), Vorgabe als Startwert im Stimmdesign; Migration `0006` |
+| Schritt 5 – Skript | Serienbibel, Handlungsplan, Szenen, Manuskript-Import, Fassung aus Transkripten, Blockeditor mit getrenntem Regiefeld, Versionen mit Vergleich, Freigabesperre (fehlende Besetzung, Regie in Klammern, leere Blöcke); Handlungsplan darf neue Figuren anlegen (werden Rollen mit Stimmvorgabe), „Rollen, die vorkommen sollen“ wirkt auf die Planung, Besetzungshinweis in Fassung und Serienbibel mit Weg zu Schritt 4 |
 | Schritt 6 – Soundstudio (optional) | Projekttyp Hörbuch/Hörspiel (bestehende Projekte → Hörbuch, Migration `0004`), KI-Aufgabe „Vertonung planen“ (`sound_design`, gleiche Freigaben wie die übrige Text-KI) bzw. regelbasiert aus Regie, Ereignisse mit neun Ankerarten, Suche lokal → Freesound → Openverse mit Bewertung, Ausweichen und sichtbarem Grund, Automatisierungsstufen, „Hörspiel automatisch vertonen“, Geräuschregie, Mehrspur-Zeitleiste (Zoom, Verschieben/Trimmen per Maus, Touch und Tastatur, Mute/Solo, Szenenvorschau mit tatsächlichen Zeiten und Stems), Bibliothek mit Upload und Rechtebestätigung, Lizenzrichtlinie (NC nie automatisch, ND gesperrt, unbekannt nie ungeprüft), Bestätigung automatischer Übernahmen, Freigabe mit eingefrorenem Stand, Credits/Lizenzdateien nur für verwendete Dateien, abgesicherte Downloads (SSRF, Weiterleitungen, Rebinding, Typ, Größe), Online-Zugriff nur nach Einrichtung, Admin-Freigabe und Projektfreigabe, globale Offline-Sperre |
 | Schritt 7 – Produktion | Mischung mit Geräusch-, Atmosphären- und Musikspuren (Ducking, Schleifen, Blenden, Hall, Begrenzer) nach freigegebenem Vertonungsplan oder ausdrücklich ohne; Messung des Echtzeitfaktors auf dem Server, Schätzung nur aus Messwerten, Vorschau, Satz-Cache, QC je Satz, Varianten, Teil-Neuberechnung, Export M4B (Kapitelmarken), MP3 gesamt/je Kapitel, WAV-Master, Kennzeichnung „synthetische Sprache“ in den Metadaten |
 | Hörproben herunterladen | Jede Hörprobe im Player (Sprecherauszug, Stimmvariante, Referenz, Testsatz, Blockvorschau, Satzaufnahme, Vorschau, Export) und die Szenenmischung des Soundstudios lassen sich herunterladen (`?download=1`, Dateiname vom Server, keine Inhalte in URLs) |
@@ -38,10 +39,24 @@ GitHub Actions (siehe „CI-Läufe“).
 
 | Prüfung | Ergebnis |
 | --- | --- |
-| Ruff (Prüfung + Format), Mypy (95 Dateien) | ohne Befund |
-| Pytest (Unit + Integration inkl. Gesamtablauf) | 270 bestanden; neu `tests/unit/test_external_chat.py` (JSON-Erkennung, gemeinsame Fachregeln, gleiche Prompts) und `tests/integration/test_external_chat.py` (Bestätigung, Berechtigung, Ausgangswächter gegen Transkript/Dateiname, Plan → Kapitel → Szene → Bibel mit Korrektur, Teilergebnisse, manuelle Blöcke bleiben, freigegebene Fassung gesperrt) |
-| Frontend: ESLint, TypeScript, Vitest, Build | ohne Befund; 110 Tests, neu `externalChat.test.tsx` |
-| Oberfläche im Browser | nicht manuell geprüft (kein Playwright-Test für den Dialog) |
+| Ruff (Prüfung + Format), Mypy (97 Dateien) | ohne Befund |
+| Pytest (Unit + Integration inkl. Gesamtablauf) | 286 bestanden (nach Zusammenführung mit dem Besetzungsabgleich, inkl. neuer Figuren über den externen Chat); neu `tests/unit/test_external_chat.py` (JSON-Erkennung, gemeinsame Fachregeln, gleiche Prompts) und `tests/integration/test_external_chat.py` (Bestätigung, Berechtigung, Ausgangswächter gegen Transkript/Dateiname, Plan → Kapitel → Szene → Bibel mit Korrektur, Teilergebnisse, manuelle Blöcke bleiben, freigegebene Fassung gesperrt) |
+| Frontend: ESLint, TypeScript, Vitest, Build | ohne Befund; 116 Tests, neu `externalChat.test.tsx` |
+| Oberfläche im Browser | Dialog manuell gegen `scripts/dev-local.sh` + `vite preview` durchgeklickt (Paket, Fehlerliste mit Korrektur-Prompt, Übernahme mit Teilergebnis); kein Playwright-Test für den Dialog |
+
+### Besetzungsabgleich (früherer Zweig, ohne Docker-Stack)
+
+Lokal mit PostgreSQL 16, Redis und `scripts/dev-local.sh` (Testmodus, Test-Ollama, Mock für Freesound und
+Openverse); Docker-Images und der Compose-Test-Stack wurden lokal **nicht** gebaut.
+
+| Prüfung | Ergebnis |
+| --- | --- |
+| Ruff (Prüfung + Format), Mypy (96 Dateien) | ohne Befund |
+| Pytest (Unit + Integration) | 267 bestanden (neu: `test_casting.py` mit 11 Unit-Tests – Abgleich, Teilnamen, Regelvorgaben, Datenquellen extern, Schema „Stimmbeschreibungen“, Handlungsplan mit neuen Figuren; `test_casting_flow.py` mit 4 Abläufen – Bibel → Rolle → Vorgabe → Stimmentwurf, Projektgrenzen, KI-Vorgaben lokal und extern mit Freigabe ohne Transkriptbegründungen, neue Figur aus dem Handlungsplan sperrt die Freigabe bis zur Besetzung) |
+| `alembic upgrade head` + `alembic check` auf leerer Datenbank, Downgrade/Upgrade `0006` | ohne Befund |
+| API-Gesamtablauf `tests/e2e/api_flow.py` gegen den laufenden Stack | 142 von 142 Prüfungen bestanden (neu: Abgleich listet alle Rollen als besetzt, Skript ohne offene Besetzung) |
+| ESLint, TypeScript, Vitest (19 Dateien, 113 Tests), Produktions-Build | ohne Befund |
+| Playwright Desktop + Mobil gegen `vite preview` und den laufenden Stack, Reihenfolge wie in CI (nach dem API-Ablauf) | 41 bestanden (neu: `workflow.zbesetzung.desktop.spec.ts` – Figuren erkennen, ausblenden, als Rolle anlegen, Vorgabe bearbeiten, zwei Stimmen entwerfen, bestätigen, Hinweis in Schritt 5) |
 
 ### Hörspiel-Soundstudio, Downloads, Sprecher-Höchstzahl (früherer Zweig, ohne Docker-Stack)
 
@@ -173,6 +188,8 @@ Weitere Läufe stehen im Abschnitt „CI-Läufe“ unten; spätere reine Doku-Co
   gibt es **keine** belastbaren Zahlen zu Dauer und Speicherbedarf; die Oberfläche schätzt Rechenzeiten
   erst nach einer Messung auf dem jeweiligen Server.
 * Qualität der deutschen Synthese von Qwen3-TTS (Design und Nachbildung) und der Piper-Stimmen.
+* Qualität der automatisch erzeugten Stimmvorgaben (Regeln und „Stimmen beschreiben“) mit echtem
+  Qwen3-TTS VoiceDesign und einem echten Sprachmodell; die Tests prüfen nur Ablauf, Daten und Freigaben.
 * Qualität der Sprechertrennung bei echten Hörbüchern (Musik, Geräusche, Überlappungen).
 * Ollama mit einem echten Qwen3-Modell (Rollen, Serienbibel, Szenen); in CI läuft nur eine Test-Ollama
   bzw. der Start des internen Ollama-Containers.

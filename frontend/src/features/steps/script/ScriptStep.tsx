@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowRight, BadgeCheck, BookOpen, FilePlus2, History, Loader2, PenLine, RotateCcw } from 'lucide-react'
+import { ArrowRight, BadgeCheck, BookOpen, Users, FilePlus2, History, Loader2, PenLine, RotateCcw } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router'
 import { ApiError } from '../../../api/client'
@@ -25,6 +25,7 @@ import { NewVersionForm } from './NewVersionForm'
 import { ChapterEditor, ChapterTabs, VersionHeader } from './ScriptEditor'
 import { approvalBlockers, isScriptSaveKey, saveApprovalBlocker } from './scriptLogic'
 import { VersionsPanel } from './VersionsPanel'
+import { useCastingHint } from '../voices/useCastingHint'
 
 type Tab = 'fassung' | 'bibel' | 'versionen'
 
@@ -38,6 +39,7 @@ export default function ScriptStep({ projectId, project, step }: StepProps) {
   const tab = (params.get('tab') as Tab | null) ?? 'fassung'
   const wantedId = params.get('v')
   const [creating, setCreating] = useState(false)
+  const casting = useCastingHint(projectId)
   const [approveAsk, setApproveAsk] = useState(false)
   const [chapterId, setChapterId] = useState<string | null>(null)
 
@@ -188,6 +190,22 @@ export default function ScriptStep({ projectId, project, step }: StepProps) {
             }
           >
             {saveBlocker.hint}
+          </Notice>
+        </div>
+      ) : null}
+      {casting.hint ? (
+        <div data-testid="casting-hint">
+          <Notice
+            tone={casting.overview?.summary.script_missing ? 'warning' : 'info'}
+            icon={<Users className="size-4" aria-hidden />}
+            title="Besetzung unvollständig"
+            action={
+              <Button size="sm" variant="secondary" iconRight={<ArrowRight className="size-3.5" aria-hidden />} onClick={() => navigate(`${stepPath(projectId, 4)}#besetzung`)}>
+                Besetzung prüfen
+              </Button>
+            }
+          >
+            {casting.hint}. Neue Figuren aus Serienbibel und Handlungsplan bekommen in Schritt 4 eine Rolle, eine Stimmvorgabe und Stimmvarianten.
           </Notice>
         </div>
       ) : null}

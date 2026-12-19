@@ -278,6 +278,65 @@ export interface Role {
   confirmed: boolean
   confidence: number | null
   evidence: Evidence[]
+  /** Herkunft: speaker (Sprechererkennung), manual, import (Manuskript), bible, outline (Handlungsplan). */
+  origin: RoleOrigin
+  /** Ausdrückliche Verknüpfung mit einer Figur der Serienbibel. */
+  bible_name: string | null
+  /** Stimmvorgabe für das Stimmdesign: Beschreibung und Probesatz. */
+  voice_instruct: string
+  voice_sample: string
+  voice_brief_origin: BriefOrigin
+}
+
+export type RoleOrigin = 'speaker' | 'manual' | 'import' | 'bible' | 'outline' | ''
+export type BriefOrigin = 'rules' | 'ai' | 'manual' | ''
+
+/** Besetzungsabgleich: Rollen, Bibel-Figuren und Namen aus dem Handlungsplan in einer Liste. */
+export type CastingStatus = 'role_missing' | 'voice_missing' | 'locked' | 'confirm' | 'ready'
+
+export interface CastingVoice {
+  id: string
+  name: string
+  kind: VoiceKind
+  locked: boolean
+  confirmed: boolean
+  versions: number
+  candidates: number
+}
+
+export interface CastingPerson {
+  /** Rollen-ID, sonst `bible:<name>` bzw. `outline:<name>`. */
+  key: string
+  name: string
+  role_id: string | null
+  role_kind: 'character' | 'narrator' | null
+  role_origin: RoleOrigin | null
+  color: string | null
+  description: string
+  bible_name: string | null
+  bible_description: string
+  /** Wie Rolle und Figur zusammengefunden haben. */
+  bible_match: 'linked' | 'name' | 'partial' | null
+  linked_name: string | null
+  blocks: number
+  scenes: number
+  voice: CastingVoice | null
+  brief: { instruct: string; sample: string; origin: BriefOrigin }
+  status: CastingStatus
+  ignored: boolean
+}
+
+export interface CastingOverview {
+  persons: CastingPerson[]
+  summary: Record<CastingStatus, number> & { total: number; script_missing: number; ignored: number }
+  status_labels: Record<CastingStatus, string>
+  script: { version_id: string; number: number; status: string; title: string } | null
+  bible: { characters: number } | null
+}
+
+export interface CastingDesignResult {
+  started: { role_id: string; name: string; voice_id: string; job: Job }[]
+  skipped: { role_id: string; name: string; reason: string }[]
 }
 
 export interface SpeakerMatch {

@@ -117,11 +117,19 @@ class ChapterOutline(BaseModel):
     scenes: list[SceneOutline] = Field(min_length=1)
 
 
+class NewCharacter(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=600)
+
+
 class Outline(BaseModel):
     model_config = {"title": "Handlungsplan"}
     title: str = Field(max_length=200)
     logline: str = Field(max_length=600)
     chapters: list[ChapterOutline] = Field(min_length=1)
+    # Figuren, die es noch nicht als Rolle gibt (werden als Rollen angelegt und im Besetzungsabgleich
+    # als „Stimme fehlt“ gemeldet)
+    new_characters: list[NewCharacter] = Field(default_factory=list, max_length=8)
 
 
 class SceneBlock(BaseModel):
@@ -338,6 +346,10 @@ def template_text(settings: dict[str, Any], role_names: list[str]) -> str:
     ]
     lines = [f"{label}: {settings.get(k)}" for k, label in keys if settings.get(k)]
     lines.append("Verfügbare Rollen: " + ", ".join(role_names))
+    known = {_norm(n) for n in role_names}
+    wanted = [str(r) for r in settings.get("roles") or [] if _norm(str(r)) in known]
+    if wanted and len(wanted) < len(role_names):
+        lines.append("Rollen, die vorkommen sollen: " + ", ".join(wanted))
     return "\n".join(lines)
 
 
@@ -351,7 +363,10 @@ def outline_prompt(
     system = (
         "Du bist Autor deutschsprachiger Hörspiele. Plane eine Fortsetzung auf Basis der Serienbibel "
         f"und der Vorlage. Plane genau {chapters} Kapitel mit insgesamt etwa {words_total} gesprochenen "
-        "Wörtern. Nutze nur die verfügbaren Rollen (Rollennamen exakt übernehmen)."
+        "Wörtern. Nutze die verfügbaren Rollen (Rollennamen exakt übernehmen). Braucht die Handlung eine "
+        "sprechende Figur, die es noch nicht als Rolle gibt (z. B. eine Figur der Serienbibel oder eine "
+        "neue Figur), trage sie mit kurzer Beschreibung (Alter, Art, Sprechweise) in new_characters ein "
+        "und verwende genau diesen Namen in den Szenen – höchstens 8, nur wenn nötig."
     )
     reserve = 500 + 700 * chapters
     template = data_block(template_text(settings, role_names))
@@ -364,11 +379,15 @@ def outline_prompt(
 
 
 def outline_problems(o: Outline, settings: dict[str, Any], role_names: list[str]) -> list[str]:
+    """Fachregeln für den Handlungsplan – gleich für Modell, externe Anbieter und den externen Chat."""
     chapters = int(settings.get("chapters") or 2)
     names = {_norm(n) for n in role_names}
     problems = []
     if len(o.chapters) != chapters:
         problems.append(f"Es müssen genau {chapters} Kapitel sein, nicht {len(o.chapters)}")
+    new = {_norm(c.name) for c in o.new_characters}
+    if "" in new:
+        problems.append("new_characters: Name fehlt")
     seen: set[str] = set()
     for ch in o.chapters:
         for sc in ch.scenes:
@@ -376,9 +395,26 @@ def outline_problems(o: Outline, settings: dict[str, Any], role_names: list[str]
                 problems.append(f"Szenen-ID {sc.id} doppelt")
             seen.add(sc.id)
             for r in sc.roles:
-                if _norm(r) not in names:
-                    problems.append(f"Unbekannte Rolle {r!r} in Szene {sc.id}")
+                if _norm(r) not in names and _norm(r) not in new:
+                    problems.append(
+                        f"Unbekannte Rolle {r!r} in Szene {sc.id} (verfügbare Rolle verwenden oder in "
+                        "new_characters anlegen)"
+                    )
     return problems
+
+
+def finalize_outline(o: Outline, role_names: list[str]) -> Outline:
+    """Nach erfolgreicher Prüfung: vorhandene Rollen sind keine neuen Figuren; Schreibweise angleichen."""
+    canon = {_norm(n): n for n in role_names}
+    fresh: dict[str, NewCharacter] = {}
+    for c in o.new_characters:
+        if _norm(c.name) not in canon and _norm(c.name) not in fresh:
+            fresh[_norm(c.name)] = c
+    o.new_characters = list(fresh.values())
+    for ch in o.chapters:
+        for sc in ch.scenes:
+            sc.roles = [canon.get(_norm(r)) or fresh[_norm(r)].name for r in sc.roles]
+    return o
 
 
 def make_outline(
@@ -389,7 +425,7 @@ def make_outline(
     overhead = estimate_tokens(system + user0) + 900  # Anweisungen + Antwortschema
     bible_chars = int(max(800, client.num_ctx - reserve - overhead) * 3.2)
     system, user, reserve = outline_prompt(bible, settings, role_names, bible_chars=bible_chars)
-    return client.chat_json(
+    o = client.chat_json(
         system,
         user,
         Outline,
@@ -398,6 +434,7 @@ def make_outline(
         seed=23,
         output_reserve=reserve,
     )
+    return finalize_outline(o, role_names)
 
 
 def scene_system(settings: dict[str, Any]) -> str:
@@ -519,3 +556,64 @@ def write_scene(
     )
     canonical_roles(result.blocks, role_names)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Stimmbeschreibungen (Textvorgaben für das Stimmdesign)
+# ---------------------------------------------------------------------------
+class VoiceBrief(BaseModel):
+    ref: str = Field(max_length=8)
+    instruct: str = Field(min_length=10, max_length=600)
+    sample: str = Field(min_length=10, max_length=300)
+
+
+class VoiceBriefs(BaseModel):
+    model_config = {"title": "Stimmbeschreibungen"}
+    briefs: list[VoiceBrief]
+
+
+def voice_briefs(
+    client: TextClient, items: list[dict[str, Any]], *, tone: str = "", setting: str = ""
+) -> VoiceBriefs:
+    """items: [{ref, name, kind, description}] – je Figur eine Stimmbeschreibung und ein Probesatz."""
+    refs = {it["ref"] for it in items}
+    lines = []
+    for it in items:
+        kind = "Erzähler" if it.get("kind") == "narrator" else "Figur"
+        desc = it.get("description") or "keine Beschreibung"
+        lines.append(f"{it['ref']} | {it['name']} | {kind} | {desc}")
+    system = (
+        "Du bist Casting-Regie für deutschsprachige Hörspiele. Beschreibe für jede Figur eine passende "
+        "Sprechstimme für ein Stimmdesign-Modell. instruct: ein bis zwei Sätze nur mit hörbaren Merkmalen "
+        "(Geschlecht, ungefähres Alter, Stimmlage und Klangfarbe, Tempo, Sprechweise, ggf. leichte "
+        "Färbung) – keine Handlung, keine Namen. sample: ein kurzer deutscher Satz (8 bis 25 Wörter), den "
+        "die Figur sagen könnte, ohne Regie und ohne Klammern. Gut unterscheidbare Stimmen für "
+        "verschiedene Figuren; der Erzähler klingt ruhig und gut verständlich."
+    )
+    user = (
+        (f"Ton der Geschichte: {tone}\n" if tone else "")
+        + (f"Schauplatz: {setting}\n" if setting else "")
+        + "Figuren (ref | Name | Art | Beschreibung):\n"
+        + data_block("\n".join(lines))
+        + "\nLiefere für jede ref genau einen Eintrag in briefs."
+    )
+
+    def validate(r: VoiceBriefs) -> list[str]:
+        problems = []
+        got = [b.ref for b in r.briefs]
+        for b in r.briefs:
+            if b.ref not in refs:
+                problems.append(f"Unbekannte ref {b.ref!r}")
+            if any(ch in b.sample for ch in "[]()"):
+                problems.append(f"{b.ref}: sample ohne Klammern und ohne Regie")
+        missing = refs - set(got)
+        if missing:
+            problems.append("Fehlende ref: " + ", ".join(sorted(missing)))
+        if len(got) != len(set(got)):
+            problems.append("Jede ref nur einmal")
+        return problems
+
+    reserve = 300 + 220 * len(items)
+    return client.chat_json(
+        system, user, VoiceBriefs, validate=validate, temperature=0.5, seed=31, output_reserve=reserve
+    )

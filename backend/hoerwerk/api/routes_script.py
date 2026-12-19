@@ -761,6 +761,8 @@ def external_import(version_id: str, body: ExternalImportIn, _: AuthDep, db: DB)
         from .. import events
 
         events.project_event(v.project_id, "script")
+        if res.get("new_role_ids"):
+            events.project_event(v.project_id, "roles")
         res["version"] = version_detail(db, v)
     return res
 

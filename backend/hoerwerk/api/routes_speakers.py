@@ -12,6 +12,7 @@ from .. import jobs
 from ..errors import NotFound, UserFacingError
 from ..models import Role, Segment, Source, Speaker, SpeakerClip, SpeakerMatch, VoiceProfile, utcnow
 from ..serializers import job_to_dict
+from ..services import casting
 from ..services import speakers as spk
 from ..services.purpose import require_source
 from .deps import DB, AuthDep, get_project
@@ -71,6 +72,11 @@ def role_to_dict(r: Role) -> dict[str, Any]:
         "confirmed": r.confirmed,
         "confidence": r.confidence,
         "evidence": r.evidence or [],
+        "origin": r.origin or "",
+        "bible_name": r.bible_name,
+        "voice_instruct": r.voice_instruct or "",
+        "voice_sample": r.voice_sample or "",
+        "voice_brief_origin": r.voice_brief_origin or "",
     }
 
 
@@ -310,6 +316,11 @@ class RolePatch(BaseModel):
     confirmed: bool | None = None
     color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     voice_id: str | None = None
+    # Verknüpfung mit einer Figur der Serienbibel (leer = lösen)
+    bible_name: str | None = Field(default=None, max_length=120)
+    # Textvorgabe für das Stimmdesign (manuelle Bearbeitung)
+    voice_instruct: str | None = Field(default=None, max_length=1000)
+    voice_sample: str | None = Field(default=None, max_length=500)
 
 
 def _check_speakers(db: Any, project_id: str, speaker_ids: list[str] | None) -> None:
@@ -337,6 +348,7 @@ def create_role(project_id: str, body: RoleIn, _: AuthDep, db: DB) -> dict[str, 
         speaker_ids=body.speaker_ids,
         color=spk.color_for(n),
         confirmed=True,
+        origin="manual",
     )
     db.add(r)
     db.flush()
@@ -356,6 +368,15 @@ def patch_role(role_id: str, body: RolePatch, _: AuthDep, db: DB) -> dict[str, A
     for k in ("kind", "description", "speaker_ids", "confirmed", "color"):
         if k in data and data[k] is not None:
             setattr(r, k, data[k])
+    if "bible_name" in data:
+        r.bible_name = (data["bible_name"] or "").strip()[:120] or None
+    brief = {k: data[k] for k in ("voice_instruct", "voice_sample") if data.get(k) is not None}
+    if brief:
+        if "voice_instruct" in brief:
+            r.voice_instruct = brief["voice_instruct"].strip()
+        if "voice_sample" in brief:
+            r.voice_sample = casting.clean_sample(brief["voice_sample"])
+        r.voice_brief_origin = "manual"
     if "voice_id" in data:
         if data["voice_id"]:
             v = db.get(VoiceProfile, data["voice_id"])

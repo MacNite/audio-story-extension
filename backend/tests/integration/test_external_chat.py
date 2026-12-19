@@ -264,3 +264,21 @@ def test_export_requires_external_ai_permission(authed: tuple[Any, dict[str, str
     r = uc.post(f"/api/projects/{pid}/bible/external/export", json={"task": "bible", "ack": True}, headers=uh)
     assert r.status_code == 403
     assert "Externe Text-KI" in r.json()["hint"]
+
+
+def test_outline_with_new_character_creates_role(setup: Any) -> None:
+    """Wie beim Modell: Neue Figuren aus new_characters werden Rollen (Besetzungsabgleich)."""
+    c, h, pid, vid = setup
+    outline = json.loads(json.dumps(OUTLINE))
+    outline["chapters"][0]["scenes"][1]["roles"] = ["kapitän"]
+    outline["new_characters"] = [{"name": "Kapitän", "description": "alter Seebär, raue Stimme"}]
+    res = c.post(
+        f"/api/script-versions/{vid}/external/import",
+        json={"task": "outline", "text": fenced(outline)},
+        headers=h,
+    ).json()
+    assert res["ok"] is True, res
+    assert len(res["new_role_ids"]) == 1
+    assert res["version"]["outline"]["chapters"][0]["scenes"][1]["roles"] == ["Kapitän"]
+    roles = c.get(f"/api/projects/{pid}/speakers").json()["roles"]
+    assert "Kapitän" in {r["name"] for r in roles}

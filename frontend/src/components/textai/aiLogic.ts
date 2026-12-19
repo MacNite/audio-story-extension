@@ -3,7 +3,15 @@ import { ApiError } from '../../api/client'
 import type { AiJobKind, TaskRunSummary } from '../../api/textai'
 import type { Job } from '../../api/types'
 
-export const AI_JOB_KINDS: readonly AiJobKind[] = ['suggest_roles', 'bible', 'outline', 'scenes', 'rewrite_scene', 'sound_design']
+export const AI_JOB_KINDS: readonly AiJobKind[] = [
+  'suggest_roles',
+  'voice_briefs',
+  'bible',
+  'outline',
+  'scenes',
+  'rewrite_scene',
+  'sound_design',
+]
 
 export function isAiJobKind(kind: string): kind is AiJobKind {
   return (AI_JOB_KINDS as readonly string[]).includes(kind)
@@ -56,6 +64,7 @@ export function usedSummaries(job: Pick<Job, 'result'>): TaskRunSummary[] {
 
 const TASK_LABEL: Record<string, string> = {
   suggest_roles: 'Rollen vorschlagen',
+  voice_briefs: 'Stimmen beschreiben',
   chapter_notes: 'Kapitel analysieren',
   series_bible: 'Serienbibel zusammenführen',
   outline: 'Handlung planen',
