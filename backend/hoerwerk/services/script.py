@@ -279,12 +279,154 @@ def dedupe_scene_ids(outline: dict[str, Any], used: set[str]) -> int:
     return renamed
 
 
-SERVER_OUTLINE_KEYS = ("running_summary", "scene_summaries", "chapter_ids", "removed_blocks")
+SERVER_OUTLINE_KEYS = ("running_summary", "scene_summaries", "chapter_ids", "removed_blocks", "provenance")
+# Herkunft von Text aus Modellen: lokal/über Anbieter erzeugt bzw. aus einem externen Chat übernommen
+GENERATED_ORIGINS = ("llm", "external")
+
+
+def role_ids_by_name(db: Session, project_id: str) -> dict[str, str]:
+    return {r.name: r.id for r in db.scalars(select(Role).where(Role.project_id == project_id))}
+
+
+def apply_outline(
+    db: Session,
+    v: ScriptVersion,
+    outline_d: dict[str, Any],
+    bible_version: int | None,
+    provenance: dict[str, Any] | None = None,
+) -> dict[str, int]:
+    """Übernimmt einen geprüften Handlungsplan (Modell oder externer Chat) samt Kapiteln."""
+    vid = v.id
+    existing = chapters(db, vid)
+    used_scene_ids = set(
+        db.scalars(select(ScriptBlock.scene_id).where(ScriptBlock.version_id == vid)).all()
+    ) - {""}
+    outline_d = dict(outline_d)
+    renamed = dedupe_scene_ids(outline_d, used_scene_ids)
+    chapter_ids: list[str] = []
+    if not used_scene_ids and not db.scalar(select(ScriptBlock.id).where(ScriptBlock.version_id == vid)):
+        for ch in existing:
+            db.delete(ch)
+        db.flush()
+        offset = 0
+    else:
+        # Vorhandener Text bleibt in seinen Kapiteln; leere Kapitel werden ersetzt. Der neue Plan bekommt
+        # eigene Kapitel, damit keine Szene in ein Kapitel mit anderem Inhalt geschrieben wird.
+        keep = []
+        for ch in existing:
+            if db.scalar(select(ScriptBlock.id).where(ScriptBlock.chapter_id == ch.id).limit(1)):
+                keep.append(ch)
+            else:
+                db.delete(ch)
+        db.flush()
+        for i, ch in enumerate(keep):
+            ch.idx = i
+        offset = len(keep)
+    for i, co in enumerate(outline_d.get("chapters") or []):
+        ch = ScriptChapter(version_id=vid, idx=offset + i, title=co["title"], summary=co.get("summary", ""))
+        db.add(ch)
+        db.flush()
+        chapter_ids.append(ch.id)
+    v.outline = {
+        **outline_d,
+        "chapter_ids": chapter_ids,
+        "scene_summaries": {},
+        "running_summary": {},
+        "provenance": provenance or {},
+    }
+    v.bible_version = bible_version
+    v.title = str(outline_d.get("title") or v.title)[:200]
+    v.updated_at = utcnow()
+    return {"chapters": len(chapter_ids), "kept_chapters": offset, "renamed_scene_ids": renamed}
+
+
+def new_scene_block(
+    v: ScriptVersion,
+    chapter: ScriptChapter,
+    scene_id: str,
+    b: Any,
+    role_ids: dict[str, str],
+    origin: str = "llm",
+) -> ScriptBlock:
+    """Block aus einem geprüften ``writing.SceneBlock``."""
+    return ScriptBlock(
+        version_id=v.id,
+        chapter_id=chapter.id,
+        position=0,
+        scene_id=scene_id,
+        role_id=role_ids.get(b.role),
+        text=spoken_text(b.text),
+        direction=b.direction,
+        pause_ms=b.pause_ms,
+        origin=origin,
+        manual=False,
+    )
+
+
+def outline_chapter(db: Session, v: ScriptVersion, ci: int) -> ScriptChapter:
+    """Kapitel zum Planeintrag ``ci`` – fehlt es (gelöscht oder nachträglich geplant), wird es angelegt."""
+    outline_c = dict(v.outline or {})
+    ids = list(outline_c.get("chapter_ids") or [])
+    chapter = db.get(ScriptChapter, ids[ci]) if ci < len(ids) and ids[ci] else None
+    if chapter is None and not outline_c.get("chapter_ids"):
+        # Altbestand ohne Zuordnung: nach Reihenfolge
+        chs = chapters(db, v.id)
+        chapter = chs[ci] if ci < len(chs) else None
+    if chapter is not None and chapter.version_id == v.id:
+        return chapter
+    co = outline_c["chapters"][ci]
+    n = len(chapters(db, v.id))
+    chapter = ScriptChapter(
+        version_id=v.id, idx=n, title=co.get("title", f"Kapitel {ci + 1}"), summary=co.get("summary", "")
+    )
+    db.add(chapter)
+    db.flush()
+    while len(ids) <= ci:
+        ids.append("")
+    ids[ci] = chapter.id
+    v.outline = {**outline_c, "chapter_ids": ids}
+    return chapter
+
+
+def append_scene(db: Session, v: ScriptVersion, ci: int, scene_id: str, scene: Any, origin: str) -> int:
+    """Hängt eine neue Szene (``writing.Scene``) an ihr Kapitel an und speichert die Zusammenfassung."""
+    chapter = outline_chapter(db, v, ci)
+    role_ids = role_ids_by_name(db, v.project_id)
+    rows = ordered_blocks(db, chapter.id)
+    rows += [new_scene_block(v, chapter, scene_id, b, role_ids, origin) for b in scene.blocks]
+    for r in rows:
+        db.add(r)
+    set_order(rows)
+    store_scene_summary(v, scene_id, scene.scene_summary)
+    v.updated_at = utcnow()
+    return len(scene.blocks)
+
+
+def replace_scene_text(db: Session, v: ScriptVersion, scene_id: str, scene: Any, origin: str) -> int:
+    """Ersetzt den erzeugten Text einer vorhandenen Szene; manuell bearbeitete Blöcke bleiben erhalten."""
+    bl = [b for b in blocks(db, v.id) if b.scene_id == scene_id]
+    if not bl:
+        raise UserFacingError("Szene nicht gefunden.")
+    chapter = db.get(ScriptChapter, bl[0].chapter_id)
+    assert chapter is not None
+    role_ids = role_ids_by_name(db, v.project_id)
+    new_rows = [new_scene_block(v, chapter, scene_id, b, role_ids, origin) for b in scene.blocks]
+    for r in new_rows:
+        db.add(r)
+    rows = replace_scene(db, chapter.id, scene_id, new_rows)
+    for b in bl:
+        if not b.manual:
+            db.delete(b)  # auch Blöcke dieser Szene, die in andere Kapitel verschoben wurden
+    db.flush()
+    set_order(rows)
+    store_scene_summary(v, scene_id, scene.scene_summary)
+    v.updated_at = utcnow()
+    return len(new_rows)
 
 
 def note_removed_block(v: ScriptVersion, b: ScriptBlock) -> None:
     """Merkt sich bewusst gelöschten Modelltext, damit eine Neufassung ihn nicht wieder einfügt."""
-    if not b.scene_id or not (b.text or "").strip() or b.origin != "llm":
+    if not b.scene_id or not (b.text or "").strip() or b.origin not in GENERATED_ORIGINS:
         return
     outline = dict(v.outline or {})
     removed = dict(outline.get("removed_blocks") or {})

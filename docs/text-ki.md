@@ -34,6 +34,45 @@ Anbieters. Abgerechnet wird nach Tokens über das API-Konto. Ein Abo für ChatGP
 Gemini-App enthält **keine** API-Nutzung und lässt sich hier nicht verwenden. Lege für Hörwerk am besten
 einen eigenen Schlüssel mit Ausgabenlimit beim Anbieter an.
 
+### Ohne API: „Externer Chat“ (Kopieren und Einfügen)
+
+Wer keinen API-Schlüssel hat, kann die Schreibaufgaben trotzdem von einem größeren Modell erledigen lassen –
+über die normale Chat-Oberfläche (auch kostenlose Zugänge). Hörwerk überträgt dabei **selbst nichts**:
+
+1. **Paket erstellen** – Skript → Fassung → „Externer Chat“ (Handlungsplan, Szenen eines Kapitels),
+   bei einer Szene „Externer Chat“ (Szene neu schreiben) oder in der Serienbibel „Externer Chat“
+   (Serienbibel überarbeiten). Der Dialog zeigt die enthaltenen Datenarten; erst nach dem Häkchen
+   „Ich möchte diese Daten selbst in einen externen Chat kopieren“ entsteht das Paket.
+2. **Herunterladen oder kopieren** – eine Markdown-Datei mit denselben Anweisungen wie für die eingebaute
+   Text-KI, der **ungekürzten** Freigabefassung der Serienbibel, Vorlage, Rollennamen, dem JSON-Schema,
+   einem Beispiel und der Regel „nur ein ```json-Block“.
+3. **In den Chat einfügen**, die Antwort (den JSON-Block) kopieren und in Hörwerk unter „Antwort
+   einfügen“ einsetzen.
+4. **Prüfen und übernehmen** – gleiche Prüfungen wie bei der eingebauten Text-KI (Schema, genaue
+   Kapitelzahl, eindeutige Szenen-IDs, nur bekannte Rollen, keine Regie in eckigen Klammern im Text).
+   Ungültige Antworten werden nie gespeichert; Hörwerk zeigt die Fehler und einen fertigen
+   **Korrektur-Prompt** für denselben Chat.
+
+Hinweise:
+
+* **Kapitelweise statt szenenweise:** Ein Paket enthält alle noch fehlenden Szenen eines Kapitels. Ein
+  großes Modell schreibt sie in einem Zug – mit besserem Zusammenhang als die lokale Einzelszenen-Schleife.
+  Teilergebnisse (z. B. nur zwei von vier Szenen) werden übernommen; offene Szenen bleiben für das nächste
+  Paket. Vorhandene Szenen werden nur mit „Vorhandene Szenen ersetzen“ überschrieben, manuell bearbeitete
+  Blöcke bleiben erhalten.
+* **Datenumfang:** wie „Nur geprüfte Zusammenfassungen und Schreibvorgaben“ (Freigabefassung der
+  Serienbibel, Vorlage, Rollennamen, Handlungsplan, Skripttext). Transkripte, Dateinamen, Pfade, Audio,
+  Stimmprofile und Schlüssel sind nie enthalten; das fertige Paket wird vor der Ausgabe mit demselben
+  Ausgangswächter geprüft wie externe Anfragen. „Kapitel analysieren“ und „Rollen vorschlagen“
+  (Transkriptausschnitte) gibt es bewusst nicht als Paket.
+* **Berechtigung:** Pakete erstellen dürfen nur Konten mit „Externe Text-KI“ (Administration immer).
+  Unabhängig davon gilt: Was du in einen Chat kopierst, verarbeitet dessen Anbieter nach seinen Regeln.
+* **Herkunft:** Übernommene Blöcke tragen die Herkunft `external` (Kennzeichen „Externer Chat“),
+  Handlungsplan und Serienbibel vermerken `external_chat` in ihrer Herkunft.
+* API: `POST /api/script-versions/{id}/external/export|import`,
+  `POST /api/projects/{id}/bible/external/export|import`. Inhalte stehen nur im Anfrage- bzw.
+  Antworttext, nie in URLs oder Logs.
+
 ## Wann zum ersten Mal Daten übertragen werden und Kosten entstehen
 
 Nie automatisch und nie beim Öffnen einer Seite. Projektdaten gehen erst an einen externen Anbieter, wenn

@@ -671,3 +671,117 @@ def delete_asset(asset_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
     db.delete(a)
     os.sync()
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Externer Chat (Auftragspaket exportieren, JSON-Antwort geprüft übernehmen)
+# ---------------------------------------------------------------------------
+class ExternalExportIn(BaseModel):
+    task: Literal["outline", "chapter", "scene", "bible"]
+    chapter_index: int | None = Field(default=None, ge=0, le=500)
+    scene_id: str | None = Field(default=None, max_length=40)
+    instruction: str = Field(default="", max_length=1000)
+    only_missing: bool = True
+    # Ausdrückliche Bestätigung der angezeigten Datenarten (serverseitig erzwungen)
+    ack: bool = False
+
+
+class ExternalImportIn(BaseModel):
+    task: Literal["outline", "chapter", "scene", "bible"]
+    chapter_index: int | None = Field(default=None, ge=0, le=500)
+    scene_id: str | None = Field(default=None, max_length=40)
+    text: str = Field(min_length=1, max_length=400_000)
+    replace_existing: bool = False
+
+
+def _require_export(db: Any, body: ExternalExportIn) -> None:
+    from ..access import require_external_ai
+
+    # Gleiche Kontoberechtigung wie für externe Text-KI: Das Paket ist für einen externen Dienst gedacht
+    require_external_ai(db)
+    if not body.ack:
+        raise UserFacingError(
+            "Bitte bestätige, dass du diese Daten in einen externen Chat kopieren möchtest.",
+            "Setze das Häkchen bei den angezeigten Datenarten und erstelle das Paket erneut.",
+        )
+
+
+@router.get("/external-chat/tasks")
+def external_tasks(_: AuthDep) -> dict[str, Any]:
+    from ..services import external_chat as xc
+    from ..textai.catalog import CATEGORY_LABEL
+
+    return {
+        "tasks": [
+            {"id": t, "label": xc.TASK_LABEL[t], "categories": [CATEGORY_LABEL[c] for c in cats]}
+            for t, cats in xc.TASK_CATEGORIES.items()
+        ]
+    }
+
+
+@router.post("/script-versions/{version_id}/external/export")
+def external_export(version_id: str, body: ExternalExportIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    from ..services import external_chat as xc
+
+    if body.task == "bible":
+        raise UserFacingError("Die Serienbibel wird über das Projekt exportiert.")
+    _require_export(db, body)
+    v = ss.get_version(db, version_id)
+    pkg = xc.export_package(
+        db,
+        v.project_id,
+        body.task,
+        version=v,
+        chapter_index=body.chapter_index,
+        scene_id=body.scene_id,
+        instruction=body.instruction,
+        only_missing=body.only_missing,
+    )
+    return pkg.to_dict()
+
+
+@router.post("/script-versions/{version_id}/external/import")
+def external_import(version_id: str, body: ExternalImportIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    from ..services import external_chat as xc
+
+    if body.task == "bible":
+        raise UserFacingError("Die Serienbibel wird über das Projekt importiert.")
+    v = ss.get_version(db, version_id, lock=True)
+    res = xc.import_reply(
+        db,
+        v.project_id,
+        body.task,
+        body.text,
+        version=v,
+        chapter_index=body.chapter_index,
+        scene_id=body.scene_id,
+        replace_existing=body.replace_existing,
+    )
+    if res["ok"]:
+        from .. import events
+
+        events.project_event(v.project_id, "script")
+        res["version"] = version_detail(db, v)
+    return res
+
+
+@router.post("/projects/{project_id}/bible/external/export")
+def bible_external_export(project_id: str, body: ExternalExportIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    from ..services import external_chat as xc
+
+    get_project(db, project_id)
+    _require_export(db, body)
+    return xc.export_package(db, project_id, "bible", instruction=body.instruction).to_dict()
+
+
+@router.post("/projects/{project_id}/bible/external/import")
+def bible_external_import(project_id: str, body: ExternalImportIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    from ..services import external_chat as xc
+
+    get_project(db, project_id)
+    res = xc.import_reply(db, project_id, "bible", body.text)
+    if res["ok"]:
+        from .. import events
+
+        events.project_event(project_id, "bible")
+    return res

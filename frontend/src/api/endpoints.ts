@@ -4,6 +4,11 @@ import type {
   Asset,
   Bible,
   BibleContent,
+  ExternalExportBody,
+  ExternalImportBody,
+  ExternalImportResult,
+  ExternalPackage,
+  ExternalTaskInfo,
   BoundaryCheck,
   Clip,
   Consent,
@@ -307,6 +312,15 @@ export const scriptApi = {
   rewriteScene: (vid: string, sceneId: string, instruction: string, planId?: string | null) =>
     api.post<Job>(`/api/script-versions/${enc(vid)}/scenes/${enc(sceneId)}/rewrite${planQuery(planId)}`, { instruction }),
   approve: (vid: string) => api.post<ScriptVersionSummary>(`/api/script-versions/${enc(vid)}/approve`, {}),
+  externalTasks: () => api.get<{ tasks: ExternalTaskInfo[] }>('/api/external-chat/tasks'),
+  externalExport: (vid: string, body: ExternalExportBody) =>
+    api.post<ExternalPackage>(`/api/script-versions/${enc(vid)}/external/export`, body),
+  externalImport: (vid: string, body: ExternalImportBody) =>
+    api.post<ExternalImportResult>(`/api/script-versions/${enc(vid)}/external/import`, body),
+  bibleExternalExport: (pid: string, body: ExternalExportBody) =>
+    api.post<ExternalPackage>(`/api/projects/${enc(pid)}/bible/external/export`, body),
+  bibleExternalImport: (pid: string, body: ExternalImportBody) =>
+    api.post<ExternalImportResult>(`/api/projects/${enc(pid)}/bible/external/import`, body),
   fork: (vid: string) => api.post<ScriptVersionDetail>(`/api/script-versions/${enc(vid)}/fork`, {}),
   restore: (vid: string) => api.post<ScriptVersionDetail>(`/api/script-versions/${enc(vid)}/restore`, {}),
   diff: (a: string, b: string) => api.get<DiffEntry[]>(`/api/script-versions/${enc(a)}/diff/${enc(b)}`),

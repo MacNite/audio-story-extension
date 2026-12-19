@@ -668,89 +668,9 @@ def outline(ctx: JobContext) -> dict[str, Any]:
     ctx.check()
     with session_scope() as db:
         v = _late_write_guard(db, vid, bver)
-        existing = script_svc.chapters(db, vid)
-        used_scene_ids = set(
-            db.scalars(select(ScriptBlock.scene_id).where(ScriptBlock.version_id == vid)).all()
-        ) - {""}
-        outline_d = o.model_dump()
-        renamed = script_svc.dedupe_scene_ids(outline_d, used_scene_ids)
-        chapter_ids: list[str] = []
-        if not used_scene_ids and not db.scalar(select(ScriptBlock.id).where(ScriptBlock.version_id == vid)):
-            for ch in existing:
-                db.delete(ch)
-            db.flush()
-            offset = 0
-        else:
-            # Vorhandener Text bleibt in seinen Kapiteln; leere Kapitel werden ersetzt. Der neue Plan bekommt
-            # eigene Kapitel, damit keine Szene in ein Kapitel mit anderem Inhalt geschrieben wird.
-            keep = []
-            for ch in existing:
-                if db.scalar(select(ScriptBlock.id).where(ScriptBlock.chapter_id == ch.id).limit(1)):
-                    keep.append(ch)
-                else:
-                    db.delete(ch)
-            db.flush()
-            for i, ch in enumerate(keep):
-                ch.idx = i
-            offset = len(keep)
-        for i, co in enumerate(o.chapters):
-            ch = ScriptChapter(version_id=vid, idx=offset + i, title=co.title, summary=co.summary)
-            db.add(ch)
-            db.flush()
-            chapter_ids.append(ch.id)
-        v.outline = {**outline_d, "chapter_ids": chapter_ids, "scene_summaries": {}, "running_summary": {}}
-        v.bible_version = bver
-        v.title = o.title[:200]
-        v.updated_at = utcnow()
+        res = script_svc.apply_outline(db, v, o.model_dump(), bver)
         events.project_event(v.project_id, "script")
-    return {
-        "chapters": len(o.chapters),
-        "kept_chapters": offset,
-        "renamed_scene_ids": renamed,
-        "textai": [run.summary()],
-    }
-
-
-def _new_block(
-    v: ScriptVersion, chapter: ScriptChapter, scene_id: str, b: writing.SceneBlock, role_ids: dict[str, str]
-) -> ScriptBlock:
-    return ScriptBlock(
-        version_id=v.id,
-        chapter_id=chapter.id,
-        position=0,
-        scene_id=scene_id,
-        role_id=role_ids.get(b.role),
-        text=script_svc.spoken_text(b.text),
-        direction=b.direction,
-        pause_ms=b.pause_ms,
-        origin="llm",
-        manual=False,
-    )
-
-
-def _outline_chapter(db: Any, v: ScriptVersion, ci: int) -> ScriptChapter:
-    """Kapitel zum Planeintrag ``ci`` – fehlt es (gelöscht oder nachträglich geplant), wird es angelegt."""
-    outline_c = dict(v.outline or {})
-    ids = list(outline_c.get("chapter_ids") or [])
-    chapter = db.get(ScriptChapter, ids[ci]) if ci < len(ids) and ids[ci] else None
-    if chapter is None and not outline_c.get("chapter_ids"):
-        # Altbestand ohne Zuordnung: nach Reihenfolge
-        chs = script_svc.chapters(db, v.id)
-        chapter = chs[ci] if ci < len(chs) else None
-    if chapter is not None and chapter.version_id == v.id:
-        return chapter
-    co = outline_c["chapters"][ci]
-    n = len(script_svc.chapters(db, v.id))
-    chapter = ScriptChapter(
-        version_id=v.id, idx=n, title=co.get("title", f"Kapitel {ci + 1}"), summary=co.get("summary", "")
-    )
-    db.add(chapter)
-    db.flush()
-    while len(ids) <= ci:
-        ids.append("")
-    ids[ci] = chapter.id
-    v.outline = {**outline_c, "chapter_ids": ids}
-    return chapter
+    return {**res, "textai": [run.summary()]}
 
 
 @handler("scenes")
@@ -805,15 +725,7 @@ def scenes(ctx: JobContext) -> dict[str, Any]:
                 select(ScriptBlock.id).where(ScriptBlock.version_id == vid, ScriptBlock.scene_id == sc["id"])
             ):
                 continue  # inzwischen von einem anderen Vorgang geschrieben
-            chapter = _outline_chapter(db, v, ci)
-            _, role_ids = _role_names(db, v.project_id)
-            rows = script_svc.ordered_blocks(db, chapter.id)
-            rows += [_new_block(v, chapter, sc["id"], b, role_ids) for b in scene.blocks]
-            for r in rows:
-                db.add(r)
-            script_svc.set_order(rows)
-            script_svc.store_scene_summary(v, sc["id"], scene.scene_summary)
-            v.updated_at = utcnow()
+            script_svc.append_scene(db, v, ci, sc["id"], scene, origin="llm")
             events.project_event(v.project_id, "script")
         written += 1
     return {"scenes_written": written, "scenes_total": len(all_scenes), "textai": [run.summary()]}
@@ -869,20 +781,7 @@ def rewrite_scene(ctx: JobContext) -> dict[str, Any]:
                 "deine Änderungen bleiben erhalten.",
                 "Starte „Neu schreiben“ erneut, wenn die Szene trotzdem ersetzt werden soll.",
             )
-        chapter = db.get(ScriptChapter, bl[0].chapter_id)
-        assert chapter is not None
-        _, role_ids = _role_names(db, v.project_id)
-        new_rows = [_new_block(v, chapter, scene_id, b, role_ids) for b in scene.blocks]
-        for r in new_rows:
-            db.add(r)
-        rows = script_svc.replace_scene(db, chapter.id, scene_id, new_rows)
-        for b in bl:
-            if not b.manual:
-                db.delete(b)  # auch Blöcke dieser Szene, die in andere Kapitel verschoben wurden
-        db.flush()
-        script_svc.set_order(rows)
-        script_svc.store_scene_summary(v, scene_id, scene.scene_summary)
-        v.updated_at = utcnow()
+        script_svc.replace_scene_text(db, v, scene_id, scene, origin="llm")
         events.project_event(v.project_id, "script")
     return {"blocks": len(scene.blocks), "kept_manual": len(fixed), "textai": [run.summary()]}
 
