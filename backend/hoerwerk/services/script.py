@@ -357,7 +357,14 @@ def ensure_narrator(db: Session, project_id: str) -> Role:
     if r:
         return r
     count = len(db.scalars(select(Role.id).where(Role.project_id == project_id)).all())
-    r = Role(project_id=project_id, name="Erzähler", kind="narrator", color=color_for(count), confirmed=True)
+    r = Role(
+        project_id=project_id,
+        name="Erzähler",
+        kind="narrator",
+        color=color_for(count),
+        confirmed=True,
+        origin="manual",
+    )
     db.add(r)
     db.flush()
     return r
@@ -425,6 +432,7 @@ def import_manuscript(db: Session, v: ScriptVersion, text: str) -> dict[str, int
                     kind="character",
                     color=color_for(len(roles)),
                     confirmed=True,
+                    origin="import",
                 )
                 db.add(role)
                 db.flush()

@@ -61,7 +61,8 @@ Paket `backend/hoerwerk/textai/`, Anleitung für Betreiber in [text-ki.md](text-
   API und OpenAI-kompatible Server (Chat Completions). Alle Ergebnisse laufen durch dieselben
   Pydantic-Schemata (`structured.py`, `schema.py`) mit begrenzten Wiederholungen.
 * **Auflösung** (`store.py`): Projekt → Aufgabenzuordnung → globaler Standard, je Aufgabe
-  (`suggest_roles`, `chapter_notes`, `series_bible`, `outline`, `scenes`, `rewrite_scene`), mit Herkunft
+  (`suggest_roles`, `voice_briefs`, `chapter_notes`, `series_bible`, `outline`, `scenes`, `rewrite_scene`,
+  `sound_design`), mit Herkunft
   für Verbindung und Modell. Die globale Betriebsart (`local`/`hybrid`/`external`) sperrt externe Ziele
   serverseitig; ein Projekt kann sie nicht aufheben. Standard nach Installation/Update: `local`; die
   frühere Ollama-Einstellung wird beim Start übernommen (`bootstrap.py`).
@@ -90,6 +91,22 @@ Paket `backend/hoerwerk/textai/`, Anleitung für Betreiber in [text-ki.md](text-
   Preistabelle; optionales hartes Projektlimit mit atomarer Reservierung der Obergrenze.
 * Tabellen: `textai_profiles`, `textai_secrets`, `textai_task_settings`, `textai_project_policies`,
   `textai_plans`, `textai_consents`, `textai_release_texts`, `textai_usage`, `textai_prices`.
+
+## Besetzungsabgleich
+
+`services/casting.py`, Router `api/routes_casting.py`, Oberfläche `features/steps/voices/CastingPanel.tsx`;
+Anleitung in [besetzung.md](besetzung.md).
+
+* **Abgleich** ohne Schemaänderung an Bibel oder Skript: Rollen ↔ Figuren der Serienbibel (Verknüpfung
+  `roles.bible_name`, gleicher Name, eindeutiger Teilname) ↔ Rollennamen der Szenen im Handlungsplan der
+  aktuellen Fassung; Status je Person aus der Stimme (`role_status`).
+* **Stimmvorgabe** je Rolle (`voice_instruct`, `voice_sample`, Herkunft `voice_brief_origin`): Regeln
+  (`rule_brief`) oder Text-KI-Aufgabe `voice_briefs` (Plan/Freigabe wie alle Text-KI-Aufgaben,
+  Quellenstand `brief_fingerprint`, extern nur Freigabefassung der Bibel bzw. eigene Rollenangaben).
+* **Stimmen entwerfen** erzeugt je Rolle einen gewöhnlichen `voice_design`-Auftrag (Schwerlast-Semaphor,
+  Deduplizierung je Stimme); Auswahl und Bestätigung bleiben manuell.
+* **Rückkopplung:** `Outline.new_characters` → `ensure_outline_roles` (+ Regelvorgabe) im Auftrag
+  `outline`; Live-Ereignis `roles` lädt Abgleich und Hinweise in Schritt 4 und 5 neu.
 
 ## Hörspiel-Soundstudio
 

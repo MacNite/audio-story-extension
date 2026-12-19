@@ -433,6 +433,15 @@ def run(api: Api) -> None:
     api.wait(api.post(f"/api/projects/{pid}/bible/generate"), "Serienbibel")
     bible = api.get(f"/api/projects/{pid}/bible")
     ok("Serienbibel erstellt", bool(bible["content"]) and bible["content"].get("characters"))
+    # Besetzungsabgleich: Rollen und Bibel-Figuren in einer Liste, jede Rolle ist besetzt
+    cast = api.get(f"/api/projects/{pid}/casting")
+    cast_roles = [x for x in cast["persons"] if x["role_id"]]
+    ok(
+        "Besetzungsabgleich listet alle Rollen",
+        {x["name"] for x in cast_roles} == {r["name"] for r in roles}
+        and all(x["status"] == "ready" for x in cast_roles),
+        cast["summary"],
+    )
     ver = api.post(
         f"/api/projects/{pid}/script/versions",
         {
@@ -458,6 +467,8 @@ def run(api: Api) -> None:
         (len(v["chapters"]), len(v["blocks"])),
     )
     ok("Keine Regie im gesprochenen Text", all("[" not in bl["text"] for bl in v["blocks"]))
+    cast = api.get(f"/api/projects/{pid}/casting")
+    ok("Skript ohne offene Besetzung", cast["summary"]["script_missing"] == 0, cast["summary"])
     ok(
         "Laufzeitschätzung und Besetzung",
         v["stats"]["seconds"] > 0 and not v["stats"]["missing_casting"],

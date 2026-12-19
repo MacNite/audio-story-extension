@@ -1,7 +1,9 @@
 # Text-KI: lokal, hybrid oder extern
 
-Hörwerk nutzt eine Text-KI für sechs Aufgaben: **Rollen vorschlagen**, **Kapitel analysieren**,
-**Serienbibel zusammenführen**, **Handlung planen**, **Szenen schreiben** und **Szene überarbeiten**.
+Hörwerk nutzt eine Text-KI für acht Aufgaben: **Rollen vorschlagen**, **Stimmen beschreiben**
+(Stimmvorgaben im [Besetzungsabgleich](besetzung.md)), **Kapitel analysieren**, **Serienbibel
+zusammenführen**, **Handlung planen**, **Szenen schreiben**, **Szene überarbeiten** und **Vertonung
+planen** (Soundstudio, [soundstudio.md](soundstudio.md)).
 Alles andere – Transkription (faster-whisper), Sprechertrennung (sherpa-onnx), Stimmen (Qwen3-TTS, Piper),
 Mischung und Export (FFmpeg) – läuft **immer auf dem eigenen Server**. Audio, Hörproben, Stimmprofile,
 Dateinamen, interne Pfade und Zugangsdaten werden nie an eine Text-KI übertragen.
@@ -187,7 +189,7 @@ Datenumfang je Projekt:
 | Datenumfang | erlaubt extern |
 |---|---|
 | Nur lokal (Standard) | nichts |
-| Nur geprüfte Zusammenfassungen und Schreibvorgaben | Handlung planen, Szenen schreiben, Szene überarbeiten |
+| Nur geprüfte Zusammenfassungen und Schreibvorgaben | Stimmen beschreiben, Handlung planen, Szenen schreiben, Szene überarbeiten, Vertonung planen |
 | Auch genehmigte Transkriptausschnitte | zusätzlich Rollen vorschlagen, Kapitel analysieren, Serienbibel zusammenführen |
 
 ## Freigabe und Widerruf

@@ -170,11 +170,18 @@ def outline(system: str, user: str) -> dict[str, Any]:
                 ],
             }
         )
-    return {
+    result: dict[str, Any] = {
         "title": "Das Licht von Sandvik",
         "logline": "Lena folgt der Spur des erloschenen Lichts.",
         "chapters": chapters,
     }
+    # Nur wenn die Vorlage es verlangt: eine neue Figur (Rückkopplung zur Besetzung testen)
+    if "neue figur" in user.lower() and "Greta Holm" not in names:
+        result["new_characters"] = [
+            {"name": "Greta Holm", "description": "Hafenmeisterin, um die sechzig, resolut, raue Stimme."}
+        ]
+        chapters[0]["scenes"][0]["roles"] = [*names[:2], "Greta Holm"]
+    return result
 
 
 def scene(user: str) -> dict[str, Any]:
@@ -292,6 +299,31 @@ def sound_plan(user: str) -> dict[str, Any]:
     return {"events": events[:12], "silent_scene": not events}
 
 
+def voice_briefs(user: str) -> dict[str, Any]:
+    """Antwort für „Stimmbeschreibungen“: Zeilen ``F1 | Name | Art | Beschreibung`` auswerten."""
+    briefs = []
+    for ln in _data(user).splitlines():
+        parts = [x.strip() for x in ln.split(" | ")]
+        if len(parts) < 4 or not re.match(r"^F\d+$", parts[0]):
+            continue
+        ref, name, kind, desc = parts[0], parts[1], parts[2], parts[3]
+        if kind == "Erzähler":
+            instruct = "Ruhige, warme Erzählstimme mittleren Alters, gleichmäßiges Tempo, klare Aussprache."
+            sample = "Es war ein stiller Abend, und über dem Hafen lag ein feiner Nebel."
+        else:
+            low = desc.lower()
+            who = (
+                "Weibliche"
+                if any(w in low for w in ("frau", "meisterin", "mädchen", "enkelin"))
+                else "Männliche"
+            )
+            age = "ältere" if any(w in low for w in ("sechzig", "alt", "großvater")) else "junge"
+            instruct = f"{who}, {age} Stimme, lebendig und deutlich, leicht norddeutsch gefärbt."
+            sample = f"Ich bin {name.split()[0]}, und heute Nacht finden wir heraus, was hier vor sich geht."
+        briefs.append({"ref": ref, "instruct": instruct, "sample": sample})
+    return {"briefs": briefs}
+
+
 def answer(title: str, system: str, user: str) -> str:
     with _lock:
         CALLS[title] = CALLS.get(title, 0) + 1
@@ -312,6 +344,8 @@ def answer(title: str, system: str, user: str) -> str:
         return json.dumps(scene(user), ensure_ascii=False)
     if title == "Vertonungsplan":
         return json.dumps(sound_plan(user), ensure_ascii=False)
+    if title == "Stimmbeschreibungen":
+        return json.dumps(voice_briefs(user), ensure_ascii=False)
     if title == "SchemaTest":
         return json.dumps({"ort": "Möwenhausen", "figuren": ["Frieda", "Jonte"], "stimmung": "heiter"})
     return "{}"

@@ -147,10 +147,12 @@ test('Vorlage „Lokal analysieren, extern schreiben“ nur nach Vorschau und Sp
   await tpl.getByTestId('template-profile').selectOption(providerId)
   await tpl.getByTestId('template-preview').click()
   const preview = page.getByTestId('change-preview')
-  // Sieben Aufgaben inkl. „Vertonung planen“ (Soundstudio) – die Geräuschanalyse bleibt in der Vorlage lokal
-  await expect(preview.getByTestId('change-row')).toHaveCount(7)
+  // Acht Aufgaben inkl. „Stimmen beschreiben“ (Besetzung) und „Vertonung planen“ (Soundstudio) –
+  // beide bleiben in der Vorlage lokal
+  await expect(preview.getByTestId('change-row')).toHaveCount(8)
   await expect(preview.locator('[data-testid="change-row"][data-task="outline"]')).toContainText(PROVIDER)
   await expect(preview.locator('[data-testid="change-row"][data-task="chapter_notes"]')).toContainText('Lokal')
+  await expect(preview.locator('[data-testid="change-row"][data-task="voice_briefs"]')).toContainText('Lokal')
   await expect(preview.locator('[data-testid="change-row"][data-task="sound_design"]')).toContainText('Lokal')
   // Vorschau allein ändert nichts
   const before = await api.get<{ tasks: Array<{ task: string; profile_id: string | null }> }>('/api/textai')

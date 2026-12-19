@@ -38,6 +38,7 @@ JOB_KINDS: dict[str, JobKind] = {
         JobKind("transcribe", "asr", True, "Transkription"),
         JobKind("diarize", "asr", True, "Sprecher erkennen"),
         JobKind("suggest_roles", "llm", True, "Rollennamen vorschlagen"),
+        JobKind("voice_briefs", "llm", True, "Stimmen beschreiben"),
         JobKind("bible", "llm", True, "Serienbibel erstellen"),
         JobKind("outline", "llm", True, "Handlungsplan erstellen"),
         JobKind("scenes", "llm", True, "Szenen schreiben"),

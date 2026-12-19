@@ -105,9 +105,9 @@ test('Text-KI-Einrichtung mobil: Anbieter, Aufgaben als beschriftete Formulare',
 
   await page.getByTestId('setup-tab-ki-aufgaben').click()
   await expect(page).toHaveURL(/#ki-aufgaben$/)
-  // Mobil keine Tabelle, sondern beschriftete Formulare: globaler Standard plus sieben Aufgaben
+  // Mobil keine Tabelle, sondern beschriftete Formulare: globaler Standard plus acht Aufgaben
   await expect(page.getByTestId('task-table')).toHaveCount(0)
-  for (const t of ['suggest_roles', 'chapter_notes', 'series_bible', 'outline', 'scenes', 'rewrite_scene', 'sound_design']) {
+  for (const t of ['suggest_roles', 'voice_briefs', 'chapter_notes', 'series_bible', 'outline', 'scenes', 'rewrite_scene', 'sound_design']) {
     await expect(page.locator(`section[data-testid="task-row"][data-task="${t}"]`)).toHaveCount(1)
   }
   await expect(page.locator('section[data-testid="task-row"][data-task="outline"]').getByLabel('Verbindung')).toBeVisible()
