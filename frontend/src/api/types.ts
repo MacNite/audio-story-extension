@@ -472,6 +472,55 @@ export interface Bible {
   edited: boolean
   stale: boolean
   updated_at?: string
+  provenance?: { manual?: boolean; external_chat?: boolean; [k: string]: unknown }
+}
+
+/** Externer Chat: Auftragspaket für einen beliebigen Chat, Antwort als JSON zurück. */
+export type ExternalTask = 'outline' | 'chapter' | 'scene' | 'bible'
+
+export interface ExternalExportBody {
+  task: ExternalTask
+  chapter_index?: number | null
+  scene_id?: string | null
+  instruction?: string
+  only_missing?: boolean
+  ack: boolean
+}
+
+export interface ExternalPackage {
+  task: ExternalTask
+  filename: string
+  markdown: string
+  categories: string[]
+  scene_ids: string[]
+}
+
+export interface ExternalImportBody {
+  task: ExternalTask
+  chapter_index?: number | null
+  scene_id?: string | null
+  text: string
+  replace_existing?: boolean
+}
+
+export type ExternalImportResult =
+  | {
+      ok: true
+      task: ExternalTask
+      written?: string[]
+      skipped?: string[]
+      missing?: string[]
+      chapters?: number
+      renamed_scene_ids?: number
+      bible_version?: number
+      version?: ScriptVersionDetail
+    }
+  | { ok: false; problems: string[]; correction_prompt: string }
+
+export interface ExternalTaskInfo {
+  id: ExternalTask
+  label: string
+  categories: string[]
 }
 
 export type ScriptStatus = 'draft' | 'approved' | 'archived'
@@ -511,6 +560,7 @@ export interface Outline {
   logline?: string
   chapters?: ChapterOutline[]
   running_summary?: Record<string, string>
+  provenance?: { external_chat?: boolean; [k: string]: unknown }
 }
 
 export interface ScriptChapter {

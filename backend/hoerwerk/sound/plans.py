@@ -147,6 +147,13 @@ def ensure_plan(db: Session, project: Project, v: ScriptVersion) -> SoundPlan:
     plan = latest_plan(db, project.id, v.id)
     if plan is not None:
         return plan
+    # Nach der Skriptfreigabe legt die automatische Planung (Worker) den Plan womöglich gleichzeitig an:
+    # Projektzeile sperren und erneut prüfen – sonst doppelte Plannummer (Eindeutigkeitsfehler) oder
+    # zwei Pläne für dieselbe Fassung.
+    db.execute(select(Project.id).where(Project.id == project.id).with_for_update())
+    plan = latest_plan(db, project.id, v.id)
+    if plan is not None:
+        return plan
     settings = project_settings(db, project)
     prev = latest_plan(db, project.id)  # Vorgänger bestimmen, bevor der neue Plan existiert
     number = (

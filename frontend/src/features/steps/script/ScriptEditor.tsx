@@ -10,7 +10,7 @@ import {
 import { missingCasting, SCRIPT_STATUS_LABEL } from './scriptLogic'
 import { SortableContext, arrayMove, sortableKeyboardCoordinates, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Clock, FileText, ListTree, Pencil, Plus, Sparkles, Trash2, Wand2 } from 'lucide-react'
+import { AlertTriangle, Clock, FileText, ListTree, MessagesSquare, Pencil, Plus, Sparkles, Trash2, Wand2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { scriptApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
@@ -31,6 +31,7 @@ import { useSynced } from '../../../hooks/useSynced'
 import { cn } from '../../../lib/cn'
 import { formatDuration, formatNumber } from '../../../lib/format'
 import { BlockCard } from './BlockCard'
+import { ExternalChatDialog } from './ExternalChatDialog'
 
 
 function StatsBar({ version, roles }: { version: ScriptVersionDetail; roles: Role[] }) {
@@ -270,6 +271,7 @@ function SceneGroup({
   children: React.ReactNode
 }) {
   const [open, setOpen] = useState(false)
+  const [external, setExternal] = useState(false)
   const [rewriteError, setRewriteError] = useState<unknown>(null)
   const ai = useAiStart()
   const rewrite = (instruction: string) => {
@@ -295,6 +297,18 @@ function SceneGroup({
               Szene neu schreiben
             </Button>
           ) : null}
+          {editable && summary ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<MessagesSquare className="size-3.5" aria-hidden />}
+              onClick={() => setExternal(true)}
+              title="Szene in einem externen Chat neu schreiben lassen (ohne API)"
+              data-testid="scene-external-chat"
+            >
+              Externer Chat
+            </Button>
+          ) : null}
         </div>
       ) : null}
       {rewriteJob && (running || rewriteJob.status === 'failed') ? <InlineJob job={rewriteJob} /> : null}
@@ -310,6 +324,9 @@ function SceneGroup({
         versionId={version.id}
         sceneId={sceneId}
       />
+      {external ? (
+        <ExternalChatDialog open={external} onOpenChange={setExternal} projectId={projectId} version={version} initialTask="scene" sceneId={sceneId} />
+      ) : null}
       {ai.dialog}
     </section>
   )
@@ -448,6 +465,13 @@ export function ChapterEditor({
 }
 
 /** Werkzeugleiste einer Fassung: Titel, Status, Handlungsplan/Szenen erzeugen. */
+/** Erstes Kapitel des Plans mit noch ungeschriebenen Szenen (sonst das erste). */
+function firstOpenChapter(version: ScriptVersionDetail): number {
+  const written = new Set(version.blocks.map((b) => b.scene_id).filter(Boolean))
+  const i = (version.outline.chapters ?? []).findIndex((c) => c.scenes.some((s) => !written.has(s.id)))
+  return Math.max(0, i)
+}
+
 export function VersionHeader({
   projectId,
   version,
@@ -471,6 +495,7 @@ export function VersionHeader({
   const [title, setTitle] = useSynced(version.title)
   const [del, setDel] = useState(false)
   const [regenAsk, setRegenAsk] = useState(false)
+  const [external, setExternal] = useState(false)
   const [aiError, setAiError] = useState<unknown>(null)
   const aiOutline = useAiStart()
   const aiScenes = useAiStart()
@@ -567,6 +592,17 @@ export function VersionHeader({
           >
             {writtenScenes && writtenScenes < totalScenes ? 'Fehlende Szenen schreiben' : 'Szenen schreiben'}
           </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<MessagesSquare className="size-3.5" aria-hidden />}
+            disabled={outlineRunning || scenesRunning}
+            onClick={() => setExternal(true)}
+            title="Handlungsplan oder Szenen in einem externen Chat schreiben lassen (ohne API)"
+            data-testid="external-chat"
+          >
+            Externer Chat
+          </Button>
           {totalScenes ? (
             <span className="text-xs text-muted">
               {writtenScenes} von {totalScenes} Szenen geschrieben
@@ -601,6 +637,16 @@ export function VersionHeader({
       {aiScenes.dialog}
       {addChapter.error ? <ErrorBox error={addChapter.error} compact /> : null}
       <OutlineView version={version} editable={editable} projectId={projectId} />
+      {external ? (
+        <ExternalChatDialog
+          open={external}
+          onOpenChange={setExternal}
+          projectId={projectId}
+          version={version}
+          initialTask={hasOutline ? 'chapter' : 'outline'}
+          initialChapter={firstOpenChapter(version)}
+        />
+      ) : null}
 
       <ConfirmDialog
         open={del}

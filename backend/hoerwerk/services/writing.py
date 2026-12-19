@@ -353,9 +353,10 @@ def template_text(settings: dict[str, Any], role_names: list[str]) -> str:
     return "\n".join(lines)
 
 
-def make_outline(
-    client: TextClient, bible: dict[str, Any], settings: dict[str, Any], role_names: list[str]
-) -> Outline:
+def outline_prompt(
+    bible: dict[str, Any], settings: dict[str, Any], role_names: list[str], *, bible_chars: int | None = None
+) -> tuple[str, str, int]:
+    """(system, user, Antwortreserve) für den Handlungsplan. ``bible_chars=None``: Bibel ungekürzt."""
     chapters = int(settings.get("chapters") or 2)
     minutes = float(settings.get("target_minutes") or 10)
     words_total = int(minutes * 140)
@@ -369,36 +370,41 @@ def make_outline(
     )
     reserve = 500 + 700 * chapters
     template = data_block(template_text(settings, role_names))
-    overhead = estimate_tokens(system + template) + 900  # Anweisungen + Antwortschema
-    bible_chars = int(max(800, client.num_ctx - reserve - overhead) * 3.2)
-    user = "Serienbibel:\n" + data_block(_fit_json(bible, bible_chars)) + "\nVorlage:\n" + template
+    if bible_chars is None:
+        bible_txt = json.dumps(bible, ensure_ascii=False, indent=1)
+    else:
+        bible_txt = _fit_json(bible, bible_chars)
+    user = "Serienbibel:\n" + data_block(bible_txt) + "\nVorlage:\n" + template
+    return system, user, reserve
+
+
+def outline_problems(o: Outline, settings: dict[str, Any], role_names: list[str]) -> list[str]:
+    """Fachregeln für den Handlungsplan – gleich für Modell, externe Anbieter und den externen Chat."""
+    chapters = int(settings.get("chapters") or 2)
     names = {_norm(n) for n in role_names}
+    problems = []
+    if len(o.chapters) != chapters:
+        problems.append(f"Es müssen genau {chapters} Kapitel sein, nicht {len(o.chapters)}")
+    new = {_norm(c.name) for c in o.new_characters}
+    if "" in new:
+        problems.append("new_characters: Name fehlt")
+    seen: set[str] = set()
+    for ch in o.chapters:
+        for sc in ch.scenes:
+            if sc.id in seen:
+                problems.append(f"Szenen-ID {sc.id} doppelt")
+            seen.add(sc.id)
+            for r in sc.roles:
+                if _norm(r) not in names and _norm(r) not in new:
+                    problems.append(
+                        f"Unbekannte Rolle {r!r} in Szene {sc.id} (verfügbare Rolle verwenden oder in "
+                        "new_characters anlegen)"
+                    )
+    return problems
 
-    def validate(o: Outline) -> list[str]:
-        problems = []
-        if len(o.chapters) != chapters:
-            problems.append(f"Es müssen genau {chapters} Kapitel sein, nicht {len(o.chapters)}")
-        new = {_norm(c.name) for c in o.new_characters}
-        if "" in new:
-            problems.append("new_characters: Name fehlt")
-        seen: set[str] = set()
-        for ch in o.chapters:
-            for sc in ch.scenes:
-                if sc.id in seen:
-                    problems.append(f"Szenen-ID {sc.id} doppelt")
-                seen.add(sc.id)
-                for r in sc.roles:
-                    if _norm(r) not in names and _norm(r) not in new:
-                        problems.append(
-                            f"Unbekannte Rolle {r!r} in Szene {sc.id} (verfügbare Rolle verwenden oder in "
-                            "new_characters anlegen)"
-                        )
-        return problems
 
-    o = client.chat_json(
-        system, user, Outline, validate=validate, temperature=0.6, seed=23, output_reserve=reserve
-    )
-    # Bereits vorhandene Rollen sind keine neuen Figuren; Schreibweise der Szenen an die Rolle angleichen
+def finalize_outline(o: Outline, role_names: list[str]) -> Outline:
+    """Nach erfolgreicher Prüfung: vorhandene Rollen sind keine neuen Figuren; Schreibweise angleichen."""
     canon = {_norm(n): n for n in role_names}
     fresh: dict[str, NewCharacter] = {}
     for c in o.new_characters:
@@ -411,8 +417,57 @@ def make_outline(
     return o
 
 
-def write_scene(
-    client: TextClient,
+def make_outline(
+    client: TextClient, bible: dict[str, Any], settings: dict[str, Any], role_names: list[str]
+) -> Outline:
+    # Budget für die Bibel: Kontextfenster abzüglich Antwortreserve, Anweisungen, Vorlage und Schema
+    system, user0, reserve = outline_prompt({}, settings, role_names, bible_chars=0)
+    overhead = estimate_tokens(system + user0) + 900  # Anweisungen + Antwortschema
+    bible_chars = int(max(800, client.num_ctx - reserve - overhead) * 3.2)
+    system, user, reserve = outline_prompt(bible, settings, role_names, bible_chars=bible_chars)
+    o = client.chat_json(
+        system,
+        user,
+        Outline,
+        validate=lambda o: outline_problems(o, settings, role_names),
+        temperature=0.6,
+        seed=23,
+        output_reserve=reserve,
+    )
+    return finalize_outline(o, role_names)
+
+
+def scene_system(settings: dict[str, Any]) -> str:
+    return (
+        "Du schreibst eine Szene eines deutschsprachigen Hörspiels. Gib die Szene als Folge von Blöcken aus: "
+        "role = exakter Rollenname, text = nur der gesprochene Text, direction = Regieanweisung (wird NIE "
+        "vorgelesen; keine Regie in text, keine eckigen Klammern in text), pause_ms = Pause danach. "
+        f"Ton: {settings.get('tone') or 'passend zur Vorlage'}. "
+        f"Perspektive: {settings.get('perspective') or 'frei'}. "
+        f"Zielgruppe: {settings.get('audience') or 'allgemein'}."
+    )
+
+
+def block_problems(blocks: list[SceneBlock], role_names: list[str], prefix: str = "") -> list[str]:
+    """Fachregeln je Block – gleich für lokales Modell, externe Anbieter und den externen Chat."""
+    names = {_norm(n) for n in role_names}
+    problems = []
+    for i, b in enumerate(blocks):
+        if _norm(b.role) not in names:
+            problems.append(f"{prefix}Block {i}: unbekannte Rolle {b.role!r}")
+        if "[" in b.text or "]" in b.text:
+            problems.append(f"{prefix}Block {i}: Regie gehört in direction, nicht in text")
+    return problems
+
+
+def canonical_roles(blocks: list[SceneBlock], role_names: list[str]) -> None:
+    """Rollennamen in exakter Schreibweise übernehmen (nach erfolgreicher Prüfung)."""
+    names = {_norm(n): n for n in role_names}
+    for b in blocks:
+        b.role = names[_norm(b.role)]
+
+
+def scene_request(
     *,
     bible: dict[str, Any],
     outline: dict[str, Any],
@@ -424,19 +479,13 @@ def write_scene(
     fixed_blocks: list[dict[str, Any]] | None = None,
     removed_texts: list[str] | None = None,
     instruction: str = "",
-) -> Scene:
-    names = {_norm(n): n for n in role_names}
+    num_ctx: int | None = None,
+) -> tuple[str, str, int]:
+    """(system, user, Antwortreserve) für eine Szene. ``num_ctx=None``: Bibel ungekürzt (externer Chat)."""
     target = int(scene.get("target_words", 250) or 250)
     # Antwort: Wörter → Tokens plus JSON-Gerüst je Block
     reserve = int(target * 2.2) + 600
-    system = (
-        "Du schreibst eine Szene eines deutschsprachigen Hörspiels. Gib die Szene als Folge von Blöcken aus: "
-        "role = exakter Rollenname, text = nur der gesprochene Text, direction = Regieanweisung (wird NIE "
-        "vorgelesen; keine Regie in text, keine eckigen Klammern in text), pause_ms = Pause danach. "
-        f"Ton: {settings.get('tone') or 'passend zur Vorlage'}. "
-        f"Perspektive: {settings.get('perspective') or 'frei'}. "
-        f"Zielgruppe: {settings.get('audience') or 'allgemein'}."
-    )
+    system = scene_system(settings)
     fixed = ""
     if fixed_blocks:
         fixed = (
@@ -458,24 +507,54 @@ def write_scene(
         f"Zusätzliche Anweisung des Nutzers: {instruction[:500]}\n" if instruction else ""
     )
     # Rollen, Vorgeschichte und Anweisungen haben Vorrang; die Bibel bekommt den verbleibenden Platz
-    overhead = estimate_tokens(system + head + tail) + 700  # + Antwortschema
-    bible_chars = int(max(300, client.num_ctx - reserve - overhead) * 3.2)
-    user = head + f"Serienbibel (Auszug):\n{data_block(_fit_json(bible, bible_chars))}\n" + tail
+    if num_ctx is None:
+        bible_txt = json.dumps(bible, ensure_ascii=False, indent=1)
+        label = "Serienbibel"
+    else:
+        overhead = estimate_tokens(system + head + tail) + 700  # + Antwortschema
+        bible_txt = _fit_json(bible, int(max(300, num_ctx - reserve - overhead) * 3.2))
+        label = "Serienbibel (Auszug)"
+    user = head + f"{label}:\n{data_block(bible_txt)}\n" + tail
+    return system, user, reserve
 
-    def validate(sc: Scene) -> list[str]:
-        problems = []
-        for i, b in enumerate(sc.blocks):
-            if _norm(b.role) not in names:
-                problems.append(f"Block {i}: unbekannte Rolle {b.role!r}")
-            if "[" in b.text or "]" in b.text:
-                problems.append(f"Block {i}: Regie gehört in direction, nicht in text")
-        return problems
 
-    result = client.chat_json(
-        system, user, Scene, validate=validate, temperature=0.75, seed=29, output_reserve=reserve
+def write_scene(
+    client: TextClient,
+    *,
+    bible: dict[str, Any],
+    outline: dict[str, Any],
+    chapter_title: str,
+    scene: dict[str, Any],
+    running_summary: str,
+    role_names: list[str],
+    settings: dict[str, Any],
+    fixed_blocks: list[dict[str, Any]] | None = None,
+    removed_texts: list[str] | None = None,
+    instruction: str = "",
+) -> Scene:
+    system, user, reserve = scene_request(
+        bible=bible,
+        outline=outline,
+        chapter_title=chapter_title,
+        scene=scene,
+        running_summary=running_summary,
+        role_names=role_names,
+        settings=settings,
+        fixed_blocks=fixed_blocks,
+        removed_texts=removed_texts,
+        instruction=instruction,
+        num_ctx=client.num_ctx,
     )
-    for b in result.blocks:
-        b.role = names[_norm(b.role)]
+    result = client.chat_json(
+        system,
+        user,
+        Scene,
+        validate=lambda sc: block_problems(sc.blocks, role_names),
+        temperature=0.75,
+        seed=29,
+        output_reserve=reserve,
+    )
+    canonical_roles(result.blocks, role_names)
     return result
 
 

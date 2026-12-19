@@ -247,6 +247,11 @@ export function BlockCard({
             </option>
           ))}
         </Select>
+        {block.origin === 'external' ? (
+          <Badge tone="neutral" title="Aus einem externen Chat übernommen">
+            Externer Chat
+          </Badge>
+        ) : null}
         {block.manual ? (
           <Badge tone="info" icon={<Hand className="size-3" aria-hidden />} title="Manuell bearbeitet – bleibt beim Neuschreiben der Szene erhalten">
             Manuell

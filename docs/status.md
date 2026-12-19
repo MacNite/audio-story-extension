@@ -1,6 +1,7 @@
 # Stand und offene Punkte
 
-Stand: 19.12.2026 · Zweig `claude/festive-hamilton-5vutp8` · Version 0.1.0 · Besetzungsabgleich mit
+Stand: 19.12.2026 · Zweig `claude/quirky-thompson-mmqlax` · Version 0.1.0 · „Externer Chat“: Schreibaufgaben
+ohne API über ein Markdown-Paket und geprüften JSON-Import ([text-ki.md](text-ki.md#ohne-api-externer-chat-kopieren-und-einfügen)); davor Besetzungsabgleich mit
 Stimmvorgaben und Rückkopplung aus Serienbibel und Handlungsplan ([besetzung.md](besetzung.md)); davor
 optionales Hörspiel-Soundstudio mit Freesound und Openverse ([soundstudio.md](soundstudio.md)), Download aller Hörproben, einstellbare
 Höchstzahl erkannter Sprecher; davor Benutzerverwaltung mit privaten
@@ -25,12 +26,26 @@ als geprüft steht, gilt als nicht geprüft.
 | Sicherheit | Anmeldung (Argon2), Sitzungscookie HttpOnly/SameSite=strict, CSRF-Token + Origin-Prüfung, Anmeldebremse (auch ohne Valkey, nicht per `X-Forwarded-For` umgehbar), Passwortwechsel beendet andere Sitzungen, Pfadauflösung gegen Ausbrüche, keine Inhalte in Logs, Testmodus überall sichtbar |
 | Bereitstellung | Vier Images (web, api, worker-asr, worker-tts), Compose für lokalen Build, TrueNAS-YAML mit Registry-Images (intern/extern/ohne Ollama), nur `web` veröffentlicht, UID 568, `read_only`, `cap_drop: ALL`; Secrets-Verzeichnis schreibgeschützt nur in `api`/`worker`; `deploy/compose.offline.yaml` sperrt per Netzwerkregel jeden Internetzugang außer `web` |
 | Text-KI-Anbieter | Betriebsarten „Nur lokal“ (Standard nach Installation/Update), „Hybrid“, „Text-KI extern“; fünf Adapter: Ollama, OpenAI (Responses API, `store: false`, strikte Schemata), Anthropic (Messages API), Google Gemini, OpenAI-kompatibel. Einrichtung → KI-Anbieter (Verbindungen, Verbindungstest, Modelle abrufen/suchen/manuell, Ollama-Download nur lokal, Schematest mit Kostenvorschau nach Bestätigung, Bearbeiten/Deaktivieren/Löschen mit Liste der Betroffenen, Schlüssel ersetzen/entfernen) · Aufgabenzuordnung für sechs Aufgaben (Standard, „Für alle übernehmen“ mit Vorschau, Vorlagen erst nach Vorschau und Speichern, nie mit Freigabe) · Projekt → KI-Einstellungen (Erben/Überschreiben/Zurücksetzen, Herkunft, Datenumfang, Projektlimit) · Zielzeile mit Kosten vor jedem KI-Knopf · Übertragungsvorschau mit „Abbrechen“, „Nur diesen Auftrag freigeben“, „Für diese Aufgabe im Projekt merken“ · Widerruf · Abhilfen („Schlüssel ersetzen“, „Modell wechseln“, „Lokal fortsetzen“ u. a.) · Verbrauch und Preise mit getrennter Schätzung/Meldung/„nicht verfügbar“ und versionierter Preistabelle · Übernahme der bisherigen Ollama-Einstellung · Betrieb ohne Ollama |
+| Externer Chat (ohne API) | Auftragspaket (Markdown) für Handlungsplan, Szenen eines Kapitels, einzelne Szene und Serienbibel mit denselben Anweisungen und Schemas wie die eingebaute Text-KI (Bibel ungekürzt), Ausgabe nur nach Bestätigung der Datenarten und mit Berechtigung „Externe Text-KI“, Prüfung des Pakets mit dem Ausgangswächter (Datenumfang „Zusammenfassungen“); JSON-Import mit denselben Fachregeln, Teilergebnissen, Korrektur-Prompt bei Fehlern; Herkunft `external` je Block bzw. `external_chat` bei Plan und Bibel; Übernahmelogik für Plan/Szenen gemeinsam mit den KI-Aufträgen (`services/script.py`) |
 | Text-KI-Sicherheit | Serverseitig erzwungene Betriebsart, Datenumfang und Freigabe (an den serverseitig berechneten Plan gebunden, Prüfung vor jeder Einzelanfrage), Ausgangswächter (kein Audio, keine Stimmprofile, Pfade oder Zugangsdaten, keine „nur Stimme“-Quellen), Zielschutz (feste HTTPS-Cloud-Ziele, Freigabeliste für eigene Server mit Host und Port, Prüfung der tatsächlich aufgelösten Adresse, keine Weiterleitungen, keine Proxy-Umgebung), Schlüssel als Secret-Datei/Umgebungsvariable mit festem Präfix oder verschlüsselte Webeingabe (Fernet + HKDF, Schlüssel-ID, gebunden an Profil und Ziel; Eingabe nur mit Master-Schlüssel und HTTPS bzw. Loopback), Bereinigung fremder Fehlertexte, Rotation `python -m hoerwerk textai-rotate-key` |
 | Benutzerverwaltung | Rollen Administration/Bearbeitung, Berechtigung „Externe Text-KI“ je Konto, eigenes Passwort beim ersten Anmelden, Sperren (beendet Sitzungen und Live-Verbindungen), Passwort zurücksetzen, Löschen mit Übertragung der Projekte, immer mindestens ein aktives Admin-Konto; Projekte privat (Standard für neue) oder geteilt, Verwalten durch Eigentum oder Administration; zentrale Sichtbarkeitsprüfung je geladener Zeile (`access.py`), Einrichtung/KI-Anbieter/Benutzer nur für Administration; Migration `0003` (bestehende Konten → Administration, bestehende Projekte → geteilt); `reset-password --admin` |
 
 ## Geprüft
 
-### Besetzungsabgleich (dieser Zweig, ohne Docker-Stack)
+### Externer Chat (dieser Zweig, ohne Docker-Stack)
+
+Lokal mit PostgreSQL 16, Redis, espeak-ng und FFmpeg; Docker-Images, Test-Stack und Playwright laufen in
+GitHub Actions (siehe „CI-Läufe“).
+
+| Prüfung | Ergebnis |
+| --- | --- |
+| Ruff (Prüfung + Format), Mypy (97 Dateien) | ohne Befund |
+| Pytest (Unit + Integration inkl. Gesamtablauf) | 287 bestanden (nach Zusammenführung mit dem Besetzungsabgleich, inkl. neuer Figuren über den externen Chat); neu `tests/unit/test_external_chat.py` (JSON-Erkennung, gemeinsame Fachregeln, gleiche Prompts) und `tests/integration/test_external_chat.py` (Bestätigung, Berechtigung, Ausgangswächter gegen Transkript/Dateiname, Plan → Kapitel → Szene → Bibel mit Korrektur, Teilergebnisse, manuelle Blöcke bleiben, freigegebene Fassung gesperrt) |
+| Frontend: ESLint, TypeScript, Vitest, Build | ohne Befund; 116 Tests, neu `externalChat.test.tsx` |
+| Oberfläche im Browser | Dialog manuell gegen `scripts/dev-local.sh` + `vite preview` durchgeklickt (Paket, Fehlerliste mit Korrektur-Prompt, Übernahme mit Teilergebnis); kein Playwright-Test für den Dialog |
+| Gleichzeitige Plananlage (Soundstudio) | CI-Lauf für `e20a894` scheiterte im API-Ablauf mit 500 bei `POST /sound/plan`: Skriptfreigabe startet die automatische Planung im Worker, die gleichzeitig `ensure_plan` aufruft → doppelte Plannummer. Behoben durch Sperre der Projektzeile mit erneuter Prüfung (`sound/plans.py`); Regressionstest `test_concurrent_plan_creation_yields_one_plan` scheitert ohne die Änderung mit genau diesem Fehler |
+
+### Besetzungsabgleich (früherer Zweig, ohne Docker-Stack)
 
 Lokal mit PostgreSQL 16, Redis und `scripts/dev-local.sh` (Testmodus, Test-Ollama, Mock für Freesound und
 Openverse); Docker-Images und der Compose-Test-Stack wurden lokal **nicht** gebaut.
@@ -44,7 +59,7 @@ Openverse); Docker-Images und der Compose-Test-Stack wurden lokal **nicht** geba
 | ESLint, TypeScript, Vitest (19 Dateien, 113 Tests), Produktions-Build | ohne Befund |
 | Playwright Desktop + Mobil gegen `vite preview` und den laufenden Stack, Reihenfolge wie in CI (nach dem API-Ablauf) | 41 bestanden (neu: `workflow.zbesetzung.desktop.spec.ts` – Figuren erkennen, ausblenden, als Rolle anlegen, Vorgabe bearbeiten, zwei Stimmen entwerfen, bestätigen, Hinweis in Schritt 5) |
 
-### Hörspiel-Soundstudio, Downloads, Sprecher-Höchstzahl (dieser Zweig, ohne Docker-Stack)
+### Hörspiel-Soundstudio, Downloads, Sprecher-Höchstzahl (früherer Zweig, ohne Docker-Stack)
 
 Lokal mit PostgreSQL 16, Redis und `scripts/dev-local.sh` (Testmodus, Test-Ollama, Mock für Freesound und
 Openverse); Docker-Images und der Compose-Test-Stack wurden lokal **nicht** gebaut, sondern in GitHub Actions

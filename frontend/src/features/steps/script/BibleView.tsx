@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { BookOpen, Pencil, Plus, RefreshCw, Trash2, UserPlus } from 'lucide-react'
+import { BookOpen, MessagesSquare, Pencil, Plus, RefreshCw, Trash2, UserPlus } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { castingApi, scriptApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
@@ -18,6 +18,7 @@ import { useSave } from '../../../hooks/useSave'
 import { formatDateTime } from '../../../lib/format'
 import { STATUS_TONE } from '../voices/castingLogic'
 import { useCastingHint } from '../voices/useCastingHint'
+import { ExternalChatDialog } from './ExternalChatDialog'
 
 const EMPTY: BibleContent = {
   premise: '',
@@ -154,6 +155,7 @@ function BibleEditor({ projectId, initial, onClose }: { projectId: string; initi
 export function BibleView({ projectId, bible, job }: { projectId: string; bible: Bible | undefined; job: Job | null }) {
   const [editing, setEditing] = useState(false)
   const [forceAsk, setForceAsk] = useState(false)
+  const [external, setExternal] = useState(false)
   const [genError, setGenError] = useState<unknown>(null)
   const ai = useAiStart()
   const generate = (force: boolean) => {
@@ -194,10 +196,23 @@ export function BibleView({ projectId, bible, job }: { projectId: string; bible:
         </h2>
         {bible?.version ? <Badge>Version {bible.version}</Badge> : null}
         {bible?.edited ? <Badge tone="info">Manuell bearbeitet</Badge> : null}
+        {bible?.provenance?.external_chat ? <Badge tone="neutral">Externer Chat</Badge> : null}
         {bible?.stale ? <Badge tone="warning">Veraltet</Badge> : null}
         {c && !editing ? (
           <Button size="sm" icon={<Pencil className="size-3.5" aria-hidden />} onClick={() => setEditing(true)}>
             Bearbeiten
+          </Button>
+        ) : null}
+        {c && !editing ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<MessagesSquare className="size-3.5" aria-hidden />}
+            onClick={() => setExternal(true)}
+            title="Serienbibel in einem externen Chat überarbeiten lassen (ohne API)"
+            data-testid="bible-external-chat"
+          >
+            Externer Chat
           </Button>
         ) : null}
         <Button
@@ -224,6 +239,7 @@ export function BibleView({ projectId, bible, job }: { projectId: string; bible:
       {job && (running || job.status === 'failed') ? <InlineJob job={job} /> : null}
       {genError ? <ErrorBox error={genError} onRetry={start} /> : null}
       {ai.dialog}
+      {external ? <ExternalChatDialog open={external} onOpenChange={setExternal} projectId={projectId} initialTask="bible" /> : null}
 
       {editing ? (
         <BibleEditor projectId={projectId} initial={c ?? EMPTY} onClose={() => setEditing(false)} />
