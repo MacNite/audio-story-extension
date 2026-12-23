@@ -9,12 +9,26 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from .. import jobs
+from ..config import get_settings
+from ..engines import catalog
 from ..errors import NotFound, UserFacingError
-from ..models import Role, Segment, Source, Speaker, SpeakerClip, SpeakerMatch, VoiceProfile, utcnow
+from ..models import (
+    Project,
+    Role,
+    Segment,
+    Source,
+    Speaker,
+    SpeakerClip,
+    SpeakerMatch,
+    VoiceProfile,
+    utcnow,
+)
 from ..serializers import job_to_dict
-from ..services import casting
+from ..services import casting, isolation, review
+from ..services import identities as idn
+from ..services import roles as role_svc
 from ..services import speakers as spk
-from ..services.purpose import require_source
+from ..services.purpose import require_source, source_allows
 from .deps import DB, AuthDep, get_project
 from .routes_sources import get_source
 
@@ -55,7 +69,11 @@ def speaker_to_dict(
         "overlap": stats.get("overlap", 0),
         "manual": s.manual,
         "clips": [clip_to_dict(c) for c in sorted(clips, key=lambda c: (not c.favorite, -c.score))],
-        "has_embedding": bool(s.embedding),
+        # Nur Stimmabdrücke mit bekanntem Modell sind vergleichbar (sonst: neu berechnen)
+        "has_embedding": bool(s.embedding and s.embedding_model),
+        "verified": s.verified_at is not None,
+        "aliases": s.aliases or [],
+        "sources": [{"id": k, **v} for k, v in sorted(stats.get("sources", {}).items())],
     }
 
 
@@ -77,6 +95,7 @@ def role_to_dict(r: Role) -> dict[str, Any]:
         "voice_instruct": r.voice_instruct or "",
         "voice_sample": r.voice_sample or "",
         "voice_brief_origin": r.voice_brief_origin or "",
+        "proposals": [p for p in r.proposals or [] if p.get("status") == "open"],
     }
 
 
@@ -88,8 +107,49 @@ def get_speaker(db: Any, speaker_id: str) -> Speaker:
 
 
 class DiarizeIn(BaseModel):
-    # Höchstzahl erkannter Sprecher je Quelle; wird am Projekt gespeichert
+    # Erwartete Sprecher je Quelle: Richtwert für Hinweise, wird am Projekt gespeichert (0 = keine Angabe)
+    expected_speakers: int | None = Field(default=None, ge=0, le=spk.MAX_SPEAKERS_LIMIT)
+    preset: str | None = Field(default=None, pattern="^(fast|balanced|accurate)$")
+    source_ids: list[str] | None = Field(default=None, max_length=500)
+    # Experimentell: Dialogspur statt Originalton analysieren
+    isolated: bool = False
+    # Veraltet (frühere Höchstzahl): wird angenommen und gespeichert, begrenzt aber nichts mehr
     max_speakers: int | None = Field(default=None, ge=1, le=spk.MAX_SPEAKERS_LIMIT)
+
+
+def _diarizable(db: Any, project_id: str, source_ids: list[str] | None) -> list[Source]:
+    q = select(Source).where(
+        Source.project_id == project_id, Source.transcript_status.in_(("ready", "approved"))
+    )
+    rows = [s for s in db.scalars(q.order_by(Source.sort_order)).all() if source_allows(s, "process")]
+    if source_ids is not None:
+        known = {s.id for s in rows}
+        if set(source_ids) - known:
+            raise UserFacingError(
+                "Mindestens eine Quelle ist nicht transkribiert oder nicht freigegeben.", "Ansicht neu laden."
+            )
+        rows = [s for s in rows if s.id in set(source_ids)]
+    return rows
+
+
+def _require_preset(preset: str | None, isolated: bool) -> None:
+    """Fehlende Modelle vor dem Start melden – es wird nie stillschweigend ein anderes verwendet."""
+    if get_settings().test_mode:
+        return
+    if preset:
+        info = next(p for p in catalog.preset_status() if p["key"] == preset)
+        if not info["installed"]:
+            raise UserFacingError(
+                f"Für „{info['label']}“ fehlt das Modell „{info['model']}“.",
+                "Lade es unter Einrichtung → Modelle oder wähle eine installierte Voreinstellung.",
+                409,
+            )
+    if isolated and not catalog.spec_installed(catalog.SEPARATION)[0]:
+        raise UserFacingError(
+            "Für die Dialogspur fehlt das Modell.",
+            f"Lade „{catalog.SEPARATION.label}“ unter Einrichtung → Modelle.",
+            409,
+        )
 
 
 @router.post("/projects/{project_id}/diarize")
@@ -97,17 +157,31 @@ def start_diarization(
     project_id: str, _: AuthDep, db: DB, force: bool = False, body: DiarizeIn | None = None
 ) -> dict[str, Any]:
     p = get_project(db, project_id)
-    if not db.scalar(
-        select(Source.id).where(
-            Source.project_id == project_id, Source.transcript_status.in_(("ready", "approved"))
-        )
-    ):
+    body = body or DiarizeIn()
+    if not _diarizable(db, project_id, body.source_ids):
         raise UserFacingError("Es gibt noch kein Transkript.", "Starte zuerst die Transkription.")
+    preset = body.preset or p.diarization_preset
+    _require_preset(preset, body.isolated)
     p.last_step = max(p.last_step, 3)
-    if body is not None and body.max_speakers is not None:
+    if body.max_speakers is not None:
         p.max_speakers = body.max_speakers
-    params = {"force": force, "max_speakers": spk.max_speakers(p.max_speakers)}
+    if body.expected_speakers is not None:
+        p.expected_speakers = body.expected_speakers or None
+    p.diarization_preset = preset
+    params = {
+        "force": force,
+        "preset": preset,
+        "isolated": body.isolated,
+        "source_ids": body.source_ids,
+    }
     return job_to_dict(jobs.create_job(db, "diarize", project_id, params))
+
+
+@router.post("/projects/{project_id}/diarize/preview")
+def preview_diarization(project_id: str, _: AuthDep, db: DB, body: DiarizeIn | None = None) -> dict[str, Any]:
+    """Was eine erneute Analyse behält und was sie neu berechnet (ändert nichts)."""
+    p = get_project(db, project_id)
+    return review.diarize_preview(db, p, _diarizable(db, project_id, body.source_ids if body else None))
 
 
 @router.get("/projects/{project_id}/speakers")
@@ -126,44 +200,125 @@ def list_speakers(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
     for c in clips:
         by.setdefault(c.speaker_id, []).append(c)
     matches = db.scalars(
-        select(SpeakerMatch).where(SpeakerMatch.project_id == project_id, SpeakerMatch.status == "pending")
+        select(SpeakerMatch).where(
+            SpeakerMatch.project_id == project_id, SpeakerMatch.status.in_(idn.OPEN_MATCH)
+        )
     ).all()
     roles = db.scalars(select(Role).where(Role.project_id == project_id).order_by(Role.created_at)).all()
+    op = idn.last_operation(db, project_id)
+    sources = review.source_overview(db, project)
+    for src in sources:
+        src["dialogue_track"] = isolation.available(project_id, src["id"])
     return {
         "speakers": [
             speaker_to_dict(s, stats.get(s.id, {}), by.get(s.id, []), names.get(s.source_id, ""))
             for s in speakers
         ],
         "matches": [
-            {"id": m.id, "a": m.speaker_a_id, "b": m.speaker_b_id, "similarity": m.similarity}
+            {
+                "id": m.id,
+                "a": m.speaker_a_id,
+                "b": m.speaker_b_id,
+                "similarity": m.similarity,
+                "tier": m.tier,
+                "status": m.status,
+            }
             for m in matches
             if m.speaker_a_id in ids and m.speaker_b_id in ids
         ],
         "roles": [role_to_dict(r) for r in roles],
+        "sources": sources,
+        "analysis": {
+            "expected_speakers": project.expected_speakers,
+            "preset": project.diarization_preset,
+            "presets": catalog.preset_status(),
+            "isolation_available": get_settings().test_mode or catalog.spec_installed(catalog.SEPARATION)[0],
+        },
+        "undo": {"kind": op.kind, "label": op.label, "at": op.created_at.isoformat()} if op else None,
+        # Veraltet, nur für ältere Clients: die Höchstzahl begrenzt nichts mehr
         "limits": {
-            "max_speakers": spk.max_speakers(project.max_speakers),
-            "default": spk.max_speakers(),
+            "max_speakers": project.max_speakers or get_settings().diarization_max_speakers,
+            "default": get_settings().diarization_max_speakers,
             "upper": spk.MAX_SPEAKERS_LIMIT,
         },
     }
 
 
+@router.get("/projects/{project_id}/speakers/review")
+def review_queue(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    return review.build(db, get_project(db, project_id))
+
+
+@router.post("/projects/{project_id}/speakers/undo")
+def undo_speakers(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    get_project(db, project_id)
+    op = idn.undo(db, project_id)
+    out: dict[str, Any] = {"undone": op.label, "kind": op.kind, "job": None}
+    if op.kind == "diarize":  # Stimmabdrücke und Hörproben des früheren Stands neu bilden
+        out["job"] = job_to_dict(jobs.create_job(db, "speaker_profiles", project_id, {}))
+    return out
+
+
+@router.post("/projects/{project_id}/speakers/refresh")
+def refresh_speakers(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    """Fehlende Stimmabdrücke berechnen (z. B. nach dem Update), ohne Zuordnungen zu ändern."""
+    p = get_project(db, project_id)
+    _require_preset(p.diarization_preset, False)
+    return job_to_dict(jobs.create_job(db, "speaker_profiles", project_id, {"preset": p.diarization_preset}))
+
+
+@router.post("/projects/{project_id}/speaker-matches/accept-reliable")
+def accept_reliable(project_id: str, _: AuthDep, db: DB) -> dict[str, int]:
+    get_project(db, project_id)
+    return idn.accept_reliable(db, project_id)
+
+
+@router.get("/sources/{source_id}/speaker-timeline")
+def speaker_timeline(source_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    return review.timeline(db, get_source(db, source_id))
+
+
+@router.post("/sources/{source_id}/dialogue")
+def make_dialogue(source_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    """Experimentelle Dialogspur erzeugen; das Original bleibt unverändert."""
+    src = require_source(get_source(db, source_id), "process")
+    _require_preset(None, True)
+    return job_to_dict(
+        jobs.create_job(db, "isolate_dialogue", src.project_id, {"source_id": src.id}, dedupe=src.id)
+    )
+
+
+@router.delete("/sources/{source_id}/dialogue")
+def delete_dialogue(source_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
+    src = get_source(db, source_id)
+    isolation.track_path(src.project_id, src.id).unlink(missing_ok=True)
+    return {"ok": True}
+
+
 @router.get("/speakers/{speaker_id}/segments")
-def speaker_segments(speaker_id: str, _: AuthDep, db: DB, limit: int = 200) -> list[dict[str, Any]]:
+def speaker_segments(
+    speaker_id: str, _: AuthDep, db: DB, limit: int = 200, source_id: str | None = None
+) -> list[dict[str, Any]]:
+    """Abschnitte eines Sprechers; ``source_id`` je Abschnitt nennt die Datei für die Wiedergabe."""
     from ..services.transcript import segment_to_dict
 
+    get_speaker(db, speaker_id)
+
+    q = select(Segment).where(Segment.speaker_id == speaker_id)
+    if source_id:
+        q = q.where(Segment.source_id == source_id)
     segs = db.scalars(
-        select(Segment)
-        .where(Segment.speaker_id == speaker_id)
-        .order_by(Segment.source_id, Segment.chapter_idx, Segment.position)
-        .limit(min(limit, 2000))
+        q.order_by(Segment.source_id, Segment.chapter_idx, Segment.position).limit(min(limit, 2000))
     ).all()
-    return [segment_to_dict(s) for s in segs]
+    return [{**segment_to_dict(s), "source_id": s.source_id} for s in segs]
 
 
 class SpeakerPatch(BaseModel):
     name: str | None = Field(default=None, max_length=120)
     color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    # „Eine Person, geprüft“: bleibt bei jeder neuen Analyse erhalten
+    verified: bool | None = None
+    aliases: list[str] | None = Field(default=None, max_length=20)
 
 
 @router.patch("/speakers/{speaker_id}")
@@ -173,33 +328,87 @@ def patch_speaker(speaker_id: str, body: SpeakerPatch, _: AuthDep, db: DB) -> di
         s.name = spk.clean_name(body.name)
     if body.color is not None:
         s.color = body.color
+    if body.verified is not None:
+        idn.set_verified(s, body.verified)
+    if body.aliases is not None:
+        s.aliases = list(dict.fromkeys(spk.clean_name(a) for a in body.aliases if a.strip()))
     return {"ok": True}
 
 
 class MergeIn(BaseModel):
     target_id: str
-    other_ids: list[str] = Field(min_length=1)
+    other_ids: list[str] = Field(min_length=1, max_length=200)
+    # Hebt eine frühere Entscheidung „verschiedene Stimmen“ ausdrücklich auf
+    override: bool = False
+
+
+def _merge_args(db: Any, body: MergeIn) -> tuple[Speaker, list[Speaker]]:
+    target = get_speaker(db, body.target_id)
+    others = [get_speaker(db, i) for i in dict.fromkeys(body.other_ids) if i != body.target_id]
+    if any(o.project_id != target.project_id for o in others):
+        raise UserFacingError("Sprecher verschiedener Projekte können nicht zusammengeführt werden.")
+    return target, others
+
+
+@router.post("/speakers/merge/preview")
+def merge_preview(body: MergeIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    return idn.merge_preview(db, *_merge_args(db, body))
 
 
 @router.post("/speakers/merge")
 def merge(body: MergeIn, _: AuthDep, db: DB) -> dict[str, bool]:
-    target = get_speaker(db, body.target_id)
-    others = [get_speaker(db, i) for i in body.other_ids]
-    if any(o.project_id != target.project_id for o in others):
-        raise UserFacingError("Sprecher verschiedener Projekte können nicht zusammengeführt werden.")
-    spk.merge_speakers(db, target, others)
+    target, others = _merge_args(db, body)
+    idn.merge(db, target, others, override=body.override)
+    return {"ok": True}
+
+
+class PairIn(BaseModel):
+    a: str
+    b: str
+
+
+@router.post("/speakers/compare")
+def compare(body: PairIn, _: AuthDep, db: DB) -> dict[str, Any]:
+    """Hörbeispiele beider Sprecher und Folgen eines Zusammenführens."""
+    a, b = get_speaker(db, body.a), get_speaker(db, body.b)
+    if a.project_id != b.project_id or a.id == b.id:
+        raise UserFacingError("Wähle zwei verschiedene Sprecher desselben Projekts.")
+    return review.comparison(db, a, b)
+
+
+@router.post("/speakers/different")
+def different(body: PairIn, _: AuthDep, db: DB) -> dict[str, bool]:
+    """Merkt sich „verschiedene Stimmen“ für ein beliebiges Paar."""
+    a, b = get_speaker(db, body.a), get_speaker(db, body.b)
+    if a.project_id != b.project_id or a.id == b.id:
+        raise UserFacingError("Wähle zwei verschiedene Sprecher desselben Projekts.")
+    idn.reject_pair(db, a, b)
     return {"ok": True}
 
 
 class SplitIn(BaseModel):
     segment_ids: list[str] = Field(min_length=1)
-    name: str | None = None
+    name: str | None = Field(default=None, max_length=120)
 
 
 @router.post("/speakers/{speaker_id}/split")
 def split(speaker_id: str, body: SplitIn, _: AuthDep, db: DB) -> dict[str, Any]:
-    new = spk.split_speaker(db, get_speaker(db, speaker_id), body.segment_ids, body.name)
+    new = idn.split(db, get_speaker(db, speaker_id), body.segment_ids, body.name)
     return {"id": new.id, "name": new.name}
+
+
+@router.post("/speakers/{speaker_id}/split/suggest")
+def suggest_split(speaker_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    """Auftrag: Passagen in zwei Stimmen gruppieren. Angewendet wird erst nach Bestätigung (``split``)."""
+    s = get_speaker(db, speaker_id)
+    p = db.get(Project, s.project_id)
+    preset = p.diarization_preset if p else None
+    _require_preset(preset, False)
+    return job_to_dict(
+        jobs.create_job(
+            db, "speaker_split", s.project_id, {"speaker_id": s.id, "preset": preset}, dedupe=s.id
+        )
+    )
 
 
 @router.post("/speakers/{speaker_id}/clips/suggest")
@@ -288,13 +497,21 @@ def decide_match(match_id: str, decision: str, _: AuthDep, db: DB) -> dict[str, 
     m = db.get(SpeakerMatch, match_id)
     if m is None:
         raise NotFound("Vorschlag")
+    if m.status not in idn.OPEN_MATCH:
+        raise UserFacingError(
+            "Über diesen Vorschlag wurde bereits entschieden.", "Lade die Ansicht neu.", 409
+        )
     if decision == "accept":
-        spk.merge_speakers(db, get_speaker(db, m.speaker_a_id), [get_speaker(db, m.speaker_b_id)])
-        m.status = "accepted"
-    elif decision == "reject":
-        m.status = "rejected"
+        a, b = get_speaker(db, m.speaker_a_id), get_speaker(db, m.speaker_b_id)
+        target, other = (a, b) if a.speech_seconds >= b.speech_seconds else (b, a)
+        idn.merge(db, target, [other])
+        return {"ok": True, "status": "accepted"}
+    if decision == "reject":
+        idn.reject(db, m)
+    elif decision in ("later", "unsure", "pending"):
+        m.status = decision
     else:
-        raise UserFacingError("Entscheidung muss accept oder reject sein.")
+        raise UserFacingError("Entscheidung muss accept, reject, unsure, later oder pending sein.")
     return {"ok": True, "status": m.status}
 
 
@@ -395,6 +612,18 @@ def delete_role(role_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
         s.role_id = None
     db.delete(r)
     return {"ok": True}
+
+
+@router.post("/roles/{role_id}/proposals/{speaker_id}/{decision}")
+def decide_proposal(role_id: str, speaker_id: str, decision: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    """Vorschlag für eine bestätigte Rolle übernehmen oder dauerhaft ablehnen."""
+    r = db.get(Role, role_id)
+    if r is None:
+        raise NotFound("Rolle")
+    if decision not in ("accept", "reject"):
+        raise UserFacingError("Entscheidung muss accept oder reject sein.")
+    role_svc.decide(db, r, speaker_id, accept=decision == "accept")
+    return role_to_dict(r)
 
 
 @router.post("/projects/{project_id}/roles/suggest")

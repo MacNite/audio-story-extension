@@ -130,4 +130,4 @@ HYBRID_LOCAL_TASKS = ("suggest_roles", "voice_briefs", "chapter_notes", "series_
 HYBRID_EXTERNAL_TASKS = ("outline", "scenes", "rewrite_scene")
 
 # Prompt- und Schemaversion für Cache-Schlüssel (bei inhaltlichen Prompt-Änderungen erhöhen)
-PROMPT_VERSION = 2
+PROMPT_VERSION = 3

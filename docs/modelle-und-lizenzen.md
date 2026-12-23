@@ -17,7 +17,10 @@ Datenschutzbedingungen sowie die API-Abrechnung des jeweiligen Kontos.
 | Transkription (Deutsch, Wortzeitstempel) | faster-whisper `small`, CPU INT8 | huggingface.co/Systran/faster-whisper-small | MIT | ~0,5 GB | ja |
 | Sprecher-Segmentierung | pyannote segmentation 3.0 (ONNX, sherpa-onnx) | github.com/k2-fsa/sherpa-onnx Releases | MIT | ~7 MB | ja |
 | Sprecher-Embeddings | NVIDIA NeMo TitaNet Small (ONNX) | github.com/k2-fsa/sherpa-onnx Releases | CC-BY-4.0 | ~40 MB | ja |
-| Alternative Embeddings | TitaNet Large / 3D-Speaker ERes2Net Base | sherpa-onnx Releases | CC-BY-4.0 / Apache-2.0 | 40–100 MB | nein |
+| Embeddings „Ausgewogen“ (empfohlen) | WeSpeaker CAM++ (VoxCeleb, ONNX) | sherpa-onnx Releases | CC-BY-4.0 | ~28 MB | nein |
+| Embeddings „Maximale Genauigkeit“ | 3D-Speaker ERes2Net EN (VoxCeleb, ONNX) | sherpa-onnx Releases | Apache-2.0 | ~26 MB | nein |
+| Weitere Embeddings (nur per Umgebungsvariable) | TitaNet Large / 3D-Speaker ERes2Net Base | sherpa-onnx Releases | CC-BY-4.0 / Apache-2.0 | 40–100 MB | nein |
+| Dialogspur (experimentell) | Spleeter 2 Stems (ONNX, INT8) | sherpa-onnx Releases | MIT | ~49 MB | nein |
 | Alternative Segmentierung | Rev Reverb Diarization v1 | sherpa-onnx Releases | **nicht-kommerziell** | ~11 MB | nein (nicht Standard) |
 | Stimmen aus Referenz (Klon) | Qwen3-TTS 12Hz 0.6B Base | huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base | Apache-2.0 | ~2,5 GB | ja |
 | Stimmen aus Beschreibung | Qwen3-TTS 12Hz 1.7B VoiceDesign | huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign | Apache-2.0 | ~4,5 GB | nein |
@@ -35,8 +38,9 @@ Größenangaben sind ungefähre Downloadgrößen. Der Einrichtungsdialog zeigt d
   PyTorch und ohne Hugging-Face-Zugangsdaten (die Pyannote-Pipeline selbst erfordert eine
   Lizenzbestätigung und ein Token). Grenzen: überlappende Sprache wird nur markiert, nicht getrennt;
   sehr ähnliche Stimmen können zusammenfallen, sehr variable Stimmen zerfallen. Deshalb gibt es in
-  Schritt 3 die Korrekturwerkzeuge (Zusammenführen, Aufteilen, Neuzuordnen) und Belege je Sprecher.
-  TitaNet ist auf Englisch trainiert; Sprecher-Embeddings sind weitgehend sprachunabhängig, die
+  Schritt 3 eine Prüfliste mit Vergleich, Aufteilen, Zeitleiste und Rückgängig
+  ([speaker-recognition-v2.md](speaker-recognition-v2.md), dort auch Messwerte und Schwellen je Modell).
+  Die Embedding-Modelle sind auf Englisch bzw. gemischten Daten trainiert; Sprecher-Embeddings sind weitgehend sprachunabhängig, die
   Genauigkeit auf Deutsch ist aber nicht separat belegt.
 * **Qwen3-TTS:** offene Gewichte (Apache-2.0), Deutsch, Stimmnachbildung aus Referenz-Audio + exaktem
   Referenztext und Stimmdesign aus Beschreibung. Ein gewählter Designvorschlag wird mitsamt exaktem Text

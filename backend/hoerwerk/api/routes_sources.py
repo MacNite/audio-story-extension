@@ -375,7 +375,14 @@ def delete_source(source_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
     clip_paths = [
         c.path for c in db.scalars(select(SpeakerClip).where(SpeakerClip.source_id == s.id)) if c.path
     ]
+    from ..services import identities as idn
+
+    idn.rehome(db, s)  # Personen, die auch in anderen Quellen sprechen, bleiben erhalten
+    project_id = s.project_id
     db.delete(s)
+    db.commit()
+    db.expire_all()
+    idn.after_change(db, project_id)
     db.commit()
     still_used = set(db.scalars(select(SpeakerClip.path).where(SpeakerClip.path.in_(clip_paths))).all())
     for rel in clip_paths:

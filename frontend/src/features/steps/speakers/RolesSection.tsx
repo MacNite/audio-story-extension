@@ -16,7 +16,7 @@ import { Checkbox, Field, Input, Segmented, Textarea } from '../../../components
 import { isActive } from '../../../hooks/useJobs'
 import { useSave } from '../../../hooks/useSave'
 import { cn } from '../../../lib/cn'
-import { formatPercent } from '../../../lib/format'
+import { EVIDENCE_LABEL, supportLabel } from './speakerLogic'
 
 const KIND_OPTIONS = [
   { value: 'character' as const, label: 'Figur' },
@@ -68,6 +68,10 @@ function RoleCard({ projectId, role, speakers }: { projectId: string; role: Role
       void qc.invalidateQueries({ queryKey: qk.steps(projectId) })
     },
   })
+  const decide = useMutation({
+    mutationFn: (v: { speaker: string; decision: 'accept' | 'reject' }) => speakerApi.decideProposal(role.id, v.speaker, v.decision),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.speakers(projectId) }),
+  })
   const pending = !role.confirmed
   return (
     <li
@@ -92,7 +96,7 @@ function RoleCard({ projectId, role, speakers }: { projectId: string; role: Role
         <div className="flex-1" />
         {pending ? (
           <Badge tone="accent" icon={<Sparkles className="size-3" aria-hidden />}>
-            Vorschlag{role.confidence != null ? ` · ${formatPercent(role.confidence * 100)} sicher` : ''}
+            Vorschlag{role.confidence != null ? ` · ${supportLabel(role.confidence).label}` : ''}
           </Badge>
         ) : (
           <Badge tone="success" icon={<Check className="size-3" aria-hidden />}>
@@ -143,13 +147,35 @@ function RoleCard({ projectId, role, speakers }: { projectId: string; role: Role
           </p>
           <ul className="space-y-1 text-sm">
             {role.evidence.slice(0, 4).map((e, i) => (
-              <li key={`${e.segment_id}-${i}`} className="text-fg/90 italic">
-                „{e.quote}“
+              <li key={`${e.segment_id}-${i}`} className="text-fg/90">
+                <span className="italic">„{e.quote}“</span>
+                {e.kind ? <span className="ml-1.5 text-xs text-muted">– {EVIDENCE_LABEL[e.kind]}</span> : null}
               </li>
             ))}
           </ul>
         </div>
       ) : null}
+      {(role.proposals ?? []).map((p) => {
+        const s = speakers.find((x) => x.id === p.speaker_id)
+        if (!s) return null
+        return (
+          <div key={p.speaker_id} className="space-y-2 rounded-lg border border-dashed border-accent/60 p-3 text-sm" data-testid="role-proposal">
+            <p>
+              Vorschlag: Auch <strong>{s.name}</strong> spricht diese Rolle ({supportLabel(p.confidence).label}).
+              {p.evidence?.[0] ? <span className="block text-muted italic">„{p.evidence[0].quote}“</span> : null}
+            </p>
+            <div className="flex gap-2">
+              <Button size="sm" variant="secondary" loading={decide.isPending} onClick={() => decide.mutate({ speaker: s.id, decision: 'accept' })}>
+                Verknüpfen
+              </Button>
+              <Button size="sm" variant="ghost" disabled={decide.isPending} onClick={() => decide.mutate({ speaker: s.id, decision: 'reject' })}>
+                Ablehnen
+              </Button>
+            </div>
+          </div>
+        )
+      })}
+      {decide.error ? <ErrorBox error={decide.error} compact /> : null}
       {pending ? (
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="primary" icon={<Check className="size-3.5" aria-hidden />} loading={confirm.isPending} onClick={() => confirm.mutate()}>
@@ -299,8 +325,8 @@ export function RolesSection({
         </Button>
       </div>
       <p className="text-sm text-muted">
-        Die Text-KI schlägt anhand kurzer Transkriptproben Figurennamen vor – mit Belegstellen und Sicherheit. Nichts wird ohne deine
-        Bestätigung übernommen. Externe Ziele erhalten Daten erst nach Vorschau und Freigabe.
+        Die Text-KI schlägt anhand kurzer Transkriptproben Figurennamen vor – mit geprüften Belegstellen. Ohne Hinweis im Text bleibt ein
+        Sprecher ohne Namen. Nichts wird ohne deine Bestätigung übernommen. Externe Ziele erhalten Daten erst nach Vorschau und Freigabe.
       </p>
       <AiTargetLine projectId={projectId} kind="suggest_roles" />
       {suggestJob && (running || suggestJob.status === 'failed') ? <InlineJob job={suggestJob} /> : null}

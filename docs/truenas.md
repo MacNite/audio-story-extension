@@ -129,8 +129,8 @@ Optional anpassen:
 * `HOERWERK_ASR_MODEL` – Whisper-Größe (`small` Standard; `base` schneller, `medium` genauer, langsamer).
   Steht im gemeinsamen Block `x-env`, damit Einrichtung (`api`) und `worker-asr` dasselbe Modell prüfen
   bzw. laden – nicht nur beim `worker-asr` setzen, sonst meldet die Einrichtung das Modell dauerhaft als fehlend.
-* `HOERWERK_DIARIZATION_MAX_SPEAKERS` – Standard-Höchstzahl erkannter Sprecher je Quelle (10, bei Bedarf im
-  Block `x-env` ergänzen). Meist genügt es, den Wert je Projekt in Schritt 3 zu ändern.
+* `HOERWERK_DIARIZATION_MAX_SPEAKERS` – veraltet, begrenzt nichts mehr. Die erwartete Stimmenzahl und die
+  Genauigkeit wählst du je Projekt in Schritt 3 ([speaker-recognition-v2.md](speaker-recognition-v2.md)).
 * `HOERWERK_TEXTAI_ALLOWED_TARGETS` – nur für **eigene** OpenAI-kompatible Server oder ein zusätzliches
   Ollama: kommagetrennte Freigabeliste genauer Ziele mit Port, z. B. `"192.168.1.30:8000=lokal"`. Cloud-Anbieter
   brauchen keinen Eintrag (feste HTTPS-Adressen). Siehe [text-ki.md](text-ki.md#eigene-server-freigabeliste).

@@ -28,6 +28,7 @@ dependencies = [
 asr = [
   "faster-whisper==1.2.1",
   "sherpa-onnx==2.0.4",
+  "onnxruntime==1.32.0",
   "soundfile>=0.13",
 ]
 # Sprachsynthese: Qwen3-TTS (Stimmdesign/-klon, CPU-PyTorch) + Piper-Standardstimmen (eigenes Worker-Image)

@@ -213,9 +213,14 @@ def split_for_context(text: str, budget_tokens: int) -> list[str]:
 # Rollennamen
 # ---------------------------------------------------------------------------
 def suggest_roles(client: TextClient, speakers: list[dict[str, Any]]) -> RoleSuggestions:
-    """speakers: [{label, name, samples: [{segment_id, text, context}]}]"""
+    """speakers: [{label, name, samples: [{segment_id, text, context, after}]}]"""
     valid_labels = {s["label"] for s in speakers}
-    texts = {seg["segment_id"]: seg["text"] for s in speakers for seg in s["samples"]}
+    # Belege dürfen auch aus der Zeile davor/danach stammen (jemand spricht die Person an)
+    texts = {
+        seg["segment_id"]: " \n ".join([seg["text"], seg.get("context") or "", seg.get("after") or ""])
+        for s in speakers
+        for seg in s["samples"]
+    }
     reserve = 400 + 250 * len(speakers)
     budget = max(500, client.num_ctx - reserve - 900)  # 900 ≈ Anweisungen + Antwortschema
 
@@ -225,7 +230,8 @@ def suggest_roles(client: TextClient, speakers: list[dict[str, Any]]) -> RoleSug
             out.append(f"## Sprecher {s['label']} (bisher: {s['name']})")
             for seg in s["samples"][:n_samples]:
                 ctx = f" [Kontext davor: {seg['context'][:150]}]" if seg.get("context") else ""
-                out.append(f"- ({seg['segment_id']}) {seg['text'][:max_len]}{ctx}")
+                after = f" [Kontext danach: {seg['after'][:150]}]" if seg.get("after") else ""
+                out.append(f"- ({seg['segment_id']}) {seg['text'][:max_len]}{ctx}{after}")
         return out
 
     # Bei vielen Sprechern weniger/kürzere Proben statt stiller Kürzung durch das Modell
@@ -242,14 +248,18 @@ def suggest_roles(client: TextClient, speakers: list[dict[str, Any]]) -> RoleSug
     }
     texts = {k: v for k, v in texts.items() if k in shown}
     system = (
-        "Du bist Dramaturg für deutschsprachige Hörbücher. Ordne jedem akustischen Sprecher einen "
-        "Rollennamen zu (Erzähler oder Figur). Belege jeden Vorschlag mit Fundstellen (segment_id und "
-        "wörtliches Zitat aus genau diesem Segment). Wenn unsicher, gib niedrige confidence an."
+        "Du bist Dramaturg für deutschsprachige Hörbücher und Hörspiele. Finde heraus, wer die akustischen "
+        "Sprecher sind (Erzähler oder Figur). Achte darauf, ob ein Name die sprechende Person meint: Sie "
+        "stellt sich selbst vor oder wird in der Zeile davor oder danach angesprochen. Wer in einem Satz nur "
+        "erwähnt, zitiert oder selbst angesprochen wird, ist nicht der Sprecher. Belege jeden Vorschlag mit "
+        "Fundstellen (segment_id und wörtliches Zitat aus dieser Probe oder ihrem Kontext). Rate nicht: Ohne "
+        "Hinweis lässt du den Sprecher weg, bei Zweifeln gibst du eine niedrige confidence an."
     )
     user = (
         "Sprecher und Textproben:\n"
         + data_block("\n".join(lines))
-        + "\nLiefere für jeden Sprecher genau einen Eintrag in roles."
+        + "\nLiefere je erkennbarer Rolle einen Eintrag in roles. Spricht jemand mehrere Rollen, sind "
+        "mehrere Einträge mit demselben speaker_label erlaubt."
     )
 
     def validate(r: RoleSuggestions) -> list[str]:
@@ -263,9 +273,6 @@ def suggest_roles(client: TextClient, speakers: list[dict[str, Any]]) -> RoleSug
                     problems.append(f"segment_id {ev.segment_id!r} existiert nicht")
                 elif _norm(ev.quote) not in _norm(src):
                     problems.append(f"Zitat zu {ev.segment_id} steht nicht wörtlich im Segment")
-        missing = valid_labels - {r.speaker_label for r in r.roles}
-        if missing:
-            problems.append("Fehlende Sprecher: " + ", ".join(sorted(missing)))
         return problems
 
     return client.chat_json(

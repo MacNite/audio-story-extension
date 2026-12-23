@@ -195,8 +195,8 @@ def _estimate(
             out.update(requests=1, input_tokens=estimate_tokens(cap[0] + cap[1]) + 900, output_tokens=cap[2])
             out["preview"] = preview_text(cap[0], cap[1])
         out["rules"].append(
-            "Eine Anfrage mit kurzen Textproben je Sprecher; Sprecher und Proben nur mit neutralen "
-            "Kennungen (P1, S1 …)."
+            "Eine Anfrage mit kurzen Textproben je Sprecher samt der Zeile davor und danach; "
+            "Sprecher und Proben nur mit neutralen Kennungen (P1, S1 …)."
         )
     elif task == "voice_briefs":
         from ..services import casting

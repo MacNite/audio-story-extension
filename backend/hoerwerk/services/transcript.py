@@ -334,6 +334,10 @@ def undo_last(db: Session, source_id: str) -> dict[str, Any]:
     db.flush()
     for ch in chapters:
         _renumber(db, source_id, ch)
+    if op.op == "speaker":  # Sprecherzeitleiste folgt der zurückgenommenen Zuordnung
+        from . import identities as idn
+
+        idn.sync_segments(db, source_id, [b["id"] for b in op.before])
     _bump(db, source_id)
     return {"undone": op.op}
 

@@ -15,6 +15,12 @@ export function sourceTrack(s: Source): Track {
   }
 }
 
+/** Quelle (Originalton) oder ihre experimentelle Dialogspur – gleiche Zeitachse. */
+export function voiceTrack(s: Source, dialogue: boolean): Track {
+  if (!dialogue) return sourceTrack(s)
+  return { ...sourceTrack(s), id: `dialogue:${s.id}`, url: media.sourceDialogue(s.id), subtitle: 'Dialogspur (experimentell)' }
+}
+
 export function usageOf(s: Pick<Source, 'use_text' | 'use_voice'>): 'text' | 'voice' | 'both' {
   if (s.use_text && s.use_voice) return 'both'
   return s.use_text ? 'text' : 'voice'

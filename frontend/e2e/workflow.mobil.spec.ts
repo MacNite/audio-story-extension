@@ -14,7 +14,7 @@ let projectId = ''
 const STEPS = [
   { n: 1, key: 'quellen', title: 'Quellen', probe: 'source-card' },
   { n: 2, key: 'transkript', title: 'Transkript', probe: 'segment' },
-  { n: 3, key: 'sprecher', title: 'Sprecher & Hörproben', probe: 'speaker-card' },
+  { n: 3, key: 'sprecher', title: 'Sprecher & Hörproben', probe: 'speaker-summary' },
   { n: 4, key: 'stimmen', title: 'Stimmenstudio', probe: 'role-voice-card' },
   { n: 5, key: 'skript', title: 'Skript', probe: 'script-block' },
   // Hörbuchprojekt: das optionale Soundstudio ist aus und bietet das Einschalten an
@@ -94,6 +94,20 @@ test('Heller Modus mobil', async () => {
   await expectNoHorizontalOverflow(page)
   await shot(page, 'mobil-07-farbmodus')
   await page.getByTestId('theme-toggle').click()
+})
+
+test('Sprecherprüfung mobil: alle Ansichten ohne Querscrollen', async () => {
+  await page.goto(`/projekte/${projectId}/schritt/sprecher`)
+  for (const [tab, probe] of [
+    ['tab-zeitleiste', 'speaker-timeline'],
+    ['tab-besetzung', 'cast-overview'],
+    ['tab-sprecher', 'speaker-card'],
+  ]) {
+    await page.getByTestId(tab).click()
+    await expect(page.getByTestId(probe).first()).toBeVisible()
+    await expectNoHorizontalOverflow(page)
+    await shot(page, `mobil-03-${tab}`)
+  }
 })
 
 test('Text-KI-Einrichtung mobil: Anbieter, Aufgaben als beschriftete Formulare', async () => {

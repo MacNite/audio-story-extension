@@ -18,13 +18,22 @@ from .. import audio, events, storage
 from ..config import get_settings
 from ..db import session_scope
 from ..engines import get_asr, get_diarizer, get_tts
-from ..engines.catalog import EMBEDDING, SEGMENTATION, piper_voice_url, tts_specs, whisper_spec
+from ..engines.catalog import (
+    EMBEDDING,
+    PRESETS,
+    SEGMENTATION,
+    SEPARATION,
+    piper_voice_url,
+    tts_specs,
+    whisper_spec,
+)
 from ..errors import Conflict, UserFacingError
 from ..jobs import JobContext, handler
 from ..models import (
     AsrChunk,
     Benchmark,
     ChapterNote,
+    DiarizationRun,
     DiarizationTurn,
     ExportFile,
     Production,
@@ -39,6 +48,8 @@ from ..models import (
     Source,
     SourceChapter,
     Speaker,
+    SpeakerClip,
+    SpeakerSample,
     TranscriptOp,
     VoiceDesignCandidate,
     VoiceProfile,
@@ -46,8 +57,10 @@ from ..models import (
     new_id,
     utcnow,
 )
-from ..services import casting, writing
+from ..services import acoustics, casting, isolation, writing
+from ..services import identities as idn
 from ..services import production as prod
+from ..services import roles as role_svc
 from ..services import script as script_svc
 from ..services import speakers as spk
 from ..services import transcript as tr
@@ -187,6 +200,7 @@ def transcribe(ctx: JobContext) -> dict[str, Any]:
         by_ch: dict[int, list[tuple[float, float, list[dict[str, Any]]]]] = defaultdict(list)
         for c in chunks:
             by_ch[c.chapter_idx].append((c.start_s, c.end_s, c.words))
+        idn.carry_over(db, src)  # Handzuordnungen überleben den Austausch der Abschnitte
         db.execute(delete(Segment).where(Segment.source_id == sid))
         # „Rückgängig“ gilt nur innerhalb einer Transkriptrevision – alte Schnappschüsse verwerfen
         db.execute(delete(TranscriptOp).where(TranscriptOp.source_id == sid))
@@ -211,7 +225,12 @@ def transcribe(ctx: JobContext) -> dict[str, Any]:
         src.transcript_rev += 1
         src.transcript_approved_at = None
         src.transcript_engine = chunks[0].engine if chunks else ""
-        src.diarization_status = "none"
+        if db.scalar(select(DiarizationTurn.id).where(DiarizationTurn.source_id == sid).limit(1)):
+            # Das Audio ist unverändert: Sprecherzeitleiste auf den neuen Text anwenden
+            spk.assign_from_turns(db, src)
+            idn.after_change(db, src.project_id)
+        else:
+            src.diarization_status = "none"
         events.project_event(src.project_id, "transcript")
     return {"segments": n, "chunks": total}
 
@@ -234,21 +253,38 @@ def _guard_transcript(db: Any, src: Source, force: bool) -> None:
 # ---------------------------------------------------------------------------
 # Schritt 3: Sprecheranalyse
 # ---------------------------------------------------------------------------
-def _speaker_embedding(dia: Any, samples: np.ndarray, turns: list[tuple[float, float]]) -> list[float]:
-    turns = sorted(turns, key=lambda t: -(t[1] - t[0]))[:8]
-    pieces = [samples[int(a * 16000) : int(b * 16000)] for a, b in turns]
-    pieces = [p for p in pieces if p.size > 16000 * 0.5]
-    if not pieces:
-        return []
-    joined = np.concatenate(pieces)[: 16000 * 30]
-    return [round(float(x), 6) for x in dia.embed(joined)]
+def _preset_embedding(preset: str | None) -> str:
+    """Embedding-Modell der Voreinstellung; ohne Auswahl gilt die Konfiguration der Installation."""
+    return PRESETS[preset][1] if preset in PRESETS else get_settings().diarization_embedding
+
+
+def _voice_turns(
+    ctx: JobContext, dia: Any, analysis: Path, duration: float, report: Any
+) -> list[acoustics.VoiceTurn]:
+    """Passagen samt Stimmabdruck einer ganzen Quelle, fensterweise (begrenzt den Arbeitsspeicher)."""
+    win = max(60, get_settings().diarization_window_seconds)
+    out: list[acoustics.VoiceTurn] = []
+    t = 0.0
+    while t < duration:
+        ctx.check()
+        end = min(duration, t + win)
+        samples, _ = audio.read_wav(analysis, t, end)
+
+        def cb(frac: float, t: float = t, end: float = end) -> None:
+            ctx.check()
+            report((t + frac * (end - t)) / max(duration, 1))
+
+        out += acoustics.describe_window(dia, samples, t, cb)
+        t = end
+    return out
 
 
 @handler("diarize")
 def diarize(ctx: JobContext) -> dict[str, Any]:
-    s = get_settings()
     project_id = ctx.project_id
     assert project_id
+    preset = ctx.params.get("preset")
+    isolated = bool(ctx.params.get("isolated"))
     with session_scope() as db:
         q = select(Source).where(
             Source.project_id == project_id, Source.transcript_status.in_(("ready", "approved"))
@@ -260,121 +296,279 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
             for x in db.scalars(q.order_by(Source.sort_order)).all()
             if source_allows(x, "process")
         ]
-        color_offset = len(db.scalars(select(Speaker.id).where(Speaker.project_id == project_id)).all())
         project = db.get(Project, project_id)
-        # Der Wert beim Start gilt (auch bei späterer Änderung am Projekt während des Laufs)
-        stored = project.max_speakers if project else None
-        limit = spk.max_speakers(ctx.params.get("max_speakers") or stored)
-    merged_total = 0
+        expected = spk.expected_speakers(project)
+        # Nach einem Neustart des Auftrags bereits fertige Quellen nicht noch einmal rechnen
+        finished = set(
+            db.scalars(
+                select(DiarizationRun.source_id).where(
+                    DiarizationRun.project_id == project_id,
+                    DiarizationRun.params["job"].as_string() == ctx.job_id,
+                )
+            )
+        )
     if not sources:
         raise UserFacingError("Keine transkribierte Quelle gefunden.", "Starte zuerst die Transkription.")
-    dia = get_diarizer()
+    dia = get_diarizer(_preset_embedding(preset))
+    model, profile = dia.embedding_model, acoustics.profile_for(dia.embedding_key)
     total = len(sources)
+    details: list[dict[str, Any]] = []
     for n, (sid, name, analysis_rel, duration, status) in enumerate(sources):
         ctx.check()
-        if status == "done" and not ctx.params.get("force"):
+        if sid in finished or (status == "done" and not ctx.params.get("force")):
             continue
         ctx.progress(step="Sprecher erkennen", chapter=name, done=n, total=total, force=True)
         if not analysis_rel:
             raise UserFacingError(f"Analysedatei fehlt: {name}", "Quelle in Schritt 1 erneut analysieren.")
         analysis = storage.resolve(analysis_rel)
-        win = max(60, s.diarization_window_seconds)
-        # Fensterweise analysieren (begrenzt RAM), danach fensterübergreifend clustern
-        local: list[dict[str, Any]] = []
-        t = 0.0
-        while t < duration:
-            ctx.check()
-            end = min(duration, t + win)
-            samples, _ = audio.read_wav(analysis, t, end)
+        if isolated:
+            analysis = _dialogue_track(ctx, sid, lambda f, n=n: ctx.progress(done=n + 0.4 * f, total=total))
+            ctx.progress(step="Sprecher erkennen", chapter=name, force=True)
+        base, share = (0.4, 0.5) if isolated else (0.0, 0.9)
 
-            def cb(frac: float, t: float = t, n: int = n, end: float = end, dur: float = duration) -> None:
-                ctx.progress(done=n + min(0.9, (t + frac * (end - t)) / max(dur, 1) * 0.9), total=total)
+        def report(frac: float, n: int = n, base: float = base, share: float = share) -> None:
+            ctx.progress(done=n + base + share * frac, total=total)
 
-            turns = dia.diarize(samples, progress=cb)
-            by_spk: dict[int, list[tuple[float, float]]] = defaultdict(list)
-            for tt in turns:
-                by_spk[tt.speaker].append((tt.start, tt.end))
-            for k, tl in by_spk.items():
-                emb = _speaker_embedding(dia, samples, tl)
-                local.append(
-                    {"key": f"{t}:{k}", "window": t, "emb": emb, "turns": [(a + t, b + t) for a, b in tl]}
-                )
-            t = end
-        clusters = cluster_local_speakers(local, s.speaker_cluster_threshold)
-        clusters, merged = spk.limit_clusters(clusters, limit)
-        merged_total += merged
-        if merged:
-            ctx.progress(
-                message=f"{name}: auf {limit} Sprecher begrenzt ({merged} kleine Gruppen zugeordnet)",
-                force=True,
-            )
+        turns = _voice_turns(ctx, dia, analysis, duration, report)
         with session_scope() as db:
             src = _source(db, sid)
-            spk.reset_source_diarization(db, src)
-            all_turns: list[tuple[float, float, str]] = []
-            for k, c in enumerate(clusters):
-                sp = Speaker(
+            idn.carry_over(db, src)
+            had_result = db.scalar(
+                select(DiarizationTurn.id).where(DiarizationTurn.source_id == sid).limit(1)
+            )
+            rec = (
+                idn.Recorder(db, project_id, "diarize", f"Neue Analyse: {name}", {sid})
+                if had_result
+                else None
+            )
+            pinned = idn.apply_pins(db, src, turns)
+            grouping = acoustics.group_turns(turns, profile, get_settings().diarization_window_seconds)
+            res = idn.store_grouping(db, src, turns, grouping, model)
+            ctx.progress(step="Hörproben auswählen", chapter=name, done=n + 0.95, total=total, force=True)
+            _missing_clips(db, src)
+            src.diarization_status = "done"
+            hint = spk.count_hint(res["speakers"], expected)
+            db.add(
+                DiarizationRun(
                     project_id=project_id,
                     source_id=sid,
-                    label=f"S{k + 1}",
-                    name=f"Sprecher {k + 1}",
-                    color=spk.color_for(color_offset + k),
-                    embedding=c["emb"],
-                    speech_seconds=round(sum(b - a for a, b in c["turns"]), 2),
+                    engine=dia.engine_id,
+                    model=model,
+                    params={
+                        "job": ctx.job_id,
+                        "preset": preset,
+                        "isolated": isolated,
+                        "cluster": profile.cluster,
+                        "absorb": profile.absorb,
+                        "expected": expected,
+                    },
+                    result={**res, "turns": len(turns), "pinned_turns": pinned},
                 )
-                db.add(sp)
-                db.flush()
-                for a, b in c["turns"]:
-                    db.add(DiarizationTurn(source_id=sid, speaker_id=sp.id, start_s=a, end_s=b))
-                    all_turns.append((a, b, sp.id))
-            color_offset += len(clusters)
-            spk.apply_assignment(db, src, all_turns)
-            db.flush()
-            ctx.progress(step="Hörproben auswählen", chapter=name, done=n + 0.95, total=total, force=True)
-            if source_allows(src, "voice"):  # Hörproben nur aus Stimmquellen
-                for sp in db.scalars(select(Speaker).where(Speaker.source_id == sid)).all():
-                    spk.select_clips(db, sp)
-            src.diarization_status = "done"
+            )
+            if rec:
+                rec.finish()
+            details.append({"source_id": sid, **res, "hint": hint})
+        if hint:
+            ctx.progress(message=f"{name}: {hint}", force=True)
     with session_scope() as db:
-        matches = spk.update_matches(db, project_id)
+        found = idn.after_change(db, project_id)
         events.project_event(project_id, "speakers")
     return {
         "sources": total,
-        "match_suggestions": matches,
-        "max_speakers": limit,
-        "merged_by_limit": merged_total,
+        "match_suggestions": found["open"],
+        "reliable_suggestions": found["reliable"],
+        "expected_speakers": expected,
+        "details": details,
     }
 
 
-def cluster_local_speakers(local: list[dict[str, Any]], threshold: float) -> list[dict[str, Any]]:
-    """Gruppiert fensterweise erkannte Sprecher über Fenster hinweg.
+def _missing_clips(db: Any, src: Source) -> None:
+    """Hörproben für Sprecher dieser Quelle, die noch keine haben (nur aus Stimmquellen)."""
+    if not source_allows(src, "voice"):
+        return
+    ids = select(Segment.speaker_id).where(Segment.source_id == src.id).distinct()
+    have = set(db.scalars(select(SpeakerClip.speaker_id).where(SpeakerClip.speaker_id.in_(ids))))
+    for sp in db.scalars(select(Speaker).where(Speaker.id.in_(ids))).all():
+        if sp.id not in have:
+            spk.select_clips(db, sp)
 
-    Zwei lokale Sprecher aus demselben Fenster wurden dort bereits als verschiedene Personen getrennt –
-    sie dürfen nie demselben Cluster beitreten (auch wenn sich die Stimmen ähneln).
-    """
-    clusters: list[dict[str, Any]] = []
-    for item in local:
-        best = None
-        for c in clusters:
-            if item.get("window") in c["windows"]:
-                continue
-            sim = spk.cosine(c["emb"], item["emb"]) if c["emb"] and item["emb"] else 0
-            if sim >= threshold and (best is None or sim > best[0]):
-                best = (sim, c)
-        if best is None:
-            clusters.append(
-                {"emb": item["emb"], "turns": list(item["turns"]), "n": 1, "windows": {item.get("window")}}
+
+def _dialogue_track(ctx: JobContext, source_id: str, report: Any) -> Path:
+    """Abgeleitete Dialogspur (16 kHz); das Original bleibt unangetastet, fertige Spuren werden genutzt."""
+    from ..engines.separate import separate_file
+
+    with session_scope() as db:
+        src = _source(db, source_id)
+        require_source(src, "process")
+        if not src.analysis_path:
+            raise UserFacingError("Die Analysefassung fehlt noch.", "Warte, bis die Quelle analysiert ist.")
+        original, project_id = storage.resolve(src.stored_path), src.project_id
+    target = isolation.track_path(project_id, source_id)
+    if target.exists():
+        return target
+    ctx.progress(step="Dialogspur erzeugen", force=True)
+
+    def cb(frac: float) -> None:
+        ctx.check()
+        report(frac)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    storage.require_free_space(200_000_000, storage.data_root())
+    with storage.atomic_path(target) as tmp:
+        separate_file(original, tmp, progress=cb)
+    return target
+
+
+@handler("isolate_dialogue")
+def isolate_dialogue(ctx: JobContext) -> dict[str, Any]:
+    """Dialogspur zum Vergleichen erzeugen (experimentell) – verändert keine Erkennung."""
+    sid = ctx.params["source_id"]
+    _dialogue_track(ctx, sid, lambda f: ctx.progress(done=f, total=1))
+    assert ctx.project_id
+    events.project_event(ctx.project_id, "speakers")
+    return {"source_id": sid}
+
+
+def _described(
+    ctx: JobContext, dia: Any, rows: list[tuple[str, float, float]], paths: dict[str, Path], report: Any
+) -> list[acoustics.VoiceTurn]:
+    """Stimmabdrücke für bekannte Zeitbereiche (Quelle, Beginn, Ende)."""
+    out = []
+    for i, (source_id, a, b) in enumerate(rows):
+        ctx.check()
+        b = min(b, a + acoustics.MAX_EMBED_SECONDS)
+        samples, _ = audio.read_wav(paths[source_id], a, b)
+        m = audio.quality_metrics(samples, acoustics.SR)
+        out.append(
+            acoustics.VoiceTurn(
+                a,
+                b,
+                b - a,
+                acoustics.normalize(dia.embed(samples)) if samples.size > 1600 else None,
+                metrics={k: m[k] for k in ("rms_db", "snr_db", "clipped_ratio")},
             )
-        else:
-            c = best[1]
-            c["turns"] += item["turns"]
-            c["windows"].add(item.get("window"))
-            if c["emb"] and item["emb"]:
-                v = (np.asarray(c["emb"]) * c["n"] + np.asarray(item["emb"])) / (c["n"] + 1)
-                c["emb"] = (v / (np.linalg.norm(v) or 1)).round(6).tolist()
-            c["n"] += 1
-    clusters.sort(key=lambda c: -sum(b - a for a, b in c["turns"]))
-    return clusters
+        )
+        report((i + 1) / len(rows))
+    return out
+
+
+@handler("speaker_profiles")
+def speaker_profiles(ctx: JobContext) -> dict[str, Any]:
+    """Berechnet fehlende Stimmabdrücke mit dem gewählten Modell, ohne die Zuordnung zu ändern."""
+    project_id = ctx.project_id
+    assert project_id
+    dia = get_diarizer(_preset_embedding(ctx.params.get("preset")))
+    model = dia.embedding_model
+    with session_scope() as db:
+        paths = {
+            s.id: storage.resolve(s.analysis_path)
+            for s in db.scalars(select(Source).where(Source.project_id == project_id))
+            if s.analysis_path and source_allows(s, "process")
+        }
+        have = {
+            (a, b)
+            for a, b in db.execute(
+                select(SpeakerSample.speaker_id, SpeakerSample.source_id).where(
+                    SpeakerSample.project_id == project_id, SpeakerSample.model == model
+                )
+            )
+        }
+        todo: dict[tuple[str, str], list[tuple[float, float]]] = defaultdict(list)
+        for g in db.scalars(
+            select(Segment).where(
+                Segment.source_id.in_(list(paths) or [""]),
+                Segment.speaker_id.is_not(None),
+                Segment.speaker_overlap.is_(False),
+            )
+        ):
+            if (g.speaker_id, g.source_id) not in have and g.end_s - g.start_s >= 1.0:
+                todo[(str(g.speaker_id), g.source_id)].append((g.start_s, g.end_s))
+    done = 0
+    for i, ((speaker_id, source_id), ranges) in enumerate(sorted(todo.items())):
+        plan = acoustics.pick_samples([acoustics.VoiceTurn(a, b, b - a, np.ones(1)) for a, b in ranges])
+
+        def report(frac: float, i: int = i) -> None:
+            ctx.progress(step="Stimmabdrücke berechnen", done=i + frac, total=len(todo))
+
+        found = _described(ctx, dia, [(source_id, t.start, t.end) for t in plan], paths, report)
+        with session_scope() as db:
+            current = db.get(Speaker, speaker_id)
+            if current is not None:
+                owner = idn.roots(db, project_id)[speaker_id]
+                done += idn.add_samples(db, project_id, source_id, owner, found, model)
+    with session_scope() as db:
+        for src in db.scalars(select(Source).where(Source.project_id == project_id)).all():
+            _missing_clips(db, src)
+        res = idn.after_change(db, project_id)
+        events.project_event(project_id, "speakers")
+    return {"samples": done, "match_suggestions": res["open"]}
+
+
+@handler("speaker_split")
+def speaker_split(ctx: JobContext) -> dict[str, Any]:
+    """Schlägt vor, welche Passagen eines Sprechers zu einer zweiten Stimme gehören (ändert nichts)."""
+    project_id = ctx.project_id
+    assert project_id
+    dia = get_diarizer(_preset_embedding(ctx.params.get("preset")))
+    profile = acoustics.profile_for(dia.embedding_key)
+    with session_scope() as db:
+        speaker = db.get(Speaker, ctx.params["speaker_id"])
+        if speaker is None or speaker.project_id != project_id or speaker.merged_into_id:
+            raise UserFacingError("Sprecher nicht gefunden.", "Lade die Ansicht neu.")
+        paths = {
+            s.id: storage.resolve(s.analysis_path)
+            for s in db.scalars(select(Source).where(Source.project_id == project_id))
+            if s.analysis_path and source_allows(s, "process")
+        }
+        segs = [
+            (g.id, g.source_id, g.start_s, g.end_s)
+            for g in db.scalars(
+                select(Segment)
+                .where(Segment.speaker_id == speaker.id, Segment.source_id.in_(list(paths) or [""]))
+                .order_by(Segment.source_id, Segment.start_s)
+            )
+        ]
+    # Aufwand begrenzen: die längsten Passagen entscheiden, der Rest wird danach zugeordnet
+    ctx.progress(step="Passagen vergleichen", done=0, total=1, force=True)
+    segs = sorted(segs, key=lambda g: g[2] - g[3])[:600]
+    turns = _described(ctx, dia, [g[1:] for g in segs], paths, lambda f: ctx.progress(done=f, total=1))
+    seeds = [i for i, t in enumerate(turns) if t.vector is not None and t.clean >= 1.0]
+    halves = acoustics.two_way([turns[i].vector for i in seeds], [turns[i].weight for i in seeds])  # type: ignore[misc]
+    if halves is None:
+        raise UserFacingError(
+            "Für einen Aufteilungsvorschlag gibt es zu wenige Passagen über 1 Sekunde.",
+            "Wähle die Passagen in der Liste von Hand aus.",
+        )
+    first, second, similarity = halves
+    cents = [
+        acoustics.centroid([turns[seeds[i]].vector for i in part], [turns[seeds[i]].weight for i in part])  # type: ignore[misc]
+        for part in (first, second)
+    ]
+    out: list[str] = []
+    unsure: list[str] = []
+    for g, t in zip(segs, turns, strict=True):
+        if t.vector is None:
+            unsure.append(g[0])
+            continue
+        a, b = (acoustics._dot(c, t.vector) for c in cents)
+        if b > a:
+            out.append(g[0])
+        if abs(a - b) < 0.05:
+            unsure.append(g[0])
+    level = (
+        "clear"
+        if similarity < profile.mixed
+        else "unclear"
+        if similarity < profile.mixed + 0.15
+        else "unlikely"
+    )
+    return {
+        "speaker_id": ctx.params["speaker_id"],
+        "segment_ids": out,
+        "uncertain_ids": unsure,
+        "checked": len(segs),
+        "level": level,
+    }
 
 
 def _target_label(run: TaskRun) -> str:
@@ -413,48 +607,10 @@ def suggest_roles(ctx: JobContext) -> dict[str, Any]:
     ctx.progress(step=f"Rollennamen vorschlagen ({_target_label(run)})", done=1, total=2, force=True)
     result = run.call(lambda c: writing.suggest_roles(c, ri.payload))
     used = run.summary()["used"] or {}
-    created = 0
     with session_scope() as db:
-        roles = {r.name.lower(): r for r in db.scalars(select(Role).where(Role.project_id == project_id))}
-        count = len(roles)
-        for sug in result.roles:
-            if sug.speaker_label not in ri.label_map:
-                continue
-            sid = ri.label_map[sug.speaker_label]
-            name = spk.clean_name(sug.name)
-            role = roles.get(name.lower())
-            ev = [
-                {
-                    "segment_id": ri.seg_map.get(e.segment_id, e.segment_id),
-                    "quote": e.quote,
-                    "via": used.get("locality", "local"),
-                }
-                for e in sug.evidence
-            ]
-            if role is None:
-                role = Role(
-                    project_id=project_id,
-                    name=name,
-                    kind=sug.kind,
-                    color=spk.color_for(count),
-                    speaker_ids=[sid],
-                    suggested=True,
-                    confirmed=False,
-                    confidence=sug.confidence,
-                    evidence=ev,
-                    description=sug.reason,
-                    origin="speaker",
-                )
-                db.add(role)
-                roles[name.lower()] = role
-                count += 1
-                created += 1
-            else:
-                role.speaker_ids = sorted({*(role.speaker_ids or []), sid})
-                if not role.confirmed:
-                    role.evidence = [*(role.evidence or []), *ev][:8]
+        counts = role_svc.apply_suggestions(db, project_id, result.roles, ri, used.get("locality", "local"))
         events.project_event(project_id, "roles")
-    return {"suggestions": len(result.roles), "created": created, "textai": [run.summary()]}
+    return {"suggestions": len(result.roles), **counts, "textai": [run.summary()]}
 
 
 @handler("voice_briefs")
@@ -1358,7 +1514,7 @@ def model_download_asr(ctx: JobContext) -> dict[str, Any]:
     s = get_settings()
     keys = set(ctx.params.get("keys") or [])
     done = []
-    specs = [whisper_spec(s.asr_model), *SEGMENTATION.values(), *EMBEDDING.values()]
+    specs = [whisper_spec(s.asr_model), *SEGMENTATION.values(), *EMBEDDING.values(), SEPARATION]
     todo = [sp for sp in specs if sp.key in keys]
     for i, spec in enumerate(todo):
         ctx.check()

@@ -37,7 +37,12 @@ import type {
   SetupOverview,
   Source,
   SourceList,
+  DiarizeOptions,
+  DiarizePreview,
+  ReviewItem,
+  SpeakerComparison,
   SpeakerOverview,
+  SpeakerTimelineData,
   StepInfo,
   SystemStatus,
   TemplateSettings,
@@ -212,17 +217,29 @@ export const transcriptApi = {
 
 // ------------------------------------------------------------------ Schritt 3
 export const speakerApi = {
-  diarize: (pid: string, force = false, maxSpeakers?: number) =>
-    api.post<Job>(
-      `/api/projects/${enc(pid)}/diarize${force ? '?force=true' : ''}`,
-      maxSpeakers ? { max_speakers: maxSpeakers } : {},
-    ),
+  diarize: (pid: string, force = false, options: DiarizeOptions = {}) =>
+    api.post<Job>(`/api/projects/${enc(pid)}/diarize${force ? '?force=true' : ''}`, options),
+  diarizePreview: (pid: string, sourceIds?: string[]) =>
+    api.post<DiarizePreview>(`/api/projects/${enc(pid)}/diarize/preview`, sourceIds ? { source_ids: sourceIds } : {}),
+  review: (pid: string) => api.get<{ items: ReviewItem[]; reliable: number }>(`/api/projects/${enc(pid)}/speakers/review`),
+  timeline: (sourceId: string) => api.get<SpeakerTimelineData>(`/api/sources/${enc(sourceId)}/speaker-timeline`),
+  undo: (pid: string) => api.post<{ undone: string; job: Job | null }>(`/api/projects/${enc(pid)}/speakers/undo`, {}),
+  /** Fehlende Stimmabdrücke berechnen, ohne Zuordnungen zu ändern. */
+  refresh: (pid: string) => api.post<Job>(`/api/projects/${enc(pid)}/speakers/refresh`, {}),
+  acceptReliable: (pid: string) =>
+    api.post<{ merged: number; skipped: number }>(`/api/projects/${enc(pid)}/speaker-matches/accept-reliable`, {}),
+  compare: (a: string, b: string) => api.post<SpeakerComparison>('/api/speakers/compare', { a, b }),
+  different: (a: string, b: string) => api.post<{ ok: boolean }>('/api/speakers/different', { a, b }),
+  suggestSplit: (id: string) => api.post<Job>(`/api/speakers/${enc(id)}/split/suggest`, {}),
+  makeDialogue: (sourceId: string) => api.post<Job>(`/api/sources/${enc(sourceId)}/dialogue`, {}),
+  deleteDialogue: (sourceId: string) => api.delete<{ ok: boolean }>(`/api/sources/${enc(sourceId)}/dialogue`),
   overview: (pid: string) => api.get<SpeakerOverview>(`/api/projects/${enc(pid)}/speakers`),
   segments: (speakerId: string, limit = 500) =>
     api.get<Segment[]>(`/api/speakers/${enc(speakerId)}/segments?limit=${limit}`),
-  patch: (id: string, body: { name?: string; color?: string }) => api.patch<{ ok: boolean }>(`/api/speakers/${enc(id)}`, body),
-  merge: (targetId: string, otherIds: string[]) =>
-    api.post<{ ok: boolean }>('/api/speakers/merge', { target_id: targetId, other_ids: otherIds }),
+  patch: (id: string, body: { name?: string; color?: string; verified?: boolean; aliases?: string[] }) =>
+    api.patch<{ ok: boolean }>(`/api/speakers/${enc(id)}`, body),
+  merge: (targetId: string, otherIds: string[], override = false) =>
+    api.post<{ ok: boolean }>('/api/speakers/merge', { target_id: targetId, other_ids: otherIds, override }),
   split: (id: string, segmentIds: string[], name?: string) =>
     api.post<{ id: string; name: string }>(`/api/speakers/${enc(id)}/split`, { segment_ids: segmentIds, name: name ?? null }),
   suggestClips: (id: string) => api.post<Clip[]>(`/api/speakers/${enc(id)}/clips/suggest`, {}),
@@ -231,7 +248,7 @@ export const speakerApi = {
   patchClip: (id: string, body: { start?: number; end?: number; ref_text?: string; favorite?: boolean }) =>
     api.patch<Clip>(`/api/clips/${enc(id)}`, body),
   deleteClip: (id: string) => api.delete<{ ok: boolean }>(`/api/clips/${enc(id)}`),
-  decideMatch: (id: string, decision: 'accept' | 'reject') =>
+  decideMatch: (id: string, decision: 'accept' | 'reject' | 'unsure' | 'later' | 'pending') =>
     api.post<{ ok: boolean; status: string }>(`/api/speaker-matches/${enc(id)}/${decision}`, {}),
   createRole: (pid: string, body: { name: string; kind?: 'character' | 'narrator'; description?: string; speaker_ids?: string[] }) =>
     api.post<Role>(`/api/projects/${enc(pid)}/roles`, body),
@@ -252,6 +269,8 @@ export const speakerApi = {
     }>,
   ) => api.patch<Role>(`/api/roles/${enc(id)}`, body),
   deleteRole: (id: string) => api.delete<{ ok: boolean }>(`/api/roles/${enc(id)}`),
+  decideProposal: (roleId: string, speakerId: string, decision: 'accept' | 'reject') =>
+    api.post<Role>(`/api/roles/${enc(roleId)}/proposals/${enc(speakerId)}/${decision}`, {}),
   suggestRoles: (pid: string, planId?: string | null) =>
     api.post<Job>(`/api/projects/${enc(pid)}/roles/suggest${planQuery(planId)}`, {}),
   confirm: (pid: string) => api.post<{ ok: boolean }>(`/api/projects/${enc(pid)}/speakers/confirm`, {}),
@@ -412,6 +431,8 @@ export const productionApi = {
 // ------------------------------------------------------------------ Medien-URLs (HTTP-Range)
 export const media = {
   sourceOriginal: (id: string) => `/api/media/sources/${enc(id)}/original`,
+  /** Experimentelle Dialogspur (abgeleitet, das Original bleibt unverändert) */
+  sourceDialogue: (id: string) => `/api/media/sources/${enc(id)}/dialogue`,
   sourceAnalysis: (id: string) => `/api/media/sources/${enc(id)}/analysis`,
   clip: (id: string) => `/api/media/clips/${enc(id)}`,
   candidate: (id: string) => `/api/media/candidates/${enc(id)}`,

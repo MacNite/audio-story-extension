@@ -26,14 +26,15 @@ def get_asr() -> ASREngine:
     return WhisperASR()
 
 
-def get_diarizer() -> DiarizationEngine:
+def get_diarizer(embedding: str | None = None) -> DiarizationEngine:
+    """Sprecheranalyse mit genau dem gewählten Embedding-Modell (Standard: Konfiguration)."""
     if test_mode():
         from .testing import TestDiarizer
 
         return TestDiarizer()
     from .diarize_sherpa import SherpaDiarizer
 
-    return SherpaDiarizer()
+    return SherpaDiarizer(embedding)
 
 
 def tts_engine_ids() -> list[str]:

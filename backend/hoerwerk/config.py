@@ -74,10 +74,11 @@ class Settings(BaseSettings):
     diarization_embedding: str = "nemo-titanet-small"
     diarization_threshold: float = 0.5
     diarization_window_seconds: int = 1800
-    speaker_match_threshold: float = 0.62
-    # Ähnlichkeit, ab der fensterweise erkannte Sprecher zu einer Person gruppiert werden
-    speaker_cluster_threshold: float = 0.72
-    # Höchstzahl erkannter Sprecher je Quelle (Standard für neue Projekte; je Projekt in Schritt 3 änderbar)
+    # Schwellen sind je Modell kalibriert (services/acoustics.py); nur zum Experimentieren überschreiben:
+    # Vorschlag „gleiche Stimme?“ bzw. Gruppieren von Passagen einer Quelle
+    speaker_match_threshold: float | None = None
+    speaker_cluster_threshold: float | None = None
+    # Früher erzwungene Höchstzahl, heute nur ein Richtwert (es wird nie zwangsweise zusammengelegt)
     diarization_max_speakers: int = 10
 
     # --- Text-KI (Ollama) ---

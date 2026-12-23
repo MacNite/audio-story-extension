@@ -65,6 +65,34 @@ SEGMENTATION = {
 }
 
 EMBEDDING = {
+    "wespeaker-campplus": ModelSpec(
+        key="emb-wespeaker-campplus",
+        group="diarization",
+        worker="asr",
+        label="WeSpeaker CAM++ LM (sherpa-onnx)",
+        purpose="Empfohlene Sprecher-Embeddings: schnell und deutlich trennschärfer",
+        source=f"{SHERPA_BASE}/speaker-recongition-models/wespeaker_en_voxceleb_CAM++_LM.onnx",
+        license="CC-BY-4.0 (WeSpeaker, VoxCeleb)",
+        approx_bytes=29_300_000,
+        required=False,
+        url=f"{SHERPA_BASE}/speaker-recongition-models/wespeaker_en_voxceleb_CAM++_LM.onnx",
+        files=("wespeaker_en_voxceleb_CAM++_LM.onnx",),
+        note="Voreinstellung „Ausgewogen“. Messwerte: docs/speaker-recognition-v2.md.",
+    ),
+    "3dspeaker-eres2net-en": ModelSpec(
+        key="emb-eres2net-en",
+        group="diarization",
+        worker="asr",
+        label="3D-Speaker ERes2Net VoxCeleb (sherpa-onnx)",
+        purpose="Genaueste gemessene Sprecher-Embeddings, insgesamt etwa doppelte Rechenzeit",
+        source=f"{SHERPA_BASE}/speaker-recongition-models/3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx",
+        license="Apache-2.0 (3D-Speaker)",
+        approx_bytes=26_500_000,
+        required=False,
+        url=f"{SHERPA_BASE}/speaker-recongition-models/3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx",
+        files=("3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx",),
+        note="Voreinstellung „Maximale Genauigkeit“.",
+    ),
     "nemo-titanet-small": ModelSpec(
         key="emb-titanet-small",
         group="diarization",
@@ -106,6 +134,37 @@ EMBEDDING = {
         files=("3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",),
     ),
 }
+
+
+# Voreinstellungen der Sprecheranalyse. „fast“ nutzt das bisher installierte Standardmodell.
+PRESETS: dict[str, tuple[str, str, str]] = {
+    "fast": ("Schnell", "nemo-titanet-small", "Kleinster Aufwand, verwechselt ähnliche Stimmen am ehesten."),
+    "balanced": ("Ausgewogen", "wespeaker-campplus", "Empfohlen: gleiche Geschwindigkeit, deutlich genauer."),
+    "accurate": (
+        "Maximale Genauigkeit",
+        "3dspeaker-eres2net-en",
+        "Verwechselt am wenigsten, braucht etwa doppelt so lange.",
+    ),
+}
+
+# Optionale Dialogspur (experimentell): Stimmen von Musik und Geräuschen trennen
+SEPARATION = ModelSpec(
+    key="sep-spleeter-2stems",
+    group="separation",
+    worker="asr",
+    label="Spleeter 2 Stems (sherpa-onnx, INT8)",
+    purpose="Experimentelle Dialogspur ohne Musik und Geräusche für die Sprecheranalyse",
+    source=f"{SHERPA_BASE}/source-separation-models/sherpa-onnx-spleeter-2stems-int8.tar.bz2",
+    license="MIT (Deezer Spleeter)",
+    approx_bytes=48_600_000,
+    required=False,
+    url=f"{SHERPA_BASE}/source-separation-models/sherpa-onnx-spleeter-2stems-int8.tar.bz2",
+    files=(
+        "sherpa-onnx-spleeter-2stems-int8/vocals.int8.onnx",
+        "sherpa-onnx-spleeter-2stems-int8/accompaniment.int8.onnx",
+    ),
+    note="Kann die Erkennung verbessern oder verschlechtern – mit eigenen Aufnahmen vergleichen.",
+)
 
 
 def whisper_spec(model: str) -> ModelSpec:
@@ -239,6 +298,7 @@ def all_specs() -> list[ModelSpec]:
     specs = [whisper_spec(s.asr_model)]
     specs += list(SEGMENTATION.values())
     specs += list(EMBEDDING.values())
+    specs.append(SEPARATION)
     specs += tts_specs()
     return specs
 
@@ -246,6 +306,23 @@ def all_specs() -> list[ModelSpec]:
 def selected_diarization_specs() -> list[ModelSpec]:
     s = get_settings()
     return [SEGMENTATION[s.diarization_segmentation], EMBEDDING[s.diarization_embedding]]
+
+
+def preset_status() -> list[dict[str, Any]]:
+    """Voreinstellungen mit Installationsstand – fehlt ein Modell, wird nichts stillschweigend ersetzt."""
+    seg = spec_installed(SEGMENTATION[get_settings().diarization_segmentation])[0]
+    test = get_settings().test_mode
+    return [
+        {
+            "key": key,
+            "label": label,
+            "help": text,
+            "model": EMBEDDING[emb].label,
+            "model_key": EMBEDDING[emb].key,
+            "installed": test or (seg and spec_installed(EMBEDDING[emb])[0]),
+        }
+        for key, (label, emb, text) in PRESETS.items()
+    ]
 
 
 def catalog_status() -> list[dict[str, Any]]:
@@ -268,7 +345,7 @@ def catalog_status() -> list[dict[str, Any]]:
                 "installed": installed,
                 "installed_bytes": size,
                 "note": spec.note,
-                "selected": spec.group != "diarization" or spec.key in selected,
+                "selected": spec.group not in ("diarization", "separation") or spec.key in selected,
             }
         )
     return out

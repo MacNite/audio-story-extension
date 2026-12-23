@@ -1,6 +1,7 @@
 # Stand und offene Punkte
 
-Stand: 19.12.2026 · Zweig `claude/quirky-thompson-mmqlax` · Version 0.1.0 · „Externer Chat“: Schreibaufgaben
+Stand: 23.12.2026 · Zweig `claude/hopeful-hypatia-er6g1w` · Version 0.1.0 · Sprechererkennung 2.0
+([speaker-recognition-v2.md](speaker-recognition-v2.md)); davor „Externer Chat“: Schreibaufgaben
 ohne API über ein Markdown-Paket und geprüften JSON-Import ([text-ki.md](text-ki.md#ohne-api-externer-chat-kopieren-und-einfügen)); davor Besetzungsabgleich mit
 Stimmvorgaben und Rückkopplung aus Serienbibel und Handlungsplan ([besetzung.md](besetzung.md)); davor
 optionales Hörspiel-Soundstudio mit Freesound und Openverse ([soundstudio.md](soundstudio.md)), Download aller Hörproben, einstellbare
@@ -16,7 +17,7 @@ als geprüft steht, gilt als nicht geprüft.
 | --- | --- |
 | Schritt 1 – Quellen | Fortsetzbare Uploads in Teilen (bis 20 GiB), Formatprüfung per ffprobe, Abweisung von DRM-Codecs, Duplikaterkennung, Kapitel aus M4B, Wellenform, Reihenfolge, Verwendung (Text/Stimme/beides), Rechtebestätigung je Datei (serverseitig erzwungen) |
 | Schritt 2 – Transkript | faster-whisper (small, INT8), Wortzeiten, unsichere Stellen, Bearbeiten mit Autospeichern, Teilen/Zusammenfügen, Rückgängig, Suche über alle Transkripte, Nahtstellenprüfung, Export TXT/SRT/JSON, Freigabe |
-| Schritt 3 – Sprecher | sherpa-onnx (Segmentierung + Sprecher-Embeddings), Höchstzahl erkannter Sprecher je Quelle (Standard 10, je Projekt 1–50; kleinere Stimmgruppen werden der ähnlichsten Stimme zugeordnet, nichts wird verworfen; Migration `0005`), Hörproben mit Eignungsbewertung, Zusammenführen über Bücher (nur nach Bestätigung), Abschnitte umhängen/abtrennen, Rollenvorschläge mit Belegen über die zugeordnete Text-KI |
+| Schritt 3 – Sprecher | sherpa-onnx (Segmentierung + Sprecher-Embeddings), Stufen Schnell/Ausgewogen/Maximale Genauigkeit, erwartete Stimmenzahl nur als Richtwert, mehrere Stimmproben je Person, dauerhafte Entscheidungen „gleich/verschieden/geprüft“, Prüfliste, A/B-Vergleich, Vorschlag zum Aufteilen, Zeitleiste mit Mehrfachauswahl, Besetzung der Serie, Vorschau vor Neuanalyse, Rückgängig, experimentelle Dialogspur, Hörproben mit Eignungsbewertung, Rollenvorschläge mit geprüften Belegen (mehrere Rollen je Sprecher, bestätigte Rollen bleiben unberührt); Migration `0007` |
 | Schritt 4 – Stimmen | Qwen3-TTS VoiceDesign (Varianten), Qwen3-TTS Base (Referenzstimme nur mit gespeicherter Einwilligung, Widerruf sperrt sofort, Löschen der Referenzdaten), Piper-Standardstimmen, unveränderliche Versionen, Testsätze; Besetzungsabgleich Rollen ↔ Serienbibel ↔ Handlungsplan (Verknüpfung, gleicher Name, eindeutiger Teilname), Rollen aus Bibel-Figuren, Ausblenden stummer Figuren, Stimmvorgaben je Rolle aus Regeln oder über die KI-Aufgabe „Stimmen beschreiben“ (`voice_briefs`, gleiche Freigaben wie die übrige Text-KI, extern nur Freigabefassung der Bibel), „Stimmen entwerfen“ für mehrere Rollen in einem Durchgang (Auswahl und Bestätigung bleiben manuell), Vorgabe als Startwert im Stimmdesign; Migration `0006` |
 | Schritt 5 – Skript | Serienbibel, Handlungsplan, Szenen, Manuskript-Import, Fassung aus Transkripten, Blockeditor mit getrenntem Regiefeld, Versionen mit Vergleich, Freigabesperre (fehlende Besetzung, Regie in Klammern, leere Blöcke); Handlungsplan darf neue Figuren anlegen (werden Rollen mit Stimmvorgabe), „Rollen, die vorkommen sollen“ wirkt auf die Planung, Besetzungshinweis in Fassung und Serienbibel mit Weg zu Schritt 4 |
 | Schritt 6 – Soundstudio (optional) | Projekttyp Hörbuch/Hörspiel (bestehende Projekte → Hörbuch, Migration `0004`), KI-Aufgabe „Vertonung planen“ (`sound_design`, gleiche Freigaben wie die übrige Text-KI) bzw. regelbasiert aus Regie, Ereignisse mit neun Ankerarten, Suche lokal → Freesound → Openverse mit Bewertung, Ausweichen und sichtbarem Grund, Automatisierungsstufen, „Hörspiel automatisch vertonen“, Geräuschregie, Mehrspur-Zeitleiste (Zoom, Verschieben/Trimmen per Maus, Touch und Tastatur, Mute/Solo, Szenenvorschau mit tatsächlichen Zeiten und Stems), Bibliothek mit Upload und Rechtebestätigung, Lizenzrichtlinie (NC nie automatisch, ND gesperrt, unbekannt nie ungeprüft), Bestätigung automatischer Übernahmen, Freigabe mit eingefrorenem Stand, Credits/Lizenzdateien nur für verwendete Dateien, abgesicherte Downloads (SSRF, Weiterleitungen, Rebinding, Typ, Größe), Online-Zugriff nur nach Einrichtung, Admin-Freigabe und Projektfreigabe, globale Offline-Sperre |
@@ -31,6 +32,21 @@ als geprüft steht, gilt als nicht geprüft.
 | Benutzerverwaltung | Rollen Administration/Bearbeitung, Berechtigung „Externe Text-KI“ je Konto, eigenes Passwort beim ersten Anmelden, Sperren (beendet Sitzungen und Live-Verbindungen), Passwort zurücksetzen, Löschen mit Übertragung der Projekte, immer mindestens ein aktives Admin-Konto; Projekte privat (Standard für neue) oder geteilt, Verwalten durch Eigentum oder Administration; zentrale Sichtbarkeitsprüfung je geladener Zeile (`access.py`), Einrichtung/KI-Anbieter/Benutzer nur für Administration; Migration `0003` (bestehende Konten → Administration, bestehende Projekte → geteilt); `reset-password --admin` |
 
 ## Geprüft
+
+### Sprechererkennung 2.0 (dieser Zweig, ohne Docker-Stack)
+
+| Prüfung (23.12.2026, Entwicklungscontainer) | Ergebnis |
+| --- | --- |
+| Ruff (Lint + Format), Mypy | bestanden |
+| Pytest (Unit + Integration mit PostgreSQL 16 und Redis) | 340 bestanden |
+| Migration `0006` → `0007` mit Altdaten, zurück und erneut; `alembic check` auf leerer Datenbank | bestanden, keine Abweichung |
+| Frontend: ESLint, TypeScript, Vitest, Produktions-Build | bestanden (130 Unit-Tests) |
+| API-Gesamtablauf gegen `scripts/dev-local.sh` (Test-Engines) | 144 Prüfungen bestanden |
+| Playwright Desktop + Pixel 7 gegen `dev-local.sh` + Vite-Vorschau | 42 bestanden |
+| `scripts/validate_compose.sh`, shellcheck `scripts/*.sh` | bestanden |
+| Messung mit den echten ONNX-Modellen an synthetischen Mini-Hörspielen | siehe [speaker-recognition-v2.md](speaker-recognition-v2.md#5-messungen) |
+
+Nicht geprüft: echte Hörspiele, Laufzeit auf dem Zielserver.
 
 ### Modellvererbung der Text-KI-Zuordnung (dieser Zweig, ohne Docker-Stack)
 
@@ -200,7 +216,9 @@ Weitere Läufe stehen im Abschnitt „CI-Läufe“ unten; spätere reine Doku-Co
 * Qualität der deutschen Synthese von Qwen3-TTS (Design und Nachbildung) und der Piper-Stimmen.
 * Qualität der automatisch erzeugten Stimmvorgaben (Regeln und „Stimmen beschreiben“) mit echtem
   Qwen3-TTS VoiceDesign und einem echten Sprachmodell; die Tests prüfen nur Ablauf, Daten und Freigaben.
-* Qualität der Sprechertrennung bei echten Hörbüchern (Musik, Geräusche, Überlappungen).
+* Qualität der Sprechertrennung bei echten Hörbüchern und Hörspielen (Musik, Geräusche, Überlappungen);
+  gemessen wurde nur mit synthetischen Stimmen. Anleitung für eigene Aufnahmen:
+  [speaker-recognition-v2.md](speaker-recognition-v2.md#7-mit-der-eigenen-sammlung-messen).
 * Ollama mit einem echten Qwen3-Modell (Rollen, Serienbibel, Szenen); in CI läuft nur eine Test-Ollama
   bzw. der Start des internen Ollama-Containers.
 * **Echte externe Text-KI-Anbieter** (OpenAI, Anthropic, Gemini, OpenAI-kompatibel): Anfrageformate
@@ -218,7 +236,7 @@ Weitere Läufe stehen im Abschnitt „CI-Läufe“ unten; spätere reine Doku-Co
   Vorschau und Import mit eigenem Freesound-Schlüssel und anonym bzw. mit Openverse-Zugang.
 * Klangqualität der Geräuschmischung (Ducking, Schleifen, Hall) mit echten Stimmen und echten Geräuschen;
   Rechenzeit der Szenenvorschau und der Hörspielproduktion auf dem Zielserver.
-* Wirkung der Sprecher-Höchstzahl auf echte, lange Hörbücher (Zuordnung kleiner Stimmgruppen).
+* Bedienung der Zeitleiste und Prüfliste mit sehr vielen Folgen (getestet mit zwei kurzen Quellen).
 
 ### Aus der Codeprüfung offen
 

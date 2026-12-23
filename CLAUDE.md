@@ -24,6 +24,9 @@ nur CPU. Benutzeroberfläche, Fehlermeldungen und Dokumentation sind **Deutsch**
   Suchbegriffe übertragen, Downloads nur über `sound/net.py` (SSRF-/Rebinding-/Größenschutz). NC-Lizenzen
   nie automatisch in kommerziellen Projekten, unbekannte Lizenzen nie ungeprüft. Tests nur gegen
   `scripts/fake_sound_providers.py` (`HOERWERK_SOUND_TEST_BASE`, nur im Testmodus).
+* Sprecher: nie automatisch zusammenführen, nie eine Höchstzahl erzwingen. Änderungen an Zuordnungen nur über
+  `services/identities.py` (hält Entscheidungen, Stimmproben und Rückgängig zusammen). Schwellen in `PROFILES`
+  nur nach Messung ändern (`docs/speaker-recognition-v2.md`).
 * Text-KI: Standard bleibt „Nur lokal“. Externe Übertragung nur nach serverseitiger Prüfung von
   Betriebsart, Datenumfang und Freigabe (an den Plan gebunden). API-Schlüssel nie an den Browser, in
   Logs, SSE, Auftragsparameter, Celery-Nachrichten oder Fehlertexte; Secrets nur in `api`/`worker`.
@@ -37,7 +40,10 @@ backend/hoerwerk/
   engines/      asr_whisper, diarize_sherpa, llm_ollama, tts_qwen, tts_piper, testing (Test-Adapter), catalog
   textai/       Text-KI: adapters/ (OpenAI, Anthropic, Gemini, kompatibel), netguard, secrets, store
                 (Auflösung), plan/privacy (Freigabe), runtime, costs, livecheck (manuelle Live-Prüfung)
-  services/     Fachlogik je Schritt (transcript, speakers, voices, script, writing, production)
+  services/     Fachlogik je Schritt (transcript, speakers, voices, script, writing, production); Sprecher:
+                acoustics (Gruppieren, Schwellen je Modell), identities (Personen, Entscheidungen, Rückgängig),
+                review (Prüfliste), role_evidence/roles (Rollenvorschläge), isolation (Dialogspur)
+  evaluation/   Messwerkzeug der Sprechererkennung (speaker-eval, speaker-export), DER/RTTM, früheres Verfahren
   sound/        Soundstudio: providers/ (lokal, Freesound, Openverse), net (sichere Downloads), licenses,
                 search (Bewertung/Ausweichen), design (KI-Aufgabe sound_design), plans, mix, credits, secrets
   worker/       celery_app.py (Queues, Heartbeat), tasks.py, sound_tasks.py (Auftrags-Handler)

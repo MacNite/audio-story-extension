@@ -30,6 +30,7 @@ from ..models import (
     VoiceProfile,
     VoiceVersion,
 )
+from ..services import isolation
 from .deps import DB, AuthDep, get_project
 
 router = APIRouter(prefix="/api/media", tags=["Medien"])
@@ -97,6 +98,15 @@ def source_analysis(source_id: str, _: AuthDep, db: DB) -> FileResponse:
     if s is None:
         raise NotFound("Quelle")
     return _send(s.analysis_path)
+
+
+@router.get("/sources/{source_id}/dialogue")
+def source_dialogue(source_id: str, _: AuthDep, db: DB) -> FileResponse:
+    """Experimentelle Dialogspur zum Vergleich mit dem Original."""
+    s = db.get(Source, source_id)
+    if s is None:
+        raise NotFound("Quelle")
+    return _send(storage.rel(isolation.track_path(s.project_id, s.id)))
 
 
 @router.get("/clips/{clip_id}")

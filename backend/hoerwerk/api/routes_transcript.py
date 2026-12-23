@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 
 from ..errors import UserFacingError
 from ..models import Segment, Source, Speaker, SpeakerClip, utcnow
+from ..services import identities as idn
 from ..services import transcript as tr
 from .deps import DB, AuthDep, get_project
 from .routes_sources import get_source
@@ -109,9 +110,9 @@ def patch_segment(segment_id: str, body: SegmentPatch, _: AuthDep, db: DB) -> di
         if spk is None:
             raise UserFacingError("Sprecher nicht gefunden.")
         tr.record_speaker_change(db, seg)
-        seg.speaker_id = spk.merged_into_id or spk.id
-        seg.speaker_manual = True
-        seg.speaker_ambiguous = False
+        target = db.get(Speaker, idn.roots(db, spk.project_id)[spk.id])
+        assert target is not None
+        idn.after_change(db, target.project_id, idn.move_segments(db, [seg], target))
     if body.role_id is not None or body.clear_role:
         seg.role_id = None if body.clear_role else body.role_id
     return tr.segment_to_dict(seg)
@@ -157,13 +158,13 @@ def bulk_assign(body: BulkRoleIn, _: AuthDep, db: DB) -> dict[str, int]:
     if len(projects) != 1:
         raise UserFacingError("Die Auswahl umfasst Abschnitte aus mehreren Projekten.")
     spk = _check_refs(db, next(iter(projects)), body.speaker_id, body.role_id or None)
-    target_speaker = (spk.merged_into_id or spk.id) if spk else None
-    for s in segs:
-        if body.speaker_id:
+    if spk:
+        for s in segs:
             tr.record_speaker_change(db, s)
-            s.speaker_id = target_speaker
-            s.speaker_manual = True
-            s.speaker_ambiguous = False
+        target = db.get(Speaker, idn.roots(db, spk.project_id)[spk.id])
+        assert target is not None
+        idn.assign(db, spk.project_id, list(segs), target)
+    for s in segs:
         if body.role_id is not None:
             s.role_id = body.role_id or None
     return {"updated": len(segs)}

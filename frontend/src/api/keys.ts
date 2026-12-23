@@ -26,6 +26,11 @@ export const qk = {
   boundary: (pid: string, sourceId: string) => ['p', pid, 'boundary', sourceId] as const,
   search: (pid: string, q: string) => ['p', pid, 'search', q] as const,
   speakers: (pid: string) => ['p', pid, 'speakers'] as const,
+  // Liegen unter „speakers“, damit jede Änderung an Sprechern auch diese Ansichten erneuert
+  speakerReview: (pid: string) => ['p', pid, 'speakers', 'review'] as const,
+  speakerTimeline: (pid: string, sourceId: string) => ['p', pid, 'speakers', 'timeline', sourceId] as const,
+  speakerCompare: (pid: string, a: string, b: string) => ['p', pid, 'speakers', 'compare', a, b] as const,
+  diarizePreview: (pid: string, ids: string) => ['p', pid, 'speakers', 'preview', ids] as const,
   speakerSegments: (pid: string, speakerId: string) => ['p', pid, 'speaker-segments', speakerId] as const,
   voices: (pid: string) => ['p', pid, 'voices'] as const,
   casting: (pid: string) => ['p', pid, 'casting'] as const,

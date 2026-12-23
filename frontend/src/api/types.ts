@@ -259,11 +259,29 @@ export interface Speaker {
   manual: boolean
   clips: Clip[]
   has_embedding: boolean
+  /** Vom Nutzer als „eine Person“ bestätigt – bleibt bei jeder neuen Analyse erhalten. */
+  verified: boolean
+  aliases: string[]
+  /** Folgen, in denen die Stimme vorkommt. */
+  sources: { id: string; seconds: number; segments: number }[]
 }
+
+/** Was eine Textstelle über „Wer spricht?“ verrät (serverseitig regelbasiert geprüft). */
+export type EvidenceKind = 'self' | 'narration' | 'addressed' | 'quoted' | 'mentioned' | 'speech'
 
 export interface Evidence {
   segment_id: string
   quote: string
+  kind?: EvidenceKind
+}
+
+/** Vorschlag, eine bestätigte Rolle zusätzlich mit einem Sprecher zu verknüpfen. */
+export interface RoleProposal {
+  speaker_id: string
+  confidence: number
+  support?: EvidenceKind
+  evidence?: Evidence[]
+  reason?: string
 }
 
 export interface Role {
@@ -286,6 +304,7 @@ export interface Role {
   voice_instruct: string
   voice_sample: string
   voice_brief_origin: BriefOrigin
+  proposals?: RoleProposal[]
 }
 
 export type RoleOrigin = 'speaker' | 'manual' | 'import' | 'bible' | 'outline' | ''
@@ -343,15 +362,136 @@ export interface SpeakerMatch {
   id: string
   a: string
   b: string
+  /** Kosinus-Ähnlichkeit – keine Wahrscheinlichkeit, daher nur als Einstufung (tier) anzeigen. */
   similarity: number
+  tier: 'reliable' | 'review'
+  status: MatchStatus
+}
+
+export type MatchStatus = 'pending' | 'later' | 'unsure'
+
+export type DiarizePreset = 'fast' | 'balanced' | 'accurate'
+
+export interface DiarizePresetInfo {
+  key: DiarizePreset
+  label: string
+  help: string
+  model: string
+  installed: boolean
+}
+
+export interface DiarizeOptions {
+  /** Richtwert je Quelle; 0 = keine Angabe. Begrenzt nichts. */
+  expected_speakers?: number
+  preset?: DiarizePreset
+  source_ids?: string[]
+  isolated?: boolean
+}
+
+export interface SpeakerSource {
+  id: string
+  name: string
+  duration: number | null
+  analyzed: boolean
+  speakers: number
+  /** Hinweis, wenn erkannte und erwartete Anzahl abweichen. */
+  hint: string | null
+  model: string | null
+  preset: DiarizePreset | null
+  isolated: boolean
+  analyzed_at: string | null
+  dialogue_track: boolean
+}
+
+export interface DiarizePreview {
+  hours: number
+  kept_segments: number
+  manual_segments: number
+  recomputed_segments: number
+  protected_speakers: number
+  automatic_speakers: number
+}
+
+export interface VoiceExample {
+  source_id: string
+  start: number
+  end: number
+  quality: number
+}
+
+export type ReviewKind = 'mixed' | 'duplicate' | 'cross' | 'weak' | 'open'
+
+export interface ReviewItem {
+  id: string
+  kind: ReviewKind
+  speaker_ids: string[]
+  seconds: number
+  reason: string
+  match_id?: string
+  tier?: 'reliable' | 'review'
+  status?: MatchStatus
+  action?: 'refresh' | 'listen'
+  source_id?: string
+  start?: number
+  count?: number
+  examples?: VoiceExample[]
+}
+
+export interface MergePreview {
+  target: string
+  others: string[]
+  segments: number
+  moved_segments: number
+  sources: string[]
+  roles: string[]
+  /** Widersprüche zu früheren Entscheidungen – brauchen eine ausdrückliche Bestätigung. */
+  conflicts: string[]
+  warnings: string[]
+}
+
+export interface SpeakerComparison {
+  sides: { id: string; examples: VoiceExample[] }[]
+  preview: MergePreview
+}
+
+export interface TimelineSegment {
+  id: string
+  start: number
+  end: number
+  speaker_id: string | null
+  text: string
+  manual: boolean
+  uncertain: boolean
+  overlap: boolean
+}
+
+export interface SpeakerTimelineData {
+  source_id: string
+  duration: number | null
+  /** Beginn, Ende, Sprecher, manuell (0/1), unsicher (0/1) */
+  turns: [number, number, string, number, number][]
+  segments: TimelineSegment[]
+}
+
+/** Ergebnis des Auftrags „speaker_split“: Vorschlag für die zweite Stimme. */
+export interface SplitSuggestion {
+  segment_ids: string[]
+  uncertain_ids: string[]
+  level: 'clear' | 'unclear' | 'unlikely'
 }
 
 export interface SpeakerOverview {
   speakers: Speaker[]
   matches: SpeakerMatch[]
   roles: Role[]
-  /** Höchstzahl erkannter Sprecher je Quelle (Projektwert, Standard, Obergrenze) */
-  limits: { max_speakers: number; default: number; upper: number }
+  sources: SpeakerSource[]
+  analysis: {
+    expected_speakers: number | null
+    preset: DiarizePreset | null
+    presets: DiarizePresetInfo[]
+    isolation_available: boolean
+  }
+  undo: { kind: string; label: string; at: string } | null
 }
 
 // ---------------------------------------------------------------- Schritt 4
