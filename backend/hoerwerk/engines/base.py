@@ -30,6 +30,19 @@ class Turn:
     speaker: int
 
 
+@dataclass
+class SpeechTurn:
+    """Zusammenhängende Passage einer Stimme. ``clean`` sind die Teile ohne gleichzeitige andere Stimme."""
+
+    start: float
+    end: float
+    clean: list[tuple[float, float]]
+
+    @property
+    def clean_seconds(self) -> float:
+        return sum(b - a for a, b in self.clean)
+
+
 class ASREngine(Protocol):
     engine_id: str
     model_id: str
@@ -46,6 +59,18 @@ class ASREngine(Protocol):
 
 class DiarizationEngine(Protocol):
     engine_id: str
+
+    @property
+    def embedding_key(self) -> str:
+        """Schlüssel der kalibrierten Schwellen (Katalogname des Modells)."""
+        ...
+
+    @property
+    def embedding_model(self) -> str:
+        """Eindeutige Kennung samt Modellstand – nur gleiche Kennungen sind vergleichbar."""
+        ...
+
+    def turns(self, samples: np.ndarray, *, progress: ProgressCb | None = None) -> list[SpeechTurn]: ...
 
     def diarize(self, samples: np.ndarray, *, progress: ProgressCb | None = None) -> list[Turn]: ...
 

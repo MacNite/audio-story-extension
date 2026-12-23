@@ -419,6 +419,7 @@ dependencies = [
 [package.optional-dependencies]
 asr = [
     { name = "faster-whisper" },
+    { name = "onnxruntime" },
     { name = "sherpa-onnx" },
     { name = "soundfile" },
 ]
@@ -454,6 +455,7 @@ requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.34,<1.0" },
     { name = "jsonschema", specifier = ">=4.23" },
     { name = "numpy", specifier = ">=2.1,<2.4" },
+    { name = "onnxruntime", marker = "extra == 'asr'", specifier = "==1.32.0" },
     { name = "piper-tts", marker = "extra == 'tts'", specifier = "==1.9.2" },
     { name = "psycopg", extras = ["binary"], specifier = "==3.3.10" },
     { name = "pydantic", specifier = "==2.14.4" },

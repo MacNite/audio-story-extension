@@ -93,23 +93,6 @@ def test_t07_turn_index_matches_brute_force() -> None:
                 assert near is not None and near[0] == pytest.approx(_brute_nearest(ws, we, turns))
 
 
-# --- T08: Sprecher aus demselben Fenster bleiben getrennt --------------------------------------
-def test_t08_same_window_speakers_never_merge() -> None:
-    from hoerwerk.worker.tasks import cluster_local_speakers
-
-    a = [1.0, 0.0, 0.0]
-    a2 = [0.99, 0.14, 0.0]  # sehr ähnlich zu a
-    local = [
-        {"window": 0, "emb": a, "turns": [(0, 10)]},
-        {"window": 0, "emb": a2, "turns": [(10, 20)]},
-        {"window": 1, "emb": a, "turns": [(30, 40)]},
-    ]
-    clusters = cluster_local_speakers(local, 0.8)
-    assert len(clusters) == 2
-    for c in clusters:
-        assert len(c["windows"]) == c["n"]  # nie zwei lokale Sprecher eines Fensters in einem Cluster
-
-
 # --- S02/S05: Szenenreihenfolge, Vorgeschichte, Kennungen ---------------------------------------
 OUTLINE = {
     "chapters": [
@@ -203,44 +186,3 @@ def test_a03_export_fingerprint_covers_metadata() -> None:
     assert fp != prod.export_fingerprint(project(meta={"author": "B", "narrator": "N"}), mix, ["Kapitel 1"])
     assert fp != prod.export_fingerprint(project(), mix, ["Kapitel Eins"])
     assert fp != prod.export_fingerprint(project(), {"c1": "fp2"}, ["Kapitel 1"])
-
-
-# --- Höchstzahl erkannter Sprecher je Quelle -----------------------------------------------------
-def test_limit_clusters_merges_smallest_into_most_similar() -> None:
-    from hoerwerk.services.speakers import limit_clusters
-
-    def cl(emb: list[float], seconds: float, window: int) -> dict[str, object]:
-        return {
-            "emb": emb,
-            "turns": [(window * 100.0, window * 100.0 + seconds)],
-            "n": 1,
-            "windows": {window},
-        }
-
-    big_a = cl([1.0, 0.0, 0.0], 300, 0)
-    big_b = cl([0.0, 1.0, 0.0], 200, 1)
-    near_a = cl([0.9, 0.1, 0.0], 5, 2)  # Flüstern derselben Person wie A
-    near_b = cl([0.1, 0.95, 0.0], 3, 3)
-    no_emb = cl([], 1, 4)  # ohne Stimmabdruck → größte Gruppe
-    out, merged = limit_clusters([near_b, big_b, no_emb, near_a, big_a], 2)
-    assert merged == 3 and len(out) == 2
-    a, b = out  # nach Sprechzeit sortiert
-    assert sorted(a["turns"]) == [(0.0, 300.0), (200.0, 205.0), (400.0, 401.0)]
-    assert sorted(b["turns"]) == [(100.0, 300.0), (300.0, 303.0)]
-    # Keine Sprechzeit geht verloren; Stimmabdruck bleibt normiert
-    total = sum(e - s for c in out for s, e in c["turns"])
-    assert total == 300 + 200 + 5 + 3 + 1
-    for c in out:
-        assert abs(sum(x * x for x in c["emb"]) - 1.0) < 1e-3
-
-
-def test_limit_clusters_keeps_small_sets_and_clamps() -> None:
-    from hoerwerk.config import get_settings
-    from hoerwerk.services.speakers import MAX_SPEAKERS_LIMIT, limit_clusters, max_speakers
-
-    one = [{"emb": [1.0], "turns": [(0.0, 1.0)], "n": 1, "windows": {0}}]
-    out, merged = limit_clusters(one, 10)
-    assert merged == 0 and out == one
-    assert max_speakers(None) == get_settings().diarization_max_speakers == 10
-    assert max_speakers(3) == 3
-    assert max_speakers(500) == MAX_SPEAKERS_LIMIT

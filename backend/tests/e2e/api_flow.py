@@ -265,31 +265,49 @@ def run(api: Api) -> None:
         api.post(f"/api/sources/{s['id']}/transcript/approve")
 
     # ---- Schritt 3 -------------------------------------------------------------------------
-    lim = api.get(f"/api/projects/{pid}/speakers")["limits"]
-    ok("Höchstzahl Sprecher: Standard 10 je Quelle", lim["max_speakers"] == 10 == lim["default"], lim)
-    api.req("POST", f"/api/projects/{pid}/diarize", json={"max_speakers": 0}, expect=422)
-    api.req("POST", f"/api/projects/{pid}/diarize", json={"max_speakers": lim["upper"] + 1}, expect=422)
-    j = api.wait(api.post(f"/api/projects/{pid}/diarize", {"max_speakers": 1}), "Sprecheranalyse (max. 1)")
+    api.req("POST", f"/api/projects/{pid}/diarize", json={"expected_speakers": -1}, expect=422)
+    api.req("POST", f"/api/projects/{pid}/diarize", json={"preset": "unbekannt"}, expect=422)
+    j = api.wait(
+        api.post(f"/api/projects/{pid}/diarize", {"expected_speakers": 1}), "Sprecheranalyse (1 erwartet)"
+    )
     sp = api.get(f"/api/projects/{pid}/speakers")
     per_source = Counter(s["source_id"] for s in sp["speakers"])
     ok(
-        "Höchstzahl wird je Quelle eingehalten, Rest zugeordnet statt verworfen",
-        set(per_source.values()) == {1}
-        and len(per_source) == 2
-        and (j.get("result") or {}).get("merged_by_limit", 0) >= 1
-        and sp["limits"]["max_speakers"] == 1,
-        (per_source, j.get("result"), sp["limits"]),
+        "Erwartete Sprecherzahl legt nichts zwangsweise zusammen",
+        len(per_source) == 2 and max(per_source.values()) >= 2,
+        per_source,
     )
+    ok(
+        "Abweichung von der erwarteten Sprecherzahl wird gemeldet",
+        any(s["hint"] and "1 erwartet" in s["hint"] for s in sp["sources"]),
+        sp["sources"],
+    )
+    before = {s["id"] for s in sp["speakers"]}
+    pre = api.post(f"/api/projects/{pid}/diarize/preview", {})
+    ok("Vorschau vor erneuter Analyse", pre["recomputed_segments"] > 0 and len(pre["sources"]) == 2, pre)
     api.wait(
-        api.post(f"/api/projects/{pid}/diarize?force=true", {"max_speakers": 10}), "Sprecheranalyse (max. 10)"
+        api.post(f"/api/projects/{pid}/diarize?force=true", {"expected_speakers": 0, "max_speakers": 1}),
+        "Sprecheranalyse (erneut, alte Höchstzahl wirkungslos)",
     )
     sp = api.get(f"/api/projects/{pid}/speakers")
     speakers = sp["speakers"]
+    ok("Erneute Analyse behält Sprecheridentitäten", {s["id"] for s in speakers} == before)
     ok("Sprecher erkannt (≥3 über beide Bücher)", len(speakers) >= 3, [s["label"] for s in speakers])
+    line = api.get(f"/api/sources/{a['id']}/speaker-timeline")
+    ok("Zeitleiste mit Passagen und Abschnitten", bool(line["turns"]) and bool(line["segments"]))
     ok("Hörproben ausgewählt", all(len(s["clips"]) >= 1 for s in speakers if s["speech_seconds"] > 8))
     ok("Buchübergreifender Abgleich vorgeschlagen", len(sp.get("matches", [])) >= 1, sp.get("matches"))
-    if sp.get("matches"):
-        api.post(f"/api/speaker-matches/{sp['matches'][0]['id']}/accept")
+    queue = api.get(f"/api/projects/{pid}/speakers/review")
+    m = next(x for x in queue["items"] if x["kind"] == "cross")
+    cmp = api.post("/api/speakers/compare", {"a": m["speaker_ids"][0], "b": m["speaker_ids"][1]})
+    ok("Direkter Vergleich mit Hörbeispielen", all(s["examples"] for s in cmp["sides"]), cmp)
+    api.post(f"/api/speaker-matches/{m['match_id']}/accept")
+    n = len(api.get(f"/api/projects/{pid}/speakers")["speakers"])
+    api.post(f"/api/projects/{pid}/speakers/undo")
+    again = api.get(f"/api/projects/{pid}/speakers")
+    ok("Zusammenführen rückgängig", len(again["speakers"]) == n + 1 == len(speakers))
+    m = next(x for x in again["matches"] if {x["a"], x["b"]} == set(m["speaker_ids"]))
+    api.post(f"/api/speaker-matches/{m['id']}/accept")
     # Text-KI: Standard nach Installation/Update ist „Nur lokal“; externe Ziele werden dann nie kontaktiert
     ti = api.get("/api/textai")
     ok("Text-KI-Betriebsart „Nur lokal“", ti["mode"] == "local", ti["mode"])

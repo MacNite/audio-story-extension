@@ -1,4 +1,7 @@
-"""Sprecherzuordnung, Hörproben-Auswahl, Stimmvergleich zwischen Büchern, Teilen/Zusammenführen."""
+"""Sprecherzuordnung und Hörproben-Auswahl.
+
+Stimmvergleich, Zusammenführen, Aufteilen und Rückgängig stehen in ``identities.py``.
+"""
 
 from __future__ import annotations
 
@@ -8,14 +11,12 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-from sqlalchemy import delete, select, update
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .. import audio, storage
-from ..config import get_settings
 from ..errors import UserFacingError
-from ..models import DiarizationTurn, Role, Segment, Source, Speaker, SpeakerClip, SpeakerMatch
+from ..models import DiarizationTurn, Project, Segment, Source, Speaker, SpeakerClip
 from .purpose import source_allows
 from .transcript import SENTENCE_END
 
@@ -35,63 +36,31 @@ VOICE_COLORS = [
 ]
 
 
-# Obergrenze für die einstellbare Höchstzahl erkannter Sprecher je Quelle
+# Obergrenze für die Angabe „erwartete Sprecher je Quelle“
 MAX_SPEAKERS_LIMIT = 50
 
 
-def max_speakers(value: int | None = None) -> int:
-    """Wirksame Höchstzahl erkannter Sprecher je Quelle (Projektwert, sonst Standard der Konfiguration)."""
-    value = value or get_settings().diarization_max_speakers
-    return max(1, min(MAX_SPEAKERS_LIMIT, int(value)))
+def expected_speakers(project: Project | None) -> int | None:
+    """Erwartete Sprecherzahl je Quelle – reiner Richtwert für Hinweise, nie eine Obergrenze."""
+    return project.expected_speakers if project else None
 
 
-def speech_seconds(turns: list[tuple[float, float]]) -> float:
-    return sum(b - a for a, b in turns)
-
-
-def limit_clusters(clusters: list[dict[str, Any]], limit: int) -> tuple[list[dict[str, Any]], int]:
-    """Begrenzt die Sprecherzahl einer Quelle auf `limit`.
-
-    Lange Hörbücher zerfallen fensterweise oft in viele Kleinstgruppen (Flüstern, Rufe, verstellte Stimmen,
-    Geräusche). Solange es zu viele sind, wird die Gruppe mit der wenigsten Sprechzeit der ähnlichsten
-    verbleibenden Gruppe zugeschlagen – ohne Stimmabdruck der größten. Nichts wird verworfen; falsche
-    Zuordnungen lassen sich in Schritt 3 per „Aufteilen“ korrigieren.
-    """
-    limit = max(1, limit)
-    out = sorted(clusters, key=lambda c: -speech_seconds(c["turns"]))
-    merged = 0
-    while len(out) > limit:
-        small = out.pop()
-        best = max(
-            out,
-            key=lambda c: cosine(c["emb"], small["emb"]) if c["emb"] and small["emb"] else -2.0,
+def count_hint(detected: int, expected: int | None) -> str | None:
+    if not expected or detected == expected:
+        return None
+    if detected > expected:
+        return (
+            f"{detected} Stimmen erkannt, {expected} erwartet. Es wurde nichts zwangsweise zusammengelegt – "
+            "prüfe die Vorschläge für gleiche Stimmen."
         )
-        w_best, w_small = speech_seconds(best["turns"]), speech_seconds(small["turns"])
-        if best["emb"] and small["emb"]:
-            v = (np.asarray(best["emb"]) * w_best + np.asarray(small["emb"]) * w_small) / max(
-                w_best + w_small, 1e-9
-            )
-            best["emb"] = (v / (np.linalg.norm(v) or 1)).round(6).tolist()
-        elif small["emb"]:
-            best["emb"] = small["emb"]
-        best["turns"] = best["turns"] + small["turns"]
-        best["windows"] = set(best.get("windows", set())) | set(small.get("windows", set()))
-        best["n"] = best.get("n", 1) + small.get("n", 1)
-        merged += 1
-        out.sort(key=lambda c: -speech_seconds(c["turns"]))
-    return out, merged
+    return (
+        f"Nur {detected} Stimmen erkannt, {expected} erwartet. Möglicherweise stecken mehrere Personen in "
+        "einem Sprecher – prüfe die Hinweise auf gemischte Stimmen."
+    )
 
 
 def color_for(index: int) -> str:
     return VOICE_COLORS[index % len(VOICE_COLORS)]
-
-
-def cosine(a: list[float] | np.ndarray, b: list[float] | np.ndarray) -> float:
-    va, vb = np.asarray(a, dtype=np.float32), np.asarray(b, dtype=np.float32)
-    if va.size == 0 or vb.size == 0 or va.shape != vb.shape:
-        return 0.0
-    na, nb = np.linalg.norm(va), np.linalg.norm(vb)
-    return float(va @ vb / (na * nb)) if na and nb else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -196,6 +165,23 @@ def assign_words(segments: list[Segment], turns: list[tuple[float, float, str]])
                 merged.append(r)
         results.append({"segment": seg, "runs": merged})
     return results
+
+
+def assign_from_turns(db: Session, src: Source) -> None:
+    """Ordnet die Abschnitte einer Quelle anhand der gespeicherten Sprecherzeitleiste neu zu."""
+    db.flush()
+    rows = db.scalars(select(DiarizationTurn).where(DiarizationTurn.source_id == src.id)).all()
+    apply_assignment(db, src, [(t.start_s, t.end_s, t.speaker_id) for t in rows])
+    manual = TurnIndex([(t.start_s, t.end_s, t.speaker_id) for t in rows if t.manual])
+    unsure = TurnIndex([(t.start_s, t.end_s, t.speaker_id) for t in rows if t.uncertain])
+    for seg in db.scalars(select(Segment).where(Segment.source_id == src.id)).all():
+        if seg.speaker_manual or not seg.speaker_id:
+            continue
+        half = 0.5 * max(0.01, seg.end_s - seg.start_s)
+        if manual.overlaps(seg.start_s, seg.end_s).get(seg.speaker_id, 0.0) >= half:
+            seg.speaker_manual, seg.speaker_ambiguous = True, False
+        elif unsure.overlaps(seg.start_s, seg.end_s).get(seg.speaker_id, 0.0) >= half:
+            seg.speaker_ambiguous = True
 
 
 def apply_assignment(db: Session, source: Source, turns: list[tuple[float, float, str]]) -> None:
@@ -467,188 +453,33 @@ def retrim_clip(
     return clip
 
 
-# ---------------------------------------------------------------------------
-# Vergleich zwischen Büchern, Zusammenführen, Teilen
-# ---------------------------------------------------------------------------
-def update_matches(db: Session, project_id: str) -> int:
-    s = get_settings()
-    speakers = db.scalars(
-        select(Speaker).where(Speaker.project_id == project_id, Speaker.merged_into_id.is_(None))
-    ).all()
-    existing = {
-        (m.speaker_a_id, m.speaker_b_id)
-        for m in db.scalars(select(SpeakerMatch).where(SpeakerMatch.project_id == project_id))
-    }
-    created = 0
-    for i, a in enumerate(speakers):
-        for b in speakers[i + 1 :]:
-            if a.source_id == b.source_id or not a.embedding or not b.embedding:
-                continue
-            if (a.id, b.id) in existing or (b.id, a.id) in existing:
-                continue
-            sim = cosine(a.embedding, b.embedding)
-            if sim >= s.speaker_match_threshold:
-                db.add(
-                    SpeakerMatch(
-                        project_id=project_id, speaker_a_id=a.id, speaker_b_id=b.id, similarity=round(sim, 4)
-                    )
-                )
-                created += 1
-    return created
-
-
-def merge_speakers(db: Session, target: Speaker, others: list[Speaker]) -> Speaker:
-    for o in others:
-        if o.id == target.id or o.project_id != target.project_id:
-            continue
-        db.execute(update(Segment).where(Segment.speaker_id == o.id).values(speaker_id=target.id))
-        db.execute(update(SpeakerClip).where(SpeakerClip.speaker_id == o.id).values(speaker_id=target.id))
-        db.execute(
-            update(DiarizationTurn).where(DiarizationTurn.speaker_id == o.id).values(speaker_id=target.id)
-        )
-        target.speech_seconds += o.speech_seconds
-        if o.embedding and target.embedding and len(o.embedding) == len(target.embedding):
-            v = (np.asarray(target.embedding) + np.asarray(o.embedding)) / 2
-            target.embedding = (v / (np.linalg.norm(v) or 1)).round(6).tolist()
-        o.merged_into_id = target.id
-        for role in db.scalars(select(Role).where(Role.project_id == target.project_id)).all():
-            if o.id in (role.speaker_ids or []):
-                role.speaker_ids = sorted({*(x for x in role.speaker_ids if x != o.id), target.id})
-        for m in db.scalars(
-            select(SpeakerMatch).where(
-                SpeakerMatch.status == "pending",
-                (SpeakerMatch.speaker_a_id == o.id) | (SpeakerMatch.speaker_b_id == o.id),
-            )
-        ).all():
-            if {m.speaker_a_id, m.speaker_b_id} == {o.id, target.id}:
-                m.status = "accepted"
-            else:
-                m.status = "rejected"
-    return target
-
-
-SPLIT_WARNING = "Nach Aufteilung des Sprechers zugeordnet – Stimme und Text prüfen"
-
-
-def split_speaker(db: Session, speaker: Speaker, segment_ids: list[str], name: str | None) -> Speaker:
-    """Trennt Passagen ab und ordnet die zugehörigen Zeitabschnitte und Hörproben mit um.
-
-    Der Merkmalsvektor des neuen Sprechers ist unbekannt (bis zur nächsten Analyse leer), damit beide
-    Stimmen nicht weiter wie derselbe Sprecher verglichen werden. Betroffene Hörproben werden markiert.
-    """
-    segs = db.scalars(
-        select(Segment).where(Segment.id.in_(segment_ids), Segment.speaker_id == speaker.id)
-    ).all()
-    if not segs:
-        raise UserFacingError("Wähle Passagen dieses Sprechers aus, die abgetrennt werden sollen.")
-    count = len(db.scalars(select(Speaker.id).where(Speaker.project_id == speaker.project_id)).all())
-    new = Speaker(
-        project_id=speaker.project_id,
-        source_id=segs[0].source_id,
-        label=f"S{count + 1}",
-        name=name or f"Sprecher {count + 1}",
-        color=color_for(count),
-        manual=True,
-        embedding=[],
-    )
-    db.add(new)
-    db.flush()
-    moved = 0.0
-    ranges: dict[str, list[tuple[float, float]]] = defaultdict(list)
-    for s in segs:
-        s.speaker_id = new.id
-        s.speaker_manual = True
-        moved += s.end_s - s.start_s
-        ranges[s.source_id].append((s.start_s, s.end_s))
-
-    def inside(source_id: str, a: float, b: float) -> bool:
-        mid = (a + b) / 2
-        return any(x - 0.05 <= mid <= y + 0.05 for x, y in ranges.get(source_id, []))
-
-    def touches(source_id: str, a: float, b: float) -> bool:
-        return any(b > x and a < y for x, y in ranges.get(source_id, []))
-
-    for t in db.scalars(select(DiarizationTurn).where(DiarizationTurn.speaker_id == speaker.id)).all():
-        if inside(t.source_id, t.start_s, t.end_s):
-            t.speaker_id = new.id
-    for clip in db.scalars(select(SpeakerClip).where(SpeakerClip.speaker_id == speaker.id)).all():
-        if not touches(clip.source_id, clip.start_s, clip.end_s):
-            continue
-        if inside(clip.source_id, clip.start_s, clip.end_s):
-            clip.speaker_id = new.id
-        if SPLIT_WARNING not in (clip.warnings or []):
-            clip.warnings = [*(clip.warnings or []), SPLIT_WARNING]
-    new.speech_seconds = round(moved, 2)
-    speaker.speech_seconds = max(0.0, speaker.speech_seconds - moved)
-    return new
-
-
-def reset_source_diarization(db: Session, src: Source) -> dict[str, int]:
-    """Entfernt die Erkennungsergebnisse genau einer Quelle vor einer erneuten Sprecheranalyse.
-
-    Projektweite Sprecher bleiben erhalten, solange sie außerhalb dieser Quelle verwendet werden
-    (zusammengeführte Segmente/Hörproben anderer Bücher, Rollen, Berechtigungen, Zusammenführungen).
-    Manuelle Zuordnungen auf solche Sprecher bleiben bestehen.
-    """
-    from ..models import VoiceConsent
-
-    old_ids = {x.id for x in db.scalars(select(Speaker).where(Speaker.source_id == src.id)).all()}
-    for clip in db.scalars(
-        select(SpeakerClip).where(SpeakerClip.source_id == src.id, SpeakerClip.manual.is_(False))
-    ).all():
-        if clip.favorite:
-            continue
-        storage.resolve(clip.path).unlink(missing_ok=True) if clip.path else None
-        db.delete(clip)
-    db.execute(delete(DiarizationTurn).where(DiarizationTurn.source_id == src.id))
-    db.flush()
-    keep: set[str] = set()
-    if old_ids:
-        used_elsewhere = set(
-            db.scalars(
-                select(Segment.speaker_id).where(Segment.speaker_id.in_(old_ids), Segment.source_id != src.id)
-            ).all()
-        )
-        used_elsewhere |= set(
-            db.scalars(select(SpeakerClip.speaker_id).where(SpeakerClip.speaker_id.in_(old_ids))).all()
-        )
-        used_elsewhere |= set(
-            db.scalars(select(Speaker.merged_into_id).where(Speaker.merged_into_id.in_(old_ids))).all()
-        )
-        used_elsewhere |= set(
-            db.scalars(select(VoiceConsent.speaker_id).where(VoiceConsent.speaker_id.in_(old_ids))).all()
-        )
-        for role in db.scalars(select(Role).where(Role.project_id == src.project_id)).all():
-            used_elsewhere |= set(role.speaker_ids or []) & old_ids
-        keep = {x for x in used_elsewhere if x}
-    for seg in db.scalars(select(Segment).where(Segment.source_id == src.id)).all():
-        if seg.speaker_manual and seg.speaker_id in keep:
-            continue  # manuelle Zuordnung zu einem weiterhin gültigen Sprecher bleibt
-        seg.speaker_id, seg.speaker_manual = None, False
-        seg.speaker_overlap, seg.speaker_ambiguous = False, False
-    removed = old_ids - keep
-    if removed:
-        db.execute(
-            delete(SpeakerMatch).where(
-                SpeakerMatch.speaker_a_id.in_(removed) | SpeakerMatch.speaker_b_id.in_(removed)
-            )
-        )
-        db.execute(delete(Speaker).where(Speaker.id.in_(removed)))
-    return {"removed": len(removed), "kept": len(keep)}
-
-
 def speaker_stats(db: Session, speaker_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Umfang je Sprecher, zusätzlich aufgeschlüsselt nach Quelle (``sources``)."""
     out: dict[str, dict[str, Any]] = {
-        sid: {"segments": 0, "seconds": 0.0, "ambiguous": 0, "overlap": 0} for sid in speaker_ids
+        sid: {"segments": 0, "seconds": 0.0, "ambiguous": 0, "overlap": 0, "sources": {}}
+        for sid in speaker_ids
     }
     if not speaker_ids:
         return out
-    for s in db.scalars(select(Segment).where(Segment.speaker_id.in_(speaker_ids))).all():
-        st = out[s.speaker_id]  # type: ignore[index]
-        st["segments"] += 1
-        st["seconds"] += s.end_s - s.start_s
-        st["ambiguous"] += int(s.speaker_ambiguous)
-        st["overlap"] += int(s.speaker_overlap)
+    seconds = func.sum(Segment.end_s - Segment.start_s)
+    for sid, source_id, n, sec, amb, ov in db.execute(
+        select(
+            Segment.speaker_id,
+            Segment.source_id,
+            func.count(),
+            seconds,
+            func.count().filter(Segment.speaker_ambiguous.is_(True)),
+            func.count().filter(Segment.speaker_overlap.is_(True)),
+        )
+        .where(Segment.speaker_id.in_(speaker_ids))
+        .group_by(Segment.speaker_id, Segment.source_id)
+    ):
+        st = out[str(sid)]
+        st["segments"] += n
+        st["seconds"] += float(sec or 0)
+        st["ambiguous"] += amb
+        st["overlap"] += ov
+        st["sources"][source_id] = {"segments": n, "seconds": round(float(sec or 0), 1)}
     return out
 
 

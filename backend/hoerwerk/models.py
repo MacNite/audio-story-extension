@@ -114,8 +114,12 @@ class Project(Base):
     visibility: Mapped[str] = mapped_column(String(16), default="private", server_default="private")
     # "audiobook" | "radio_play" – Altprojekte sind Hörbücher
     kind: Mapped[str] = mapped_column(String(16), default="audiobook", server_default="audiobook")
-    # Höchstzahl erkannter Sprecher je Quelle; None = Standard aus der Konfiguration
+    # Altwert „Höchstzahl erkannter Sprecher“: nur noch Richtwert, führt nie zu Zusammenlegungen
     max_speakers: Mapped[int | None] = mapped_column(Integer)
+    # Erwartete Sprecherzahl je Quelle (Hinweis bei Abweichung); None = keine Angabe
+    expected_speakers: Mapped[int | None] = mapped_column(Integer)
+    # Voreinstellung der Sprecheranalyse: fast | balanced | accurate; None = Standard der Konfiguration
+    diarization_preset: Mapped[str | None] = mapped_column(String(20))
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = _ts()
 
@@ -229,7 +233,7 @@ class TranscriptOp(Base):
 
 
 class DiarizationTurn(Base):
-    """Rohsegmente der Sprecheranalyse (Zeitbezug zur Originaldatei)."""
+    """Sprecherzeitleiste: Passagen je Stimme mit Zeitbezug zur Originaldatei."""
 
     __tablename__ = "diarization_turns"
     id: Mapped[str] = _id()
@@ -237,6 +241,10 @@ class DiarizationTurn(Base):
     speaker_id: Mapped[str] = mapped_column(String(32), index=True)
     start_s: Mapped[float] = mapped_column(Float)
     end_s: Mapped[float] = mapped_column(Float)
+    # Von Hand zugeordneter Zeitbereich: gilt auch nach neuer Transkription oder Analyse
+    manual: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    # Knappe Entscheidung (zu kurz oder zwei Stimmen ähnlich nah)
+    uncertain: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
 
 
 # ---------------------------------------------------------------------------
@@ -251,9 +259,79 @@ class Speaker(Base):
     name: Mapped[str] = mapped_column(String(120))
     color: Mapped[str] = mapped_column(String(16))
     embedding: Mapped[list[Any]] = mapped_column(JSONType, default=list)
+    # Modell des Stimmabdrucks; leer = Altbestand (nicht vergleichbar, erst neu berechnen)
+    embedding_model: Mapped[str] = mapped_column(String(160), default="", server_default="")
     speech_seconds: Mapped[float] = mapped_column(Float, default=0.0)
     merged_into_id: Mapped[str | None] = mapped_column(String(32))
     manual: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Von Hand geprüft: „eine Person“ – bleibt bei jeder neuen Analyse erhalten
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Weitere Namen der Person (z. B. Künstlername); Figuren stehen in den Rollen
+    aliases: Mapped[list[Any]] = mapped_column(JSONType, default=list, server_default=text("'[]'"))
+    created_at: Mapped[datetime] = _ts()
+
+
+class SpeakerSample(Base):
+    """Einzeln berechneter Stimmabdruck eines Ausschnitts – die Grundlage aller Stimmvergleiche.
+
+    Mehrere Ausschnitte je Sprecher bilden Sprechweisen und Folgen ab. Vektoren verschiedener Modelle
+    (``model``) werden nie miteinander verglichen. Bleibt lokal, wird nie an Text-KI übertragen.
+    """
+
+    __tablename__ = "speaker_samples"
+    id: Mapped[str] = _id()
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    source_id: Mapped[str] = mapped_column(ForeignKey("sources.id", ondelete="CASCADE"), index=True)
+    speaker_id: Mapped[str] = mapped_column(String(32), index=True)
+    start_s: Mapped[float] = mapped_column(Float)
+    end_s: Mapped[float] = mapped_column(Float)
+    vector: Mapped[list[Any]] = mapped_column(JSONType)
+    model: Mapped[str] = mapped_column(String(160))  # Kennung einschließlich Modellstand
+    quality: Mapped[float] = mapped_column(Float, default=0.0)  # 0..1, Gewicht im Stimmprofil
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    created_at: Mapped[datetime] = _ts()
+
+
+class SpeakerConstraint(Base):
+    """Bestätigte Entscheidung über zwei Sprecher – gilt für alle künftigen Analysen.
+
+    ``different``: nie zusammenlegen. „Gleiche Stimme“ steckt in ``Speaker.merged_into_id``.
+    """
+
+    __tablename__ = "speaker_constraints"
+    __table_args__ = (UniqueConstraint("speaker_a_id", "speaker_b_id"),)
+    id: Mapped[str] = _id()
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    speaker_a_id: Mapped[str] = mapped_column(ForeignKey("speakers.id", ondelete="CASCADE"))
+    speaker_b_id: Mapped[str] = mapped_column(ForeignKey("speakers.id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(String(20), default="different")
+    origin: Mapped[str] = mapped_column(String(20), default="manual")  # manual | split
+    created_at: Mapped[datetime] = _ts()
+
+
+class SpeakerOperation(Base):
+    """Rückgängig-Protokoll für Sprecherkorrekturen und erneute Analysen (Schnappschuss davor)."""
+
+    __tablename__ = "speaker_operations"
+    id: Mapped[str] = _id()
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(20))  # merge | split | assign | diarize
+    label: Mapped[str] = mapped_column(String(300))
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONType)
+    created_at: Mapped[datetime] = _ts()
+
+
+class DiarizationRun(Base):
+    """Nachvollziehbarkeit: womit und mit welchem Ergebnis eine Quelle analysiert wurde."""
+
+    __tablename__ = "diarization_runs"
+    id: Mapped[str] = _id()
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    source_id: Mapped[str] = mapped_column(ForeignKey("sources.id", ondelete="CASCADE"), index=True)
+    engine: Mapped[str] = mapped_column(String(80))
+    model: Mapped[str] = mapped_column(String(160))
+    params: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    result: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     created_at: Mapped[datetime] = _ts()
 
 
@@ -264,7 +342,11 @@ class SpeakerMatch(Base):
     speaker_a_id: Mapped[str] = mapped_column(String(32))
     speaker_b_id: Mapped[str] = mapped_column(String(32))
     similarity: Mapped[float] = mapped_column(Float)
-    status: Mapped[str] = mapped_column(String(20), default="pending")  # pending|accepted|rejected
+    # pending | later | unsure (offen) · accepted | rejected (entschieden)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    # reliable: über der kalibrierten Schwelle · review: mehrdeutig, bitte anhören
+    tier: Mapped[str] = mapped_column(String(20), default="review", server_default="review")
+    evidence: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, server_default=text("'{}'"))
     created_at: Mapped[datetime] = _ts()
 
 

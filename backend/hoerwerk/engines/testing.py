@@ -17,7 +17,17 @@ from typing import Any
 
 import numpy as np
 
-from .base import POST_PARAMS, ParamSpec, ProgressCb, SynthResult, TTSCapabilities, Turn, Word, apply_post
+from .base import (
+    POST_PARAMS,
+    ParamSpec,
+    ProgressCb,
+    SpeechTurn,
+    SynthResult,
+    TTSCapabilities,
+    Turn,
+    Word,
+    apply_post,
+)
 
 TEST_TAG = "hoerwerk_test_transcript"
 SR = 16000
@@ -154,6 +164,14 @@ class TestASR:
 # ---------------------------------------------------------------------------
 class TestDiarizer:
     engine_id = "test-diarizer"
+    embedding_key = "test"
+    embedding_model = "test-tonhoehe-1"
+
+    def turns(self, samples: np.ndarray, *, progress: ProgressCb | None = None) -> list[SpeechTurn]:
+        out = [SpeechTurn(t.start, t.end, [(t.start, t.end)]) for t in self.diarize(samples)]
+        if progress:
+            progress(1.0)
+        return out
 
     def diarize(self, samples: np.ndarray, *, progress: ProgressCb | None = None) -> list[Turn]:
         regions = speech_regions(samples)
