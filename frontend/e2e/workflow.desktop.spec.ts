@@ -124,15 +124,55 @@ test('Schritt 2: Transkript suchen, korrigieren und freigeben', async () => {
 
 test('Schritt 3: Sprecher zusammenführen, korrigieren und Rollen bestätigen', async () => {
   await api.idle(projectId)
-  await expect(page.getByTestId('speaker-card').first()).toBeVisible()
-  // Höchstzahl erkannter Sprecher je Quelle (Standard 10) ist sichtbar und beim Neu-Erkennen änderbar
-  await expect(page.getByTestId('speaker-limit')).toHaveText('höchstens 10 je Quelle')
+  // Erste Ansicht: die wenigen Entscheidungen mit der größten Wirkung
+  await expect(page.getByTestId('source-analysis')).toBeVisible()
+  const pair = page.locator('[data-testid="review-item"][data-kind="cross"]').first()
+  await expect(pair).toBeVisible()
+  await shot(page, '03a-pruefen')
 
-  // Gleiche Erzählerstimme in beiden Büchern zusammenführen
-  const match = page.getByTestId('speaker-match').first()
-  await match.getByRole('button', { name: 'Gleiche Person …' }).click()
-  await page.getByTestId('match-confirm').getByRole('button', { name: 'Zusammenführen' }).click()
-  await expect(page.getByTestId('speaker-match')).toHaveCount(0)
+  // Gleiche Erzählerstimme in beiden Büchern: vergleichen, zusammenführen, zurücknehmen, erneut
+  const mergePair = async () => {
+    const n = await page.locator('[data-testid="review-item"][data-kind="cross"]').count()
+    await pair.getByRole('button', { name: 'Vergleichen' }).click()
+    const cmp = page.getByTestId('compare-dialog')
+    await cmp.getByRole('button', { name: /^A anhören/ }).click()
+    await cmp.getByRole('button', { name: 'Gleiche Stimme – zusammenführen' }).click()
+    await expect(page.locator('[data-testid="review-item"][data-kind="cross"]')).toHaveCount(n - 1)
+    if (await cmp.isVisible()) await cmp.getByRole('button', { name: 'Schließen' }).click()
+    return n
+  }
+  const pairs = await mergePair()
+  await page.getByTestId('speaker-undo').click()
+  await expect(page.locator('[data-testid="review-item"][data-kind="cross"]')).toHaveCount(pairs)
+  for (let i = 0; i < pairs; i++) await mergePair()
+
+  // Zeitleiste: mit der Tastatur wählen, zwei Abschnitte markieren
+  await page.getByTestId('tab-zeitleiste').click()
+  const list = page.getByTestId('speaker-timeline').getByRole('listbox')
+  await expect(page.getByTestId('timeline-segment').first()).toBeVisible()
+  await list.focus()
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('Space')
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('Space')
+  await expect(page.getByTestId('timeline-selection')).toContainText('2 markiert')
+  await shot(page, '03b-zeitleiste')
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('timeline-selection')).toHaveCount(0)
+
+  // Vorschau der Neuanalyse: zeigt, was erhalten bleibt, und ändert nichts
+  await page.getByRole('button', { name: 'Neu erkennen' }).click()
+  const re = page.getByTestId('rediarize-dialog')
+  await expect(re.getByTestId('rediarize-preview')).toContainText('Bleibt erhalten')
+  await re.getByTestId('expected-speakers').fill('abc')
+  await expect(re.getByRole('button', { name: 'Neu erkennen' })).toBeDisabled()
+  await re.getByRole('button', { name: 'Abbrechen' }).click()
+
+  await page.getByTestId('tab-besetzung').click()
+  await expect(page.getByTestId('cast-row').first()).toBeVisible()
+  await shot(page, '03c-besetzung')
+  await page.getByTestId('tab-sprecher').click()
+  await expect(page.getByTestId('speaker-card').first()).toBeVisible()
 
   // Sprecherkorrektur: einen Abschnitt einem anderen Sprecher zuordnen
   const card = page.getByTestId('speaker-card').first()
