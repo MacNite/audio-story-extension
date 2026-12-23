@@ -41,7 +41,7 @@ PROFILES: dict[str, Profile] = {
     "nemo-titanet-large": Profile(0.40, 0.20, 0.93, 0.55, 0.50),
     "wespeaker-campplus": Profile(0.50, 0.35, 0.85, 0.60, 0.58),
     "3dspeaker-eres2net-en": Profile(0.50, 0.25, 0.80, 0.60, 0.58),
-    "3dspeaker-eres2net-base": Profile(0.50, 0.30, 0.90, 0.60, 0.30),
+    "3dspeaker-eres2net-base": Profile(0.55, 0.30, 0.93, 0.65, 0.62),
     "test": Profile(0.60, 0.60, 0.90, 0.60, 0.40),
 }
 

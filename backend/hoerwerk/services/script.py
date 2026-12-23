@@ -634,8 +634,9 @@ def import_transcripts(db: Session, v: ScriptVersion) -> dict[str, int]:
             "Gib in Schritt 2 mindestens ein Transkript frei.",
         )
     roles = db.scalars(select(Role).where(Role.project_id == v.project_id)).all()
+    # Ohne Rolle am Abschnitt zählt die erste verknüpfte Rolle – bestätigte vor vorgeschlagenen
     speaker_role: dict[str, str] = {}
-    for r in roles:
+    for r in sorted(roles, key=lambda r: not r.confirmed):
         for sid in r.speaker_ids or []:
             speaker_role.setdefault(sid, r.id)
     merged = {

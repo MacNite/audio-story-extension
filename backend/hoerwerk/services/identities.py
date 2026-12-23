@@ -731,7 +731,7 @@ def assign(db: Session, project_id: str, segs: list[Segment], target: Speaker) -
         db,
         project_id,
         "assign",
-        f"{len(segs)} Abschnitte → {target.name}",
+        f"{len(segs)} Abschnitt{'' if len(segs) == 1 else 'e'} → {target.name}",
         {s.source_id for s in segs},
     )
     touched = move_segments(db, segs, target)
@@ -925,7 +925,7 @@ def split(db: Session, speaker: Speaker, segment_ids: list[str], name: str | Non
         db,
         speaker.project_id,
         "split",
-        f"{len(segs)} Abschnitte von {speaker.name} abgetrennt",
+        f"{len(segs)} Abschnitt{'' if len(segs) == 1 else 'e'} von {speaker.name} abgetrennt",
         {s.source_id for s in segs},
     )
     new = new_speaker(db, speaker.project_id, segs[0].source_id, name)

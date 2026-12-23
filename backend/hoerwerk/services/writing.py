@@ -258,8 +258,8 @@ def suggest_roles(client: TextClient, speakers: list[dict[str, Any]]) -> RoleSug
     user = (
         "Sprecher und Textproben:\n"
         + data_block("\n".join(lines))
-        + "\nLiefere je erkennbarer Rolle einen Eintrag in roles. Spricht jemand mehrere Rollen, sind mehrere "
-        "Einträge mit demselben speaker_label erlaubt."
+        + "\nLiefere je erkennbarer Rolle einen Eintrag in roles. Spricht jemand mehrere Rollen, sind "
+        "mehrere Einträge mit demselben speaker_label erlaubt."
     )
 
     def validate(r: RoleSuggestions) -> list[str]:
