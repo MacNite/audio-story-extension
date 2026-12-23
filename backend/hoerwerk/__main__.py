@@ -6,6 +6,7 @@ worker           Celery-Worker der Rolle aus HOERWERK_ROLE starten (worker | wor
 healthcheck      Für Docker-Healthchecks der jeweiligen Rolle
 reset-password   Passwort eines Kontos setzen (neues Passwort über Standardeingabe)
 acceptance       Abnahmetest mit echten CPU-Modellen (Laufzeit, RTF, Speicher), siehe docs/abnahme.md
+speaker-eval     Sprechererkennung mit eigenen, annotierten Aufnahmen messen (docs/speaker-recognition-v2.md)
 """
 
 from __future__ import annotations
@@ -196,6 +197,11 @@ def textai_rotate_key() -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["speaker-eval"]:  # eigene Optionen, siehe `speaker-eval --help`
+        from .evaluation.runner import main as speaker_eval
+
+        raise SystemExit(speaker_eval(argv[1:]))
     ap = argparse.ArgumentParser(
         prog="hoerwerk", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -218,6 +224,7 @@ def main(argv: list[str] | None = None) -> None:
     lc.add_argument("--ich-bestaetige-kosten", action="store_true", dest="confirmed")
     from .acceptance import add_arguments
 
+    sub.add_parser("speaker-eval", help="Sprechererkennung mit annotierten Aufnahmen messen")
     add_arguments(sub.add_parser("acceptance", help="Echtmodell-Abnahmetest"))
     args = ap.parse_args(argv)
     if args.cmd == "migrate":
