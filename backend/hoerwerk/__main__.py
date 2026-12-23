@@ -7,6 +7,7 @@ healthcheck      Für Docker-Healthchecks der jeweiligen Rolle
 reset-password   Passwort eines Kontos setzen (neues Passwort über Standardeingabe)
 acceptance       Abnahmetest mit echten CPU-Modellen (Laufzeit, RTF, Speicher), siehe docs/abnahme.md
 speaker-eval     Sprechererkennung mit eigenen, annotierten Aufnahmen messen (docs/speaker-recognition-v2.md)
+speaker-export   Geprüftes Projekt als Referenz (RTTM) für speaker-eval ausgeben
 """
 
 from __future__ import annotations
@@ -202,6 +203,10 @@ def main(argv: list[str] | None = None) -> None:
         from .evaluation.runner import main as speaker_eval
 
         raise SystemExit(speaker_eval(argv[1:]))
+    if argv[:1] == ["speaker-export"]:
+        from .evaluation.export import main as speaker_export
+
+        raise SystemExit(speaker_export(argv[1:]))
     ap = argparse.ArgumentParser(
         prog="hoerwerk", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -225,6 +230,7 @@ def main(argv: list[str] | None = None) -> None:
     from .acceptance import add_arguments
 
     sub.add_parser("speaker-eval", help="Sprechererkennung mit annotierten Aufnahmen messen")
+    sub.add_parser("speaker-export", help="Geprüftes Projekt als Referenz (RTTM) ausgeben")
     add_arguments(sub.add_parser("acceptance", help="Echtmodell-Abnahmetest"))
     args = ap.parse_args(argv)
     if args.cmd == "migrate":

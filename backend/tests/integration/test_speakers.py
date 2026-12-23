@@ -692,3 +692,21 @@ def test_role_proposal_accept_links_second_speaker(stage: Any) -> None:
         db.get(Role, r["id"]).proposals = [{"speaker_id": y, "status": "open", "confidence": 0.7}]
     got = s.post(f"/api/roles/{r['id']}/proposals/{y}/accept")
     assert set(got["speaker_ids"]) == {x, y} and got["proposals"] == []
+
+
+def test_export_as_reference_has_no_names(stage: Any, tmp_path: Any) -> None:
+    import json
+
+    from hoerwerk.evaluation import export, metrics
+
+    s = stage("Messung")
+    a, b = s.source(talk([0, 1])), s.source(talk([0]))
+    s.diarize()
+    x, y = s.who(a)[0], s.who(b)[0]
+    s.post("/api/speakers/merge", {"target_id": x, "other_ids": [y]})
+    s.req("PATCH", f"/api/speakers/{x}", {"name": "Geheimer Name"})
+    assert export.export(s.pid, tmp_path) == 2
+    eps = json.loads((tmp_path / "manifest.json").read_text())["episodes"]
+    one, two = (metrics.read_rttm(tmp_path / e["rttm"]) for e in eps)
+    assert {t[2] for t in two} < {t[2] for t in one} and len({t[2] for t in one}) == 2
+    assert "Geheim" not in "".join(p.read_text() for p in tmp_path.iterdir())
