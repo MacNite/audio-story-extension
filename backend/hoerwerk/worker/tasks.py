@@ -60,6 +60,7 @@ from ..models import (
 from ..services import acoustics, casting, isolation, writing
 from ..services import identities as idn
 from ..services import production as prod
+from ..services import roles as role_svc
 from ..services import script as script_svc
 from ..services import speakers as spk
 from ..services import transcript as tr
@@ -606,48 +607,10 @@ def suggest_roles(ctx: JobContext) -> dict[str, Any]:
     ctx.progress(step=f"Rollennamen vorschlagen ({_target_label(run)})", done=1, total=2, force=True)
     result = run.call(lambda c: writing.suggest_roles(c, ri.payload))
     used = run.summary()["used"] or {}
-    created = 0
     with session_scope() as db:
-        roles = {r.name.lower(): r for r in db.scalars(select(Role).where(Role.project_id == project_id))}
-        count = len(roles)
-        for sug in result.roles:
-            if sug.speaker_label not in ri.label_map:
-                continue
-            sid = ri.label_map[sug.speaker_label]
-            name = spk.clean_name(sug.name)
-            role = roles.get(name.lower())
-            ev = [
-                {
-                    "segment_id": ri.seg_map.get(e.segment_id, e.segment_id),
-                    "quote": e.quote,
-                    "via": used.get("locality", "local"),
-                }
-                for e in sug.evidence
-            ]
-            if role is None:
-                role = Role(
-                    project_id=project_id,
-                    name=name,
-                    kind=sug.kind,
-                    color=spk.color_for(count),
-                    speaker_ids=[sid],
-                    suggested=True,
-                    confirmed=False,
-                    confidence=sug.confidence,
-                    evidence=ev,
-                    description=sug.reason,
-                    origin="speaker",
-                )
-                db.add(role)
-                roles[name.lower()] = role
-                count += 1
-                created += 1
-            else:
-                role.speaker_ids = sorted({*(role.speaker_ids or []), sid})
-                if not role.confirmed:
-                    role.evidence = [*(role.evidence or []), *ev][:8]
+        counts = role_svc.apply_suggestions(db, project_id, result.roles, ri, used.get("locality", "local"))
         events.project_event(project_id, "roles")
-    return {"suggestions": len(result.roles), "created": created, "textai": [run.summary()]}
+    return {"suggestions": len(result.roles), **counts, "textai": [run.summary()]}
 
 
 @handler("voice_briefs")

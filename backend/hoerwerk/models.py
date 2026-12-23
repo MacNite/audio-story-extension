@@ -392,6 +392,8 @@ class Role(Base):
     voice_instruct: Mapped[str] = mapped_column(Text, default="", server_default="")
     voice_sample: Mapped[str] = mapped_column(Text, default="", server_default="")
     voice_brief_origin: Mapped[str] = mapped_column(String(20), default="", server_default="")
+    # Vorschläge „auch dieser Sprecher spricht die Rolle“ für bestätigte Rollen: [{speaker_id, status, …}]
+    proposals: Mapped[list[Any]] = mapped_column(JSONType, default=list, server_default=text("'[]'"))
     created_at: Mapped[datetime] = _ts()
 
 

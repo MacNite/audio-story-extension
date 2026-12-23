@@ -623,3 +623,72 @@ def test_rejected_history_survives_in_matches(stage: Any) -> None:
         assert db.get(SpeakerMatch, m["id"]).status == "rejected"
     s.post(f"/api/projects/{s.pid}/speakers/undo")
     assert len(s.get(f"/api/projects/{s.pid}/speakers")["matches"]) == 1
+
+
+# --- Rollenvorschläge --------------------------------------------------------------------------
+def test_role_suggestions_never_change_confirmed_roles(stage: Any) -> None:
+    from hoerwerk.services import roles as role_svc
+    from hoerwerk.services.writing import Evidence, RoleSuggestion
+    from hoerwerk.textai.inputs import roles_input
+
+    s = stage("Rollen")
+    a = s.source(talk([0, 1, 2]))
+    s.diarize()
+    ids = list(dict.fromkeys(s.who(a)))
+    with session_scope() as db:
+        rows = db.scalars(select(Segment).where(Segment.source_id == a).order_by(Segment.start_s)).all()
+        rows[1].text = "Ich bin Lena, die Enkelin."
+        rows[2].text = "Das habe ich nicht gesehen."
+        rows[0].text = "Hast du Lena gesehen?"
+    role = s.post(f"/api/projects/{s.pid}/roles", {"name": "Lena", "speaker_ids": [ids[0]]})
+
+    def suggest(*items: tuple[int, str, float]) -> dict[str, int]:
+        with session_scope() as db:
+            ri = roles_input(db, s.pid, external=False)
+            label = {v: k for k, v in ri.label_map.items()}
+            out = []
+            for k, name, conf in items:
+                p = next(x for x in ri.payload if x["label"] == label[ids[k]])["samples"][0]
+                ev = [Evidence(segment_id=p["segment_id"], quote=p["text"][:20])]
+                out.append(
+                    RoleSuggestion(
+                        speaker_label=label[ids[k]],
+                        name=name,
+                        kind="character",
+                        confidence=conf,
+                        reason="Test",
+                        evidence=ev,
+                    )
+                )
+            return role_svc.apply_suggestions(db, s.pid, out, ri, "local")
+
+    def roles() -> dict[str, Any]:
+        return {r["name"]: r for r in s.get(f"/api/projects/{s.pid}/speakers")["roles"]}
+
+    # Mehrere Rollen je Sprecher sind möglich; ohne tragfähigen Beleg sinkt die Sicherheit
+    assert suggest((1, "Lena", 0.9), (2, "Möwe", 0.99), (2, "Kapitän", 0.99)) == {"created": 2, "proposed": 1}
+    now = roles()
+    assert now["Lena"]["speaker_ids"] == [ids[0]] and now["Lena"]["confirmed"]
+    offer = now["Lena"]["proposals"][0]
+    assert offer["speaker_id"] == ids[1] and offer["evidence"][0]["kind"] == "self"
+    assert now["Möwe"]["speaker_ids"] == now["Kapitän"]["speaker_ids"] == [ids[2]]
+    assert now["Möwe"]["confidence"] <= 0.35 and now["Möwe"]["evidence"][0]["kind"] == "speech"
+    # Abgelehntes kommt nicht wieder
+    s.post(f"/api/roles/{role['id']}/proposals/{ids[1]}/reject")
+    assert suggest((1, "Lena", 0.9)) == {"created": 0, "proposed": 0}
+    assert roles()["Lena"]["proposals"] == []
+    s.post(f"/api/roles/{role['id']}/proposals/{ids[2]}/accept", status=404)
+    # Bereits bestätigt besetzt + schwacher Beleg → keine neue Vermutung
+    assert suggest((0, "Unbekannt", 0.9)) == {"created": 0, "proposed": 0}
+
+
+def test_role_proposal_accept_links_second_speaker(stage: Any) -> None:
+    s = stage("Zwei Stimmen, eine Figur")
+    a = s.source(talk([0, 1]))
+    s.diarize()
+    x, y = list(dict.fromkeys(s.who(a)))
+    r = s.post(f"/api/projects/{s.pid}/roles", {"name": "Lena", "speaker_ids": [x]})
+    with session_scope() as db:
+        db.get(Role, r["id"]).proposals = [{"speaker_id": y, "status": "open", "confidence": 0.7}]
+    got = s.post(f"/api/roles/{r['id']}/proposals/{y}/accept")
+    assert set(got["speaker_ids"]) == {x, y} and got["proposals"] == []

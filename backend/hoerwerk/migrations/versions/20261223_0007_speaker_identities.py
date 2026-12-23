@@ -64,6 +64,7 @@ def upgrade() -> None:
     op.add_column(
         "speaker_matches", sa.Column("evidence", JSON, server_default=sa.text("'{}'"), nullable=False)
     )
+    op.add_column("roles", sa.Column("proposals", JSON, server_default=sa.text("'[]'"), nullable=False))
     for name in ("manual", "uncertain"):
         op.add_column(
             "diarization_turns",
@@ -151,6 +152,7 @@ def downgrade() -> None:
     op.execute("UPDATE speaker_matches SET status = 'pending' WHERE status IN ('later', 'unsure')")
     for name in ("uncertain", "manual"):
         op.drop_column("diarization_turns", name)
+    op.drop_column("roles", "proposals")
     op.drop_column("speaker_matches", "evidence")
     op.drop_column("speaker_matches", "tier")
     op.drop_column("speakers", "aliases")

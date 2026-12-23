@@ -26,7 +26,7 @@ from ..models import (
     VoiceProfile,
     VoiceVersion,
 )
-from ..services import writing
+from ..services import role_evidence, writing
 from ..services.purpose import source_allows
 from . import secrets as sec
 from .privacy import PayloadGuard
@@ -77,6 +77,15 @@ class RolesInput:
     label_map: dict[str, str]  # Sprecherlabel → Speaker-ID
     seg_map: dict[str, str]  # neutrale Probe-ID → Segment-ID
     sources: list[Source]
+    lines: dict[str, role_evidence.Line] = field(default_factory=dict)  # Probe-ID → Textstelle
+
+
+def _near(order: list[Segment], k: int, ids: list[str], step: int) -> str:
+    """Nachbarzeile eines anderen Sprechers im selben Kapitel (sonst leer)."""
+    j = k + step
+    if not 0 <= j < len(order) or order[j].chapter_idx != order[k].chapter_idx or order[j].speaker_id in ids:
+        return ""
+    return order[j].text
 
 
 def roles_input(db: Session, project_id: str, *, external: bool) -> RolesInput:
@@ -96,35 +105,39 @@ def roles_input(db: Session, project_id: str, *, external: bool) -> RolesInput:
     payload: list[dict[str, Any]] = []
     label_map: dict[str, str] = {}
     seg_map: dict[str, str] = {}
+    line_map: dict[str, role_evidence.Line] = {}
     n = 0
+    grouped: dict[str, list[Segment]] = defaultdict(list)
+    for seg in db.scalars(
+        select(Segment)
+        .where(Segment.source_id.in_(text_ids or {""}))
+        .order_by(Segment.source_id, Segment.chapter_idx, Segment.position)
+    ):
+        grouped[seg.source_id].append(seg)
+    by_source = list(grouped.values())
     for i, sp in enumerate(speakers):
         label = f"P{i + 1}"
         # zusammengeführte Sprecher (auch aus anderen Büchern) gelten mit – aber nur aus erlaubten Quellen
         ids = [sp.id, *merged.get(sp.id, [])]
-        segs = db.scalars(
-            select(Segment).where(Segment.speaker_id.in_(ids), Segment.source_id.in_(text_ids or {""}))
-        ).all()
-        segs = sorted(segs, key=lambda x: -len(x.text))[:8]
-        if not segs:
+        lines = [
+            role_evidence.Line(order[k].id, order[k].text, _near(order, k, ids, -1), _near(order, k, ids, 1))
+            for order in by_source
+            for k, seg in enumerate(order)
+            if seg.speaker_id in ids
+        ]
+        if not lines:
             continue
         label_map[label] = sp.id
         samples = []
-        for seg in segs:
-            prev = db.scalar(
-                select(Segment)
-                .where(
-                    Segment.source_id == seg.source_id,
-                    Segment.chapter_idx == seg.chapter_idx,
-                    Segment.position < seg.position,
-                )
-                .order_by(Segment.position.desc())
-            )
+        for line in role_evidence.select(lines):
             n += 1
             sid = f"S{n}"
-            seg_map[sid] = seg.id
-            # Kontext stammt aus derselben (erlaubten) Quelle
-            ctx = prev.text if prev and prev.speaker_id not in ids and prev.source_id in text_ids else ""
-            samples.append({"segment_id": sid, "text": seg.text, "context": ctx})
+            seg_map[sid] = line.id
+            line_map[sid] = line
+            # Nachbarzeilen stammen aus derselben (erlaubten) Quelle
+            samples.append(
+                {"segment_id": sid, "text": line.text, "context": line.before, "after": line.after}
+            )
         payload.append({"label": label, "name": f"Sprecher {i + 1}", "samples": samples})
     if not payload:
         raise UserFacingError(
@@ -132,7 +145,7 @@ def roles_input(db: Session, project_id: str, *, external: bool) -> RolesInput:
             "Markiere in Schritt 1 mindestens eine Quelle als Textquelle (mit bestätigten Rechten)"
             + (" und gib ihr Transkript frei." if external else "."),
         )
-    return RolesInput(payload, label_map, seg_map, srcs)
+    return RolesInput(payload, label_map, seg_map, srcs, line_map)
 
 
 # ---------------------------------------------------------------------------

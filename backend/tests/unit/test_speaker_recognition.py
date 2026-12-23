@@ -252,3 +252,37 @@ def test_rttm_error_names_line_without_content(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Zeile 1") as e:
         metrics.read_rttm(f)
     assert "Geheim" not in str(e.value)
+
+
+# --- Rollenbelege ------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("name", "text", "before", "after", "want"),
+    [
+        ("Lena", "Hallo? Ich bin Lena, die Enkelin.", "", "", "self"),
+        ("Lena Brandt", "Guten Tag, mein Name ist Lena Brandt.", "", "", "self"),
+        ("Lena", "Ich komme gleich.", "Lena, wo bleibst du?", "", "addressed"),
+        ("Lena", "Ich komme gleich.", "", "Danke, Lena.", "addressed"),
+        ("Lena", "Hast du Lena gesehen?", "", "", "mentioned"),  # wer nach Lena fragt, ist nicht Lena
+        ("Lena", "Lena, komm her!", "", "", "mentioned"),  # wer Lena ruft, ist nicht Lena
+        ("Lena", "Komm schon.", "Gestern traf ich Lena am Hafen", "", "mentioned"),
+        ("Lena", "Sie rief: „Ich bin Lena!“ und lief davon.", "", "", "quoted"),
+        ("Lena", "Es regnet.", "", "", "speech"),
+        ("Ina", "Ich bin in Eile.", "", "", "speech"),
+    ],
+)
+def test_role_evidence_kinds(name: str, text: str, before: str, after: str, want: str) -> None:
+    from hoerwerk.services import role_evidence as rev
+
+    assert rev.classify(name, "character", rev.Line("s", text, before, after)) == want
+
+
+def test_role_evidence_prefers_telling_lines_over_long_ones() -> None:
+    from hoerwerk.services import role_evidence as rev
+
+    lines = [rev.Line(f"l{i}", f"Ein langer Satz ohne jeden Hinweis Nummer {i}. " * 8) for i in range(20)]
+    lines += [rev.Line("intro", "Ich bin Lena."), rev.Line("call", "Ja?", before="Lena, hörst du?")]
+    picked = [x.id for x in rev.select(lines)]
+    assert len(picked) == 8 and picked[0] == "intro" and picked[1] == "call"
+    assert rev.assess("Lena", "character", lines) == ("self", "intro")
+    assert rev.assess("Erzähler", "narrator", [rev.Line("n", "„Komm“, sagte sie leise.")])[0] == "narration"
+    assert rev.assess("Erzähler", "narrator", [rev.Line("n", "Komm her!")])[0] == "speech"

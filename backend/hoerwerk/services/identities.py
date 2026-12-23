@@ -842,6 +842,11 @@ def _merge(db: Session, target: Speaker, others: list[Speaker], *, override: boo
         for role in db.scalars(select(Role).where(Role.project_id == pid)).all():
             if o.id in (role.speaker_ids or []):
                 role.speaker_ids = sorted({*(x for x in role.speaker_ids if x != o.id), target.id})
+            if any(p["speaker_id"] == o.id for p in role.proposals or []):
+                role.proposals = [
+                    {**p, "speaker_id": target.id if p["speaker_id"] == o.id else p["speaker_id"]}
+                    for p in role.proposals
+                ]
     for m in db.scalars(
         select(SpeakerMatch).where(SpeakerMatch.project_id == pid, SpeakerMatch.status.in_(OPEN_MATCH))
     ).all():

@@ -60,7 +60,7 @@ def roles(user: str) -> dict[str, Any]:
         if m:
             speakers.append({"label": m.group(1), "samples": []})
             continue
-        m = re.match(r"- \(([0-9A-Za-z_-]+)\) (.*?)( \[Kontext davor:.*)?$", line)
+        m = re.match(r"- \(([0-9A-Za-z_-]+)\) (.*?)( \[Kontext (?:davor|danach):.*)?$", line)
         if m and speakers:
             speakers[-1]["samples"].append((m.group(1), m.group(2)))
     total = {s["label"]: sum(len(t) for _, t in s["samples"]) for s in speakers}

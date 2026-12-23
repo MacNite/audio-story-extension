@@ -26,6 +26,7 @@ from ..models import (
 from ..serializers import job_to_dict
 from ..services import casting, isolation, review
 from ..services import identities as idn
+from ..services import roles as role_svc
 from ..services import speakers as spk
 from ..services.purpose import require_source, source_allows
 from .deps import DB, AuthDep, get_project
@@ -94,6 +95,7 @@ def role_to_dict(r: Role) -> dict[str, Any]:
         "voice_instruct": r.voice_instruct or "",
         "voice_sample": r.voice_sample or "",
         "voice_brief_origin": r.voice_brief_origin or "",
+        "proposals": [p for p in r.proposals or [] if p.get("status") == "open"],
     }
 
 
@@ -610,6 +612,18 @@ def delete_role(role_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
         s.role_id = None
     db.delete(r)
     return {"ok": True}
+
+
+@router.post("/roles/{role_id}/proposals/{speaker_id}/{decision}")
+def decide_proposal(role_id: str, speaker_id: str, decision: str, _: AuthDep, db: DB) -> dict[str, Any]:
+    """Vorschlag für eine bestätigte Rolle übernehmen oder dauerhaft ablehnen."""
+    r = db.get(Role, role_id)
+    if r is None:
+        raise NotFound("Rolle")
+    if decision not in ("accept", "reject"):
+        raise UserFacingError("Entscheidung muss accept oder reject sein.")
+    role_svc.decide(db, r, speaker_id, accept=decision == "accept")
+    return role_to_dict(r)
 
 
 @router.post("/projects/{project_id}/roles/suggest")
