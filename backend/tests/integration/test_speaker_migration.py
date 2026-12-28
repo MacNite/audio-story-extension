@@ -1,4 +1,4 @@
-"""Update eines bestehenden Projekts auf Revision 0007 – ohne Verlust von Zuordnungen und Entscheidungen."""
+"""Updates bestehender Projekte (0007, 0008) – ohne Verlust von Zuordnungen und Entscheidungen."""
 
 from __future__ import annotations
 
@@ -46,6 +46,75 @@ def test_upgrade_keeps_old_projects_and_downgrade_works(fresh_db: None) -> None:
             assert _content(c) == before
             command.upgrade(cfg, "head")
             assert _content(c) == before
+        finally:
+            c.rollback()
+            c.execute(text("SET search_path TO public"))
+            c.execute(text("DROP SCHEMA altbestand CASCADE"))
+            c.commit()
+
+
+def test_speaker_editor_revision_keeps_data_and_history(fresh_db: None) -> None:
+    """0007 → 0008 → 0007 mit Zuordnungen, freigegebenem Skript und altem Rückgängig-Verlauf."""
+    from alembic import command
+    from alembic.config import Config
+
+    from hoerwerk.db import get_engine
+
+    cfg = Config()
+    cfg.set_main_option("script_location", str(Path(hoerwerk.__file__).parent / "migrations"))
+    old_op = (
+        '{"speakers": [], "turns": {"q1": []}, "segments": [["g1", "q1", 0, 4, "s1", true, false, false]]}'
+    )
+    old_step = '[{"id": "g1", "text": "Vorher.", "speaker_id": "s1"}]'
+
+    def history(c: Any) -> Any:
+        return [
+            [tuple(r) for r in c.execute(text(q)).all()]
+            for q in (
+                "SELECT id, kind, label, snapshot::jsonb FROM speaker_operations WHERE kind <> 'editor' "
+                "ORDER BY id",
+                "SELECT id, op, before::jsonb, after_ids::jsonb FROM transcript_ops WHERE op <> 'editor' "
+                "ORDER BY id",
+                "SELECT id, status, title FROM script_versions ORDER BY id",
+                "SELECT id, role_id FROM segments ORDER BY id",
+                "SELECT id, speakers_confirmed_at FROM projects ORDER BY id",
+            )
+        ]
+
+    with get_engine().connect() as c:
+        c.execute(text("DROP SCHEMA IF EXISTS altbestand CASCADE"))
+        c.execute(text("CREATE SCHEMA altbestand"))
+        c.execute(text("SET search_path TO altbestand"))
+        c.commit()
+        cfg.attributes["connection"] = c
+        try:
+            command.upgrade(cfg, "0007")
+            _old_data(c)
+            c.execute(text("UPDATE segments SET role_id = 'r1' WHERE id = 'g2'"))
+            c.execute(text("UPDATE projects SET speakers_confirmed_at = now() WHERE id = 'p1'"))
+            _insert(c, "speaker_operations", id="o1", project_id="p1", kind="assign", snapshot=old_op)
+            _insert(
+                c, "transcript_ops", id="x1", source_id="q1", op="edit", before=old_step, after_ids='["g1"]'
+            )
+            _insert(c, "script_versions", id="v1", project_id="p1", status="approved", title="Fertig")
+            c.commit()
+            before, past = _content(c), history(c)
+            command.upgrade(cfg, "0008")
+            assert (_content(c), history(c)) == (before, past)
+            # Altbestand arbeitet weiter getrennt, ohne nachträglich „gewählt“ zu haben
+            assert set(c.execute(text("SELECT speaker_mode FROM projects")).scalars()) == {None}
+            flags = dict(c.execute(text("SELECT id, role_manual FROM segments")).all())
+            assert flags == {"g1": False, "g2": True, "g3": False}
+            assert c.execute(text("SELECT assignment_fingerprint FROM script_versions")).scalar() is None
+            _insert(c, "speaker_operations", id="o2", project_id="p1", kind="editor", snapshot="{}")
+            _insert(c, "transcript_ops", id="x2", source_id="q1", op="editor", after_ids='["o2"]')
+            c.commit()
+            command.downgrade(cfg, "0007")  # alter Stand kennt „editor“ nicht und würde daran scheitern
+            assert (_content(c), history(c)) == (before, past)
+            assert c.execute(text("SELECT count(*) FROM speaker_operations")).scalar() == 1
+            assert c.execute(text("SELECT count(*) FROM transcript_ops")).scalar() == 1
+            command.upgrade(cfg, "0008")
+            assert (_content(c), history(c)) == (before, past)
         finally:
             c.rollback()
             c.execute(text("SET search_path TO public"))

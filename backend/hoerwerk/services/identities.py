@@ -42,9 +42,10 @@ from ..models import (
 )
 from . import acoustics as ac
 from . import speakers as spk
+from .assignments import ensure_idle
 
 OPEN_MATCH = ("pending", "later", "unsure")
-KEEP_OPERATIONS = 20
+KEEP_OPERATIONS = 20  # vollständige Schnappschüsse; Schritte des Editors sind klein (editor_history)
 MATCHES_PER_SPEAKER = 4
 Range = tuple[float, float]
 
@@ -286,9 +287,9 @@ def update_matches(
     }
     stats = spk.speaker_stats(db, list(speakers))
     known = voices(db, project_id) if known is None else known
-    both = simultaneous_seconds(db, project_id)
-    never = different_pairs(db, project_id)
     ids = sorted(x for x in speakers if x in known and stats[x]["segments"])
+    both = simultaneous_seconds(db, project_id) if len(ids) > 1 else {}
+    never = different_pairs(db, project_id)
     found: list[tuple[int, float, str, str, str, str, float]] = []
     for i, a in enumerate(ids):
         for b in ids[i + 1 :]:
@@ -463,7 +464,7 @@ class Recorder:
         db.flush()
         old = db.scalars(
             select(SpeakerOperation.id)
-            .where(SpeakerOperation.project_id == self.project_id)
+            .where(SpeakerOperation.project_id == self.project_id, SpeakerOperation.kind != "editor")
             .order_by(SpeakerOperation.created_at.desc(), SpeakerOperation.id)
             .offset(KEEP_OPERATIONS)
         ).all()
@@ -487,6 +488,10 @@ def undo(db: Session, project_id: str) -> SpeakerOperation:
     if op is None:
         raise UserFacingError("Es gibt keine Sprecherkorrektur zum Rückgängigmachen.")
     snap = op.snapshot
+    if op.kind == "editor":
+        from . import editor_history
+
+        return editor_history.undo(db, op)
     before = {r["id"]: r for r in snap["speakers"]}
     present = {s.id: s for s in db.scalars(select(Speaker).where(Speaker.project_id == project_id))}
     alive_sources = set(db.scalars(select(Source.id).where(Source.project_id == project_id)).all())
@@ -527,18 +532,19 @@ def undo(db: Session, project_id: str) -> SpeakerOperation:
     by_source: dict[str, list[list[Any]]] = defaultdict(list)
     for r in snap["segments"]:
         by_source[r[1]].append(r)
-    later: dict[tuple[str, str], list[Range]] = defaultdict(list)
+    later: dict[tuple[str, str | None], list[Range]] = defaultdict(list)
     for seg in db.scalars(select(Segment).where(Segment.source_id.in_(sources))).all():
         was = by_id.get(seg.id) or _by_time(by_source[seg.source_id], seg.start_s, seg.end_s)
         now = after.get(seg.id)
         changed_later = now is not None and [seg.speaker_id, seg.speaker_manual] != now
-        if changed_later and seg.speaker_manual and seg.speaker_id in valid:
+        if changed_later and seg.speaker_manual and (seg.speaker_id is None or seg.speaker_id in valid):
             later[(seg.source_id, seg.speaker_id)].append((seg.start_s, seg.end_s))
             continue
         old = was[4] if was and was[4] in valid else None
         seg.speaker_id = old
-        seg.speaker_manual = bool(was and old and was[5])
-        seg.speaker_ambiguous = bool(was and was[6]) or old is None
+        seg.speaker_manual = bool(was and was[5] and (old or was[4] is None))
+        lost = old is None and not (was and was[4] is None)  # Sprecher von damals gibt es nicht mehr
+        seg.speaker_ambiguous = bool(was and was[6]) or lost
         seg.speaker_overlap = bool(was and was[7])
     for sid in sources:
         db.execute(delete(DiarizationTurn).where(DiarizationTurn.source_id == sid))
@@ -616,9 +622,12 @@ def recount(db: Session, project_id: str) -> None:
 # Korrekturen
 # ---------------------------------------------------------------------------
 def claim_ranges(
-    db: Session, source_id: str, speaker_id: str, ranges: list[Range], *, manual: bool = True
+    db: Session, source_id: str, speaker_id: str | None, ranges: list[Range], *, manual: bool = True
 ) -> None:
-    """Trägt von Hand bestätigte Zeitbereiche in die Sprecherzeitleiste ein (ersetzt alles darin)."""
+    """Trägt von Hand bestätigte Zeitbereiche in die Sprecherzeitleiste ein (ersetzt alles darin).
+
+    Ohne Sprecher werden die Bereiche geleert („bewusst nicht zugeordnet“).
+    """
     db.flush()
     ranges = sorted((a, b) for a, b in ranges if b > a)
     if not ranges:
@@ -651,43 +660,48 @@ def claim_ranges(
             )
             for x, y in rest[1:]
         )
-    db.add_all(
-        DiarizationTurn(source_id=source_id, speaker_id=speaker_id, start_s=a, end_s=b, manual=manual)
-        for a, b in ranges
-    )
+    if speaker_id is not None:
+        db.add_all(
+            DiarizationTurn(source_id=source_id, speaker_id=speaker_id, start_s=a, end_s=b, manual=manual)
+            for a, b in ranges
+        )
     db.flush()
 
 
 MOVE_WARNING = "Passage einem anderen Sprecher zugeordnet – Stimme und Text prüfen"
 
 
-def move_segments(db: Session, segs: list[Segment], target: Speaker) -> set[str]:
-    """Ordnet Abschnitte samt Zeitleiste, Stimmabdrücken und Hörproben einem Sprecher zu."""
+def move_segments(db: Session, segs: list[Segment], target: Speaker | None) -> set[str]:
+    """Ordnet Abschnitte samt Zeitleiste, Stimmabdrücken und Hörproben einem Sprecher zu.
+
+    ``target=None`` hebt die Zuordnung bewusst auf; auch das gilt als Handentscheidung.
+    """
     ranges: dict[str, list[Range]] = defaultdict(list)
-    touched = {target.id}
+    new = target.id if target else None
+    touched = {new} if new else set()
     for s in segs:
         if s.speaker_id:
             touched.add(s.speaker_id)
-        s.speaker_id, s.speaker_manual, s.speaker_ambiguous = target.id, True, False
+        s.speaker_id, s.speaker_manual, s.speaker_ambiguous = new, True, False
         ranges[s.source_id].append((s.start_s, s.end_s))
 
     def hit(source_id: str, a: float, b: float) -> float:
         return sum(max(0.0, min(b, y) - max(a, x)) for x, y in ranges[source_id]) / max(0.01, b - a)
 
     for source_id, items in ranges.items():
-        claim_ranges(db, source_id, target.id, items)
+        claim_ranges(db, source_id, new, items)
         for smp in db.scalars(select(SpeakerSample).where(SpeakerSample.source_id == source_id)).all():
             share = hit(source_id, smp.start_s, smp.end_s)
-            if share >= 0.8:
-                smp.speaker_id = target.id
-            elif share > 0.2 and smp.speaker_id != target.id:
+            if share >= 0.8 and new:
+                smp.speaker_id = new
+            elif share > 0.2 and smp.speaker_id != new:
                 db.delete(smp)  # Mischung aus altem und neuem Sprecher ist kein gültiger Stimmabdruck
         for clip in db.scalars(select(SpeakerClip).where(SpeakerClip.source_id == source_id)).all():
             share = hit(source_id, clip.start_s, clip.end_s)
-            if share <= 0 or clip.speaker_id == target.id:
+            if share <= 0 or clip.speaker_id == new:
                 continue
-            if share >= 0.8:
-                clip.speaker_id = target.id
+            if share >= 0.8 and new:
+                clip.speaker_id = new
             if MOVE_WARNING not in (clip.warnings or []):
                 clip.warnings = [*(clip.warnings or []), MOVE_WARNING]
     return touched
@@ -702,9 +716,12 @@ def sync_segments(db: Session, source_id: str, segment_ids: list[str]) -> None:
     root = roots(db, src.project_id)
     for seg in db.scalars(select(Segment).where(Segment.id.in_(segment_ids))).all():
         # Der wiederhergestellte Sprecher kann inzwischen zusammengeführt oder entfernt worden sein
-        seg.speaker_id = root.get(seg.speaker_id or "")
+        had = seg.speaker_id
+        seg.speaker_id = root.get(had or "")
         if seg.speaker_id is None:
-            seg.speaker_manual = False
+            seg.speaker_manual = seg.speaker_manual and had is None
+            if seg.speaker_manual:
+                claim_ranges(db, source_id, None, [(seg.start_s, seg.end_s)])
             continue
         claim_ranges(db, source_id, seg.speaker_id, [(seg.start_s, seg.end_s)], manual=seg.speaker_manual)
         for smp in db.scalars(
@@ -724,19 +741,6 @@ def after_change(db: Session, project_id: str, speaker_ids: set[str] | None = No
     known = voices(db, project_id)
     refresh_profiles(db, project_id, known, speaker_ids)
     return update_matches(db, project_id, known)
-
-
-def assign(db: Session, project_id: str, segs: list[Segment], target: Speaker) -> None:
-    rec = Recorder(
-        db,
-        project_id,
-        "assign",
-        f"{len(segs)} Abschnitt{'' if len(segs) == 1 else 'e'} → {target.name}",
-        {s.source_id for s in segs},
-    )
-    touched = move_segments(db, segs, target)
-    rec.finish()
-    after_change(db, project_id, touched)
 
 
 def merge_preview(db: Session, target: Speaker, others: list[Speaker]) -> dict[str, Any]:
@@ -784,6 +788,7 @@ def merge_preview(db: Session, target: Speaker, others: list[Speaker]) -> dict[s
 
 
 def merge(db: Session, target: Speaker, others: list[Speaker], *, override: bool = False) -> None:
+    ensure_idle(db, target.project_id, _sources_of(db, {target.id, *(o.id for o in others)}))
     rec = _merge_recorder(db, target, others)
     _merge(db, target, others, override=override)
     rec.finish()
@@ -875,6 +880,7 @@ def accept_reliable(db: Session, project_id: str) -> dict[str, int]:
     if not pairs:
         raise UserFacingError("Es gibt keine zuverlässigen Vorschläge.")
     all_ids = {x for p in pairs for x in p}
+    ensure_idle(db, project_id, _sources_of(db, all_ids))
     rec = Recorder(
         db, project_id, "merge", f"{len(pairs)} zuverlässige Vorschläge übernommen", _sources_of(db, all_ids)
     )
@@ -921,6 +927,7 @@ def split(db: Session, speaker: Speaker, segment_ids: list[str], name: str | Non
             "Es sind alle Passagen ausgewählt – so bliebe kein Sprecher übrig.",
             "Wähle nur die Passagen der zweiten Stimme oder benenne den Sprecher um.",
         )
+    ensure_idle(db, speaker.project_id, {s.source_id for s in segs})
     rec = Recorder(
         db,
         speaker.project_id,
@@ -1008,13 +1015,115 @@ def carry_over(db: Session, src: Source) -> None:
     """
     root = roots(db, src.project_id)
     ranges: dict[str, list[Range]] = defaultdict(list)
+    empty: list[Range] = []
     for seg in db.scalars(
         select(Segment).where(Segment.source_id == src.id, Segment.speaker_manual.is_(True))
     ).all():
         if seg.speaker_id in root:
             ranges[root[seg.speaker_id]].append((seg.start_s, seg.end_s))
+        elif seg.speaker_id is None:  # bewusst ohne Sprecher
+            empty.append((seg.start_s, seg.end_s))
     for sid, items in ranges.items():
         claim_ranges(db, src.id, sid, items)
+    claim_ranges(db, src.id, None, empty)
+
+
+@dataclass
+class Decision:
+    """Handentscheidung über einen Zeitbereich; ``None`` = in dieser Dimension nichts entschieden."""
+
+    start: float
+    end: float
+    speaker: tuple[str | None] | None
+    role: tuple[str | None] | None
+
+
+def manual_decisions(db: Session, src: Source) -> list[Decision]:
+    """Alle Handentscheidungen einer Quelle (Sprecher, Rollen, bewusst leer), nach Zeit geordnet."""
+    root = roots(db, src.project_id)
+    out = []
+    for s in db.scalars(
+        select(Segment)
+        .where(Segment.source_id == src.id, or_(Segment.speaker_manual, Segment.role_manual))
+        .order_by(Segment.start_s)
+    ):
+        spoken = s.speaker_manual and (s.speaker_id is None or s.speaker_id in root)
+        out.append(
+            Decision(
+                s.start_s,
+                s.end_s,
+                (root.get(s.speaker_id or ""),) if spoken else None,
+                (s.role_id,) if s.role_manual else None,
+            )
+        )
+    return out
+
+
+def restore_decisions(db: Session, src: Source, decisions: list[Decision]) -> dict[str, int]:
+    """Überträgt Handentscheidungen auf neu transkribierte Abschnitte derselben Audiodatei.
+
+    Maßgeblich ist, in welchem Zeitbereich die Mitte eines neuen Worts liegt. Umfasst ein neuer Abschnitt
+    mehrere Entscheidungen, wird er zwischen den Wörtern geteilt. Fehlen Wortzeiten, bleibt er offen und
+    wird als unsicher markiert (``open``) – es wird nichts geraten.
+    """
+    from . import transcript as tr
+
+    db.flush()
+    kept = unclear = 0
+    if not decisions:
+        return {"kept": 0, "open": 0}
+    starts = [d.start for d in decisions]
+
+    def at(t: float) -> Decision | None:
+        i = bisect.bisect_right(starts, t) - 1
+        near = [d for d in decisions[max(0, i - 1) : i + 2] if d.start - 0.2 <= t <= d.end + 0.2]
+        return min(near, key=lambda d: max(d.start - t, t - d.end, 0.0), default=None)
+
+    def same(a: Decision | None, b: Decision | None) -> bool:
+        return (a and (a.speaker, a.role)) == (b and (b.speaker, b.role))
+
+    for seg in db.scalars(select(Segment).where(Segment.source_id == src.id)).all():
+        words = seg.words or []
+        spans = tr.reliable_words(seg)
+        found = [at((float(w["s"]) + float(w["e"])) / 2) for w in words] or [
+            at((seg.start_s + seg.end_s) / 2)
+        ]
+        pieces = [(seg, found[0])]
+        if not all(same(f, found[0]) for f in found):
+            if spans is None:
+                seg.speaker_ambiguous = True
+                unclear += 1
+                continue
+            # von hinten nach vorn teilen: der vordere Teil behält seine Wort- und Textpositionen
+            pieces = []
+            for k in range(len(found) - 1, 0, -1):
+                if not same(found[k - 1], found[k]):
+                    right = tr.cut(
+                        db, seg, spans[k][0], tr.cut_time(seg, spans[k][0], None), renumber_after=False
+                    )
+                    pieces.append((right, found[k]))
+            pieces.append((seg, found[0]))
+        elif not words:
+            hi = bisect.bisect_left(starts, seg.end_s)
+            near = decisions[max(0, bisect.bisect_right(starts, seg.start_s) - 2) : hi]
+            covered = sum(max(0.0, min(d.end, seg.end_s) - max(d.start, seg.start_s)) for d in near)
+            if found[0] and covered < 0.6 * (seg.end_s - seg.start_s):
+                seg.speaker_ambiguous = True
+                unclear += 1
+                continue
+        for piece, d in pieces:
+            if d is None:
+                continue
+            if d.speaker is not None:
+                piece.speaker_id, piece.speaker_manual, piece.speaker_ambiguous = d.speaker[0], True, False
+            if d.role is not None:
+                piece.role_id, piece.role_manual = d.role[0], True
+            kept += 1
+    db.flush()
+    for ch in db.scalars(select(Segment.chapter_idx).where(Segment.source_id == src.id).distinct()).all():
+        tr.renumber(db, src.id, ch)
+    db.flush()
+    return {"kept": kept, "open": unclear}
 
 
 def apply_pins(db: Session, src: Source, turns: list[ac.VoiceTurn]) -> int:
@@ -1057,9 +1166,18 @@ def apply_pins(db: Session, src: Source, turns: list[ac.VoiceTurn]) -> int:
 
 
 def store_grouping(
-    db: Session, src: Source, turns: list[ac.VoiceTurn], g: ac.Grouping, model: str
+    db: Session,
+    src: Source,
+    turns: list[ac.VoiceTurn],
+    g: ac.Grouping,
+    model: str,
+    *,
+    reopen_empty: bool = False,
 ) -> dict[str, Any]:
-    """Übernimmt eine Gruppierung: bestätigte Sprecher bleiben, wiedererkannte behalten ihre Identität."""
+    """Übernimmt eine Gruppierung: bestätigte Sprecher bleiben, wiedererkannte behalten ihre Identität.
+
+    Bewusst leere Passagen bleiben leer, außer ``reopen_empty`` gibt sie ausdrücklich wieder frei.
+    """
     from ..evaluation.metrics import best_assignment
 
     pid = src.project_id
@@ -1105,9 +1223,13 @@ def store_grouping(
     ).all():
         storage.resolve(clip.path).unlink(missing_ok=True) if clip.path else None
         db.delete(clip)
+    empty: list[Range] = []
     for seg in db.scalars(select(Segment).where(Segment.source_id == src.id)).all():
         if seg.speaker_manual and seg.speaker_id in root:
             seg.speaker_id = root[seg.speaker_id]
+            continue
+        if seg.speaker_manual and seg.speaker_id is None and not reopen_empty:
+            empty.append((seg.start_s, seg.end_s))
             continue
         seg.speaker_id, seg.speaker_manual = None, False
         seg.speaker_overlap, seg.speaker_ambiguous = False, False
@@ -1133,6 +1255,7 @@ def store_grouping(
     db.flush()
     for sid, ranges in manual.items():
         claim_ranges(db, src.id, sid, ranges)
+    claim_ranges(db, src.id, None, empty)
     spk.assign_from_turns(db, src)
     db.flush()
 

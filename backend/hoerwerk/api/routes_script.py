@@ -177,6 +177,8 @@ class VersionIn(BaseModel):
     title: str = Field(default="Fortsetzung", max_length=200)
     settings: dict[str, Any] = Field(default_factory=dict)
     text: str | None = Field(default=None, max_length=2_000_000)
+    # „transcript“: Passagen ohne eindeutige Rolle bewusst dem Erzähler geben (sonst Rückfrage)
+    unclear_to_narrator: bool = False
 
 
 TEMPLATE_KEYS = {
@@ -217,7 +219,7 @@ def create_version(project_id: str, body: VersionIn, _: AuthDep, db: DB) -> dict
             raise UserFacingError("Bitte ein Manuskript einfügen oder hochladen.")
         ss.import_manuscript(db, v, body.text)
     elif body.mode == "transcript":
-        ss.import_transcripts(db, v)
+        ss.import_transcripts(db, v, unclear_to_narrator=body.unclear_to_narrator)
     else:
         ss.ensure_narrator(db, project_id)
     p.last_step = max(p.last_step, 5)

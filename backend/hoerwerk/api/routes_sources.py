@@ -19,6 +19,7 @@ from ..config import get_settings
 from ..errors import Conflict, NotFound, UserFacingError
 from ..models import Segment, Source, SourceChapter, Upload, utcnow
 from ..serializers import job_to_dict
+from ..services.assignments import busy_sources
 from .deps import DB, AuthDep, get_project
 
 router = APIRouter(prefix="/api", tags=["Quellen"])
@@ -375,8 +376,10 @@ def delete_source(source_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
     clip_paths = [
         c.path for c in db.scalars(select(SpeakerClip).where(SpeakerClip.source_id == s.id)) if c.path
     ]
+    from ..services import editor_history
     from ..services import identities as idn
 
+    editor_history.forget_source(db, s.project_id, s.id)
     idn.rehome(db, s)  # Personen, die auch in anderen Quellen sprechen, bleiben erhalten
     project_id = s.project_id
     db.delete(s)
@@ -447,6 +450,14 @@ def start_transcription(project_id: str, body: TranscribeIn, _: AuthDep, db: DB)
     not_ready = [s.display_name for s in sources if s.status != "ready"]
     if not_ready:
         raise UserFacingError("Noch nicht analysiert: " + ", ".join(not_ready), "Warte auf die Analyse.")
+    # Erst vollständig prüfen: Eine laufende Sprechererkennung arbeitet auf denselben Abschnitten
+    busy = busy_sources(db, project_id)
+    clash = [s.display_name for s in sources if busy.get(s.id, {}).get("kind") == "diarize"]
+    if clash and (body.force or any(s.transcript_status not in ("ready", "approved") for s in sources)):
+        raise Conflict(
+            "Die Sprechererkennung läuft noch für: " + ", ".join(clash),
+            "Warte auf den Auftrag oder brich ihn ab.",
+        )
     out = []
     for s in sources:
         if s.transcript_status in ("ready", "approved") and not body.force:
@@ -468,7 +479,11 @@ def start_transcription(project_id: str, body: TranscribeIn, _: AuthDep, db: DB)
                 db.delete(c)
         s.transcript_status = "queued"
         out.append(
-            job_to_dict(jobs.create_job(db, "transcribe", project_id, {"source_id": s.id}, dedupe=s.id))
+            job_to_dict(
+                jobs.create_job(
+                    db, "transcribe", project_id, {"source_id": s.id, "force": body.force}, dedupe=s.id
+                )
+            )
         )
     project = get_project(db, project_id)
     project.last_step = max(project.last_step, 2)

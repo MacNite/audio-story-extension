@@ -75,6 +75,7 @@ class User(Base):
 PROJECT_VISIBILITY = ("private", "shared")
 # Hörbuch: bisheriger Ablauf (Soundstudio standardmäßig aus); Hörspiel: Szenen, Geräusche, Atmosphäre
 PROJECT_KINDS = ("audiobook", "radio_play")
+SPEAKER_MODES = ("one_to_one", "separate")
 
 
 class AuthSession(Base):
@@ -120,6 +121,10 @@ class Project(Base):
     expected_speakers: Mapped[int | None] = mapped_column(Integer)
     # Voreinstellung der Sprecheranalyse: fast | balanced | accurate; None = Standard der Konfiguration
     diarization_preset: Mapped[str | None] = mapped_column(String(20))
+    # "one_to_one": eine Person = eine Rolle; "separate": getrennt; None = nicht gewählt (wie "separate")
+    speaker_mode: Mapped[str | None] = mapped_column(String(16))
+    # Stand der letzten Bestätigung von Schritt 3 (Prüfsumme, bewusst offen gelassene Passagen)
+    speakers_confirmation: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = _ts()
 
@@ -217,7 +222,10 @@ class Segment(Base):
     role_id: Mapped[str | None] = mapped_column(String(32), index=True)
     speaker_overlap: Mapped[bool] = mapped_column(Boolean, default=False)
     speaker_ambiguous: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Von Hand entschieden; zusammen mit speaker_id = NULL: bewusst ohne Sprecher
     speaker_manual: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Rolle von Hand entschieden; zusammen mit role_id = NULL: bewusst ohne Rolle
+    role_manual: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
 
 class TranscriptOp(Base):
@@ -315,7 +323,7 @@ class SpeakerOperation(Base):
     __tablename__ = "speaker_operations"
     id: Mapped[str] = _id()
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
-    kind: Mapped[str] = mapped_column(String(20))  # merge | split | assign | diarize
+    kind: Mapped[str] = mapped_column(String(20))  # merge | split | assign | diarize | editor
     label: Mapped[str] = mapped_column(String(300))
     snapshot: Mapped[dict[str, Any]] = mapped_column(JSONType)
     created_at: Mapped[datetime] = _ts()
@@ -508,6 +516,8 @@ class ScriptVersion(Base):
     outline: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     bible_version: Mapped[int | None] = mapped_column(Integer)
     parent_id: Mapped[str | None] = mapped_column(String(32))
+    # Prüfsumme der Zuordnung beim Import aus Transkripten: zeigt spätere Änderungen in Schritt 3 an
+    assignment_fingerprint: Mapped[str | None] = mapped_column(String(64))
     note: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = _ts()

@@ -19,7 +19,6 @@ from ..models import (
     Segment,
     Source,
     SourceChapter,
-    Speaker,
     VoiceProfile,
     utcnow,
 )
@@ -460,6 +459,7 @@ def fork(db: Session, source: ScriptVersion, note: str = "") -> ScriptVersion:
     v.outline = dict(source.outline or {})
     v.parent_id = source.id
     v.bible_version = source.bible_version
+    v.assignment_fingerprint = source.assignment_fingerprint
     ch_map: dict[str, ScriptChapter] = {}
     for ch in chapters(db, source.id):
         new = ScriptChapter(
@@ -614,8 +614,19 @@ def import_manuscript(db: Session, v: ScriptVersion, text: str) -> dict[str, int
     return {"blocks": n_blocks, "roles_created": created_roles}
 
 
-def import_transcripts(db: Session, v: ScriptVersion) -> dict[str, int]:
-    """Übernimmt freigegebene Transkripte der Textquellen als bearbeitbares Skript."""
+class UnclearRoles(Conflict):
+    kind = "unclear_roles"
+
+
+def import_transcripts(db: Session, v: ScriptVersion, *, unclear_to_narrator: bool = False) -> dict[str, int]:
+    """Übernimmt freigegebene Transkripte der Textquellen als bearbeitbares Skript.
+
+    Die Rolle am Abschnitt hat immer Vorrang. Fehlt sie, gilt die Rolle des Sprechers – aber nur, wenn sie
+    eindeutig ist. Sonst bricht der Import ab, außer der Nutzer gibt diese Passagen bewusst dem Erzähler.
+    """
+    from .assignments import RoleMap
+    from .steps import import_fingerprint
+
     ensure_editable(v)
     narrator = ensure_narrator(db, v.project_id)
     sources = db.scalars(
@@ -633,15 +644,21 @@ def import_transcripts(db: Session, v: ScriptVersion) -> dict[str, int]:
             "Es gibt kein freigegebenes Transkript einer Textquelle.",
             "Gib in Schritt 2 mindestens ein Transkript frei.",
         )
-    roles = db.scalars(select(Role).where(Role.project_id == v.project_id)).all()
-    # Ohne Rolle am Abschnitt zählt die erste verknüpfte Rolle – bestätigte vor vorgeschlagenen
-    speaker_role: dict[str, str] = {}
-    for r in sorted(roles, key=lambda r: not r.confirmed):
-        for sid in r.speaker_ids or []:
-            speaker_role.setdefault(sid, r.id)
-    merged = {
-        s.id: s.merged_into_id for s in db.scalars(select(Speaker).where(Speaker.project_id == v.project_id))
-    }
+    roles = RoleMap(db, v.project_id)
+    known = set(db.scalars(select(Role.id).where(Role.project_id == v.project_id)))
+    unclear = [
+        s
+        for s in db.scalars(select(Segment).where(Segment.source_id.in_([x.id for x in sources])))
+        if roles.unclear(s.speaker_id, s.role_id, s.role_manual)
+    ]
+    if unclear and not unclear_to_narrator:
+        n = len(unclear)
+        raise UnclearRoles(
+            f"Bei {n} Abschnitt{'' if n == 1 else 'en'} ist nicht eindeutig, welche Rolle spricht (Sprecher "
+            "mit mehreren Rollen oder bewusst ohne Rolle).",
+            "Ordne die Rollen in Schritt 3 „Zeitleiste & Editor“ zu oder gib diese Passagen bewusst dem "
+            "Erzähler.",
+        )
     n = 0
     for src in sources:
         titles = {
@@ -661,10 +678,9 @@ def import_transcripts(db: Session, v: ScriptVersion) -> dict[str, int]:
                 )
                 last = None
             assert chapter is not None
-            spk = s.speaker_id
-            while spk and merged.get(spk):
-                spk = merged[spk]
-            role_id = s.role_id or speaker_role.get(spk or "", narrator.id)
+            role_id = roles.of(s.speaker_id, s.role_id, s.role_manual)
+            if role_id not in known:
+                role_id = narrator.id
             if last is not None and last.role_id == role_id and len(last.text) < 600:
                 last.text = f"{last.text} {s.text}"
             else:
@@ -672,7 +688,8 @@ def import_transcripts(db: Session, v: ScriptVersion) -> dict[str, int]:
                     db, v, chapter, role_id=role_id, text=s.text, origin="transcript", pause_ms=350
                 )
                 n += 1
-    return {"blocks": n}
+    v.assignment_fingerprint = import_fingerprint(db, v.project_id)
+    return {"blocks": n, "unclear": len(unclear)}
 
 
 # ---------------------------------------------------------------------------

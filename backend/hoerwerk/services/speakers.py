@@ -199,7 +199,8 @@ def apply_assignment(db: Session, source: Source, turns: list[tuple[float, float
         seg.speaker_id = first["speaker"]
         seg.speaker_overlap = first["overlap"]
         seg.speaker_ambiguous = first["amb"] > 0.3 * len(first["words"]) or first["speaker"] is None
-        if len(runs) == 1 or not seg.words or seg.edited:
+        # Texte korrigierter Abschnitte und Passagen mit Rolle von Hand werden nie automatisch geteilt
+        if len(runs) == 1 or not seg.words or seg.edited or seg.role_manual:
             if len(runs) > 1:
                 major = max(runs, key=lambda r: len(r["words"]))
                 seg.speaker_id = major["speaker"]
@@ -220,6 +221,7 @@ def apply_assignment(db: Session, source: Source, turns: list[tuple[float, float
                     words=r["words"],
                     text=join_words([w["w"] for w in r["words"]]),
                     uncertain=any(w.get("p", 1) < 0.5 for w in r["words"]),
+                    role_id=seg.role_id,
                     speaker_id=r["speaker"],
                     speaker_overlap=r["overlap"],
                     speaker_ambiguous=r["amb"] > 0.3 * len(r["words"]),

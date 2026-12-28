@@ -946,16 +946,21 @@ export default function TranscriptStep({ projectId, step }: StepProps) {
       Weiter zu den Sprechern
     </Button>
   ) : (
-    <Button
-      variant="primary"
-      size="lg"
-      disabled={!withTranscript.length || diarizing}
-      loading={diarize.isPending || diarizing}
-      onClick={() => diarize.mutate()}
-      iconRight={<ArrowRight className="size-4" aria-hidden />}
-    >
-      {diarizing ? 'Sprecher werden erkannt …' : 'Sprecher erkennen'}
-    </Button>
+    <div className="flex flex-wrap gap-2 sm:justify-end">
+      <Button size="lg" disabled={!withTranscript.length} onClick={() => navigate(`${stepPath(projectId, 3)}?ansicht=zeitleiste`)}>
+        Sprecher manuell zuordnen
+      </Button>
+      <Button
+        variant="primary"
+        size="lg"
+        disabled={!withTranscript.length || diarizing}
+        loading={diarize.isPending || diarizing}
+        onClick={() => diarize.mutate()}
+        iconRight={<ArrowRight className="size-4" aria-hidden />}
+      >
+        {diarizing ? 'Sprecher werden erkannt …' : 'Sprecher erkennen'}
+      </Button>
+    </div>
   )
 
   return (
@@ -969,7 +974,7 @@ export default function TranscriptStep({ projectId, step }: StepProps) {
       {sources.length && approvedCount < sources.length && withTranscript.length ? (
         <p className="text-sm text-muted" data-testid="approval-summary">
           {approvedCount} von {plural(sources.length, 'Transkript', 'Transkripten')} freigegeben. Sprecher kannst du schon
-          vor der Freigabe erkennen lassen.
+          vor der Freigabe zuordnen oder erkennen lassen.
         </p>
       ) : null}
 

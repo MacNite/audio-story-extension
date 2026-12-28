@@ -26,6 +26,7 @@ from ..models import (
     VoiceProfile,
     VoiceVersion,
 )
+from .assignments import confirmation_stale, fingerprint
 
 STEP_TITLES = [
     (1, "quellen", "Quellen hochladen"),
@@ -76,6 +77,19 @@ def bible_fingerprint(db: Session, project_id: str) -> str:
         .order_by(Source.sort_order)
     ).all()
     return fingerprint([(s.id, s.transcript_rev) for s in sources])
+
+
+def import_fingerprint(db: Session, project_id: str) -> str:
+    """Stand der Zuordnung in den Quellen, die ein Import aus Transkripten übernimmt."""
+    ids = db.scalars(
+        select(Source.id).where(
+            Source.project_id == project_id,
+            Source.use_text.is_(True),
+            Source.transcript_status == "approved",
+            Source.rights_confirmed_at.is_not(None),
+        )
+    ).all()
+    return fingerprint(db, project_id, ids)
 
 
 def production_stale(db: Session, p: Production) -> list[str]:
@@ -173,7 +187,7 @@ def compute_steps(db: Session, project: Project) -> list[dict[str, Any]]:
     if not tsrc or out[0]["status"] not in ("fertig", "laeuft"):
         step(2, "gesperrt", "Erst Quellen vorbereiten.", "Zu Schritt 1")
     elif all(s.transcript_status == "approved" for s in tsrc):
-        step(2, "freigegeben", "Alle Transkripte geprüft.", "Sprecher erkennen")
+        step(2, "freigegeben", "Alle Transkripte geprüft.", "Sprecher zuordnen")
     elif any(s.transcript_status == "error" for s in tsrc):
         step(2, "fehler", "Transkription fehlgeschlagen.", "Erneut starten")
     elif any(s.transcript_status in ("ready", "approved") for s in tsrc):
@@ -188,15 +202,27 @@ def compute_steps(db: Session, project: Project) -> list[dict[str, Any]]:
     if not any(s.transcript_status in ("ready", "approved") for s in sources):
         step(3, "gesperrt", "Erst transkribieren.", "Zu Schritt 2")
     elif project.speakers_confirmed_at and roles:
-        step(3, "fertig", f"{len(speakers)} Sprecher, {len(roles)} Rollen.", "Weiter zum Stimmenstudio")
+        summary = f"{len(speakers)} Sprecher, {len(roles)} Rollen."
+        left = ((project.speakers_confirmation or {}).get("open") or {}).get("segments")
+        if confirmation_stale(db, project):
+            step(
+                3,
+                "veraltet",
+                summary + " Seit der Bestätigung geändert.",
+                "Zuordnung erneut bestätigen",
+                ["Zuordnung von Sprechern oder Rollen seit der Bestätigung geändert"],
+            )
+        else:
+            note = f" {left} Abschnitte bewusst offen." if left else ""
+            step(3, "fertig", summary + note, "Weiter zum Stimmenstudio")
     elif speakers:
         unconfirmed = sum(1 for r in roles if not r.confirmed)
-        detail = f"{len(speakers)} Sprecher erkannt" + (
+        detail = f"{len(speakers)} Sprecher" + (
             f", {unconfirmed} Rollenvorschläge offen" if unconfirmed else ""
         )
         step(3, "in_arbeit", detail + ".", "Rollen bestätigen")
     else:
-        step(3, "offen", "Sprecher noch nicht erkannt.", "Sprecher erkennen")
+        step(3, "offen", "Noch keine Sprecher zugeordnet.", "Sprecher zuordnen")
     # 4 Stimmen
     voices = {v.id: v for v in db.scalars(select(VoiceProfile).where(VoiceProfile.project_id == pid)).all()}
     locked = [v.name for v in voices.values() if v.locked]
@@ -226,6 +252,16 @@ def compute_steps(db: Session, project: Project) -> list[dict[str, Any]]:
     stale5 = []
     if bible and bible.content and bible.input_fingerprint != bible_fingerprint(db, pid):
         stale5.append("Serienbibel: Transkripte wurden seit der Erstellung geändert")
+    imported = max(
+        (v for v in versions if v.assignment_fingerprint and v.status != "archived"),
+        key=lambda v: v.number,
+        default=None,
+    )
+    if imported and imported.assignment_fingerprint != import_fingerprint(db, pid):
+        stale5.append(
+            f"Version {imported.number}: Sprecher oder Rollen in Schritt 3 seit dem Import geändert – das "
+            "Skript bleibt unverändert, ein neuer Import übernimmt den aktuellen Stand"
+        )
     if any(v.status == "approved" for v in versions):
         step(
             5,

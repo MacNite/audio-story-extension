@@ -164,6 +164,12 @@ export function errorMessage(err: unknown): { message: string; hint: string | nu
   return { message: 'Unbekannter Fehler.', hint: null }
 }
 
+/** Maschinenlesbare Fehlerart des Servers, z. B. „stale_revision“. */
+export function errorCode(err: unknown): string | null {
+  const code = err instanceof ApiError && err.body && typeof err.body === 'object' ? (err.body as { code?: unknown }).code : null
+  return typeof code === 'string' ? code : null
+}
+
 export function isApiError(err: unknown, status?: number): err is ApiError {
   return err instanceof ApiError && (status === undefined || err.status === status)
 }

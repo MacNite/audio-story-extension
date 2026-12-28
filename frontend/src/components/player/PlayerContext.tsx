@@ -52,6 +52,18 @@ interface PlayerControls {
   /** Spielt einen Track; ist er bereits geladen, wird nur gesprungen. */
   playAt: (track: Track, t: number, endAt?: number) => void
   isCurrent: (id: string) => boolean
+  /** Spielt genau diese Bereiche nacheinander (Lücken werden übersprungen), auf Wunsch wiederholt. */
+  playRanges: (track: Track, ranges: [number, number][], loop?: boolean) => void
+  /** Wiederholung während der laufenden Bereichswiedergabe umschalten. */
+  setLoop: (on: boolean) => void
+  /** Beendet eine Bereichswiedergabe; normale Wiedergabe läuft weiter. */
+  stopRanges: () => void
+}
+
+interface RangePlan {
+  ranges: [number, number][]
+  at: number
+  loop: boolean
 }
 
 /** Kleiner Speicher für die Abspielposition – vermeidet Neurendern der ganzen App. */
@@ -84,7 +96,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [rate, setRateState] = useState(1)
   const [error, setError] = useState<string | null>(null)
   const timeStore = useMemo(() => new TimeStore(), [])
-  const endAtRef = useRef<number | null>(null)
+  const planRef = useRef<RangePlan | null>(null)
   const pendingStart = useRef<{ t: number; autoplay: boolean } | null>(null)
   const trackRef = useRef<Track | null>(null)
   useEffect(() => {
@@ -99,14 +111,36 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const a = audioEl
     if (!a) return
+    /** Bereichsende erreicht: nächster Bereich, von vorn oder anhalten. */
+    const checkEnd = () => {
+      const p = planRef.current
+      if (!p || a.seeking || pendingStart.current || a.currentTime < p.ranges[p.at][1]) return
+      const next = p.at + 1 < p.ranges.length ? p.at + 1 : p.loop ? 0 : -1
+      if (next >= 0) {
+        p.at = next
+        a.currentTime = p.ranges[next][0]
+        return
+      }
+      const end = p.ranges[p.at][1]
+      planRef.current = null
+      a.pause()
+      a.currentTime = end
+    }
+    // „timeupdate“ kommt nur etwa viermal je Sekunde – für genaue Enden wird bei Bereichen je Bild geprüft
+    let frame = 0
+    const watch = () => {
+      checkEnd()
+      frame = planRef.current && !a.paused ? requestAnimationFrame(watch) : 0
+    }
     const onTime = () => {
       timeStore.set(a.currentTime)
-      if (endAtRef.current != null && a.currentTime >= endAtRef.current) {
-        endAtRef.current = null
-        a.pause()
-      }
+      checkEnd()
+      if (planRef.current && !a.paused && !frame) frame = requestAnimationFrame(watch)
     }
-    const onPlay = () => setPlaying(true)
+    const onPlay = () => {
+      setPlaying(true)
+      if (planRef.current && !frame) frame = requestAnimationFrame(watch)
+    }
     const onPause = () => setPlaying(false)
     const onMeta = () => {
       if (Number.isFinite(a.duration)) setDuration(a.duration)
@@ -130,17 +164,32 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     a.addEventListener('seeked', onTime)
     a.addEventListener('play', onPlay)
     a.addEventListener('pause', onPause)
-    a.addEventListener('ended', onPause)
+    const onEnded = () => {
+      onPause()
+      // Bereich bis zum Dateiende: Das Element hält an, bevor die Endzeit erreicht ist
+      const p = planRef.current
+      if (!p) return
+      const next = p.at + 1 < p.ranges.length ? p.at + 1 : p.loop ? 0 : -1
+      if (next < 0) {
+        planRef.current = null
+        return
+      }
+      p.at = next
+      a.currentTime = p.ranges[next][0]
+      void a.play().catch(() => setPlaying(false))
+    }
+    a.addEventListener('ended', onEnded)
     a.addEventListener('loadedmetadata', onMeta)
     a.addEventListener('durationchange', onMeta)
     a.addEventListener('error', onError)
     a.addEventListener('ratechange', onRate)
     return () => {
+      cancelAnimationFrame(frame)
       a.removeEventListener('timeupdate', onTime)
       a.removeEventListener('seeked', onTime)
       a.removeEventListener('play', onPlay)
       a.removeEventListener('pause', onPause)
-      a.removeEventListener('ended', onPause)
+      a.removeEventListener('ended', onEnded)
       a.removeEventListener('loadedmetadata', onMeta)
       a.removeEventListener('durationchange', onMeta)
       a.removeEventListener('error', onError)
@@ -153,7 +202,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const a = audioRef.current
       if (!a) return
       setError(null)
-      endAtRef.current = opts.endAt ?? null
+      planRef.current = opts.endAt != null ? { ranges: [[opts.startAt ?? 0, opts.endAt]], at: 0, loop: false } : null
       const same = trackRef.current?.id === t.id && a.getAttribute('src') === t.url
       trackRef.current = t
       setTrack(t)
@@ -195,7 +244,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       seek: (time: number) => {
         const a = audioRef.current
         if (!a) return
-        endAtRef.current = null
+        planRef.current = null
         const max = Number.isFinite(a.duration) ? a.duration : duration || time
         a.currentTime = Math.max(0, Math.min(max, time))
         timeStore.set(a.currentTime)
@@ -208,6 +257,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       stop: () => {
         const a = audioRef.current
         if (a) {
+          planRef.current = null
           a.pause()
           a.removeAttribute('src')
           a.load()
@@ -221,6 +271,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       },
       playAt: (t: Track, time: number, endAt?: number) => load(t, { startAt: time, endAt, autoplay: true }),
       isCurrent: (id: string) => track?.id === id,
+      playRanges: (t: Track, ranges: [number, number][], loop = false) => {
+        const list = ranges.filter(([a, b]) => b > a)
+        if (!list.length) return
+        load(t, { startAt: list[0][0], autoplay: true })
+        planRef.current = { ranges: list, at: 0, loop }
+      },
+      setLoop: (on: boolean) => {
+        if (planRef.current) planRef.current.loop = on
+      },
+      stopRanges: () => {
+        if (!planRef.current) return
+        planRef.current = null
+        audioRef.current?.pause()
+      },
     }),
     [track, playing, duration, rate, error, audioEl, load, timeStore],
   )

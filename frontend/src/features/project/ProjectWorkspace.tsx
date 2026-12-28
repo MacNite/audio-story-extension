@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { BrainCircuit, ChevronLeft, ListOrdered, PanelRight, Radio, WifiOff } from 'lucide-react'
 import { lazy, Suspense, useEffect, useState } from 'react'
-import { Link, Navigate, useParams } from 'react-router'
+import { Link, Navigate, useParams, useSearchParams } from 'react-router'
 import { isApiError } from '../../api/client'
 import { projectApi } from '../../api/endpoints'
 import { qk } from '../../api/keys'
@@ -92,7 +92,10 @@ export default function ProjectWorkspace() {
   const valid = parsed !== null && !parsed.legacy
   const mode = useLiveEvents(projectId)
   const isLg = useMediaQuery('(min-width: 1024px)')
-  const isXl = useMediaQuery('(min-width: 1280px)')
+  const [params] = useSearchParams()
+  // Der Sprecher-Editor braucht Breite: Werkzeuge liegen dort bis zu sehr breiten Bildschirmen in der Schublade
+  const editing = n === 3 && params.get('ansicht') === 'zeitleiste'
+  const isXl = useMediaQuery(editing ? '(min-width: 1800px)' : '(min-width: 1280px)')
   const [railOpen, setRailOpen] = useState(false)
   const [toolsOpen, setToolsOpen] = useState(false)
   const project = useQuery({ queryKey: qk.project(projectId), queryFn: () => projectApi.get(projectId), enabled: valid })
@@ -179,7 +182,7 @@ export default function ProjectWorkspace() {
                 </Button>
               </div>
             ) : null}
-            <div className="mx-auto max-w-[1200px] px-4 py-6 md:px-8">
+            <div className={cn('mx-auto px-4 py-6 md:px-8', editing ? 'max-w-[1800px]' : 'max-w-[1200px]')}>
               {project.data ? (
                 <Suspense fallback={<PageSpinner />}>
                   <StepView key={n} projectId={projectId} project={project.data} step={info} steps={stepsQ.data ?? []} />
