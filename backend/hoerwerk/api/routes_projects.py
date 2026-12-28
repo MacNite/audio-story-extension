@@ -79,6 +79,7 @@ def project_to_dict(
         "updated_at": p.updated_at.isoformat(),
         "voices_adopted_at": p.voices_adopted_at.isoformat() if p.voices_adopted_at else None,
         "speakers_confirmed_at": p.speakers_confirmed_at.isoformat() if p.speakers_confirmed_at else None,
+        "speaker_mode": p.speaker_mode or "separate",
         "visibility": p.visibility,
         "kind": p.kind,
         "sound_enabled": bool(sound.enabled) if (sound := db.get(SoundSettings, p.id)) else False,

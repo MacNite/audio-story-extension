@@ -9,7 +9,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..errors import NotFound
-from ..models import Role
+from ..models import Project, Role
+from . import assignments as asg
 from . import identities as idn
 from . import role_evidence as rev
 from . import speakers as spk
@@ -68,6 +69,9 @@ def apply_suggestions(
         roles.setdefault(r.name.lower(), r)
     settled = {sid for r in rows if r.confirmed for sid in r.speaker_ids or []}
     alive = idn.roots(db, project_id)
+    # 1:1-Modus: keine Vorschläge, die einem Sprecher oder einer Rolle einen zweiten Partner gäben
+    single = asg.mode_of(db.get(Project, project_id)) == asg.ONE_TO_ONE
+    cast = {alive[x] for r in rows for x in r.speaker_ids or [] if x in alive}
     created = proposed = 0
     for sug in suggestions:
         sid = alive.get(ri.label_map.get(sug.speaker_label, ""))
@@ -76,6 +80,10 @@ def apply_suggestions(
         name = spk.clean_name(sug.name)
         confidence, best, ev = _evidence(sug, ri, via)
         role = roles.get(name.lower())
+        if single and (role is None or sid not in (role.speaker_ids or [])):
+            if sid in cast or (role is not None and role.speaker_ids):
+                continue
+            cast.add(sid)
         if role is None:
             if sid in settled and confidence < WEAK:
                 continue  # bereits bestätigt besetzt, neue Vermutung ohne tragfähigen Beleg

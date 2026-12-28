@@ -93,7 +93,10 @@ def roles_input(db: Session, project_id: str, *, external: bool) -> RolesInput:
         select(Speaker).where(Speaker.project_id == project_id, Speaker.merged_into_id.is_(None))
     ).all()
     if not speakers:
-        raise UserFacingError("Es wurden noch keine Sprecher erkannt.", "Starte zuerst „Sprecher erkennen“.")
+        raise UserFacingError(
+            "Es sind noch keine Sprecher zugeordnet.",
+            "Ordne sie in Schritt 3 zu – von Hand oder automatisch.",
+        )
     # Extern nur aus freigegebenen Transkripten (Datenumfang „genehmigte Transkriptausschnitte“)
     srcs = text_sources(db, project_id, require_approved=external)
     text_ids = {s.id for s in srcs}

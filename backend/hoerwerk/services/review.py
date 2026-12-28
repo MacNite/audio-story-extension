@@ -16,6 +16,8 @@ from ..models import DiarizationRun, Project, Segment, Source, Speaker, SpeakerM
 from . import acoustics as ac
 from . import identities as idn
 from . import speakers as spk
+from .assignments import revision
+from .transcript import reliable_words
 
 GOOD_SECONDS = 10.0
 
@@ -75,6 +77,12 @@ def build(db: Session, project: Project) -> dict[str, Any]:
         i: n for i, n in db.execute(select(Source.id, Source.display_name).where(Source.project_id == pid))
     }
     items: list[dict[str, Any]] = []
+    done = [  # rein von Hand bearbeitete Folgen brauchen weder Stimmabdruck noch Prüfliste
+        s.id
+        for s in db.scalars(
+            select(Source).where(Source.project_id == pid, Source.diarization_status == "done")
+        )
+    ]
 
     for sid, s in speakers.items():
         st = stats[sid]
@@ -97,7 +105,7 @@ def build(db: Session, project: Project) -> dict[str, Any]:
                     }
                 )
         clean = sum(float((x.metrics or {}).get("clean") or 0) for x in best)
-        if not best and st["seconds"] >= 1.0:
+        if not best and st["seconds"] >= 1.0 and set(st["sources"]) & set(done):
             items.append(
                 {
                     "id": f"weak:{sid}",
@@ -153,12 +161,6 @@ def build(db: Session, project: Project) -> dict[str, Any]:
             }
         )
 
-    done = [
-        s.id
-        for s in db.scalars(
-            select(Source).where(Source.project_id == pid, Source.diarization_status == "done")
-        )
-    ]
     for source_id, n, sec, first in db.execute(
         select(
             Segment.source_id,
@@ -231,12 +233,36 @@ def comparison(db: Session, a: Speaker, b: Speaker) -> dict[str, Any]:
     return {"sides": sides, "preview": idn.merge_preview(db, a, [b])}
 
 
-def timeline(db: Session, src: Source) -> dict[str, Any]:
+def timeline_segment(s: Segment, speaker_id: str | None, *, detail: bool) -> dict[str, Any]:
+    """Abschnitt für die Zeitleiste; ``detail`` ergänzt vollen Text, Kapitel und Textzustand."""
+    out = {
+        "id": s.id,
+        "start": round(s.start_s, 3),
+        "end": round(s.end_s, 3),
+        "speaker_id": speaker_id,
+        "role_id": s.role_id,
+        "text": s.text if detail else s.text[:160],
+        "manual": s.speaker_manual,
+        "role_manual": s.role_manual,
+        "uncertain": s.speaker_ambiguous,
+        "overlap": s.speaker_overlap,
+    }
+    if detail:
+        out |= {
+            "chapter_idx": s.chapter_idx,
+            "edited": s.edited,
+            # Wortzeiten passen zum Text: Schnitte an Wortgrenzen brauchen keine Bestätigung der Zeit
+            "word_times": reliable_words(s) is not None,
+        }
+    return out
+
+
+def timeline(db: Session, src: Source, *, detail: bool = False) -> dict[str, Any]:
     from ..models import DiarizationTurn
 
     root = idn.roots(db, src.project_id)
     turns = [
-        [round(t.start_s, 2), round(t.end_s, 2), root[t.speaker_id], int(t.manual), int(t.uncertain)]
+        [round(t.start_s, 3), round(t.end_s, 3), root[t.speaker_id], int(t.manual), int(t.uncertain)]
         for t in db.scalars(
             select(DiarizationTurn)
             .where(DiarizationTurn.source_id == src.id)
@@ -245,19 +271,16 @@ def timeline(db: Session, src: Source) -> dict[str, Any]:
         if t.speaker_id in root
     ]
     segs = [
-        {
-            "id": s.id,
-            "start": round(s.start_s, 2),
-            "end": round(s.end_s, 2),
-            "speaker_id": root.get(s.speaker_id or ""),
-            "text": s.text[:160],
-            "manual": s.speaker_manual,
-            "uncertain": s.speaker_ambiguous,
-            "overlap": s.speaker_overlap,
-        }
+        timeline_segment(s, root.get(s.speaker_id or ""), detail=detail)
         for s in db.scalars(select(Segment).where(Segment.source_id == src.id).order_by(Segment.start_s))
     ]
-    return {"source_id": src.id, "duration": src.duration_s, "turns": turns, "segments": segs}
+    return {
+        "source_id": src.id,
+        "duration": src.duration_s,
+        "revision": revision(db, src.id),
+        "turns": turns,
+        "segments": segs,
+    }
 
 
 def source_overview(db: Session, project: Project) -> list[dict[str, Any]]:
@@ -307,6 +330,15 @@ def diarize_preview(db: Session, project: Project, sources: list[Source]) -> dic
     ids = [s.id for s in sources]
     fixed = idn.protected(db, project.id)
     root = idn.roots(db, project.id)
+    empty = db.scalar(
+        select(func.count())
+        .select_from(Segment)
+        .where(
+            Segment.source_id.in_(ids or [""]),
+            Segment.speaker_id.is_(None),
+            Segment.speaker_manual.is_(True),
+        )
+    )
     counts = {"fixed": 0, "manual": 0, "auto": 0}
     fixed_here: set[str] = set()
     auto_here: set[str] = set()
@@ -337,6 +369,7 @@ def diarize_preview(db: Session, project: Project, sources: list[Source]) -> dic
         "kept_segments": counts["fixed"] + counts["manual"],
         "manual_segments": counts["manual"],
         "recomputed_segments": counts["auto"],
+        "empty_segments": empty or 0,
         "protected_speakers": len(fixed_here),
         "automatic_speakers": len(auto_here),
         "reasons": dict(reasons),

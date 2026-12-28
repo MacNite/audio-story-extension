@@ -57,7 +57,7 @@ from ..models import (
     new_id,
     utcnow,
 )
-from ..services import acoustics, casting, isolation, writing
+from ..services import acoustics, assignments, casting, editor_history, isolation, writing
 from ..services import identities as idn
 from ..services import production as prod
 from ..services import roles as role_svc
@@ -190,6 +190,7 @@ def transcribe(ctx: JobContext) -> dict[str, Any]:
             )
     ctx.progress(step="Abschnitte bilden", done=total, total=total, force=True)
     with session_scope() as db:
+        assignments.lock_sources(db, [sid])  # gleichzeitige Zuordnungen zuerst abschließen lassen
         src = _source(db, sid)
         _guard_transcript(db, src, force)  # erneut: Korrekturen während der Transkription?
         chunks = db.scalars(
@@ -201,6 +202,8 @@ def transcribe(ctx: JobContext) -> dict[str, Any]:
         for c in chunks:
             by_ch[c.chapter_idx].append((c.start_s, c.end_s, c.words))
         idn.carry_over(db, src)  # Handzuordnungen überleben den Austausch der Abschnitte
+        decided = idn.manual_decisions(db, src)
+        editor_history.forget_source(db, src.project_id, sid)
         db.execute(delete(Segment).where(Segment.source_id == sid))
         # „Rückgängig“ gilt nur innerhalb einer Transkriptrevision – alte Schnappschüsse verwerfen
         db.execute(delete(TranscriptOp).where(TranscriptOp.source_id == sid))
@@ -225,14 +228,25 @@ def transcribe(ctx: JobContext) -> dict[str, Any]:
         src.transcript_rev += 1
         src.transcript_approved_at = None
         src.transcript_engine = chunks[0].engine if chunks else ""
-        if db.scalar(select(DiarizationTurn.id).where(DiarizationTurn.source_id == sid).limit(1)):
+        restored = idn.restore_decisions(db, src, decided)
+        if db.scalar(
+            select(DiarizationTurn.id)
+            .where(DiarizationTurn.source_id == sid, DiarizationTurn.manual.is_(False))
+            .limit(1)
+        ):
             # Das Audio ist unverändert: Sprecherzeitleiste auf den neuen Text anwenden
             spk.assign_from_turns(db, src)
-            idn.after_change(db, src.project_id)
-        else:
+        elif src.diarization_status != "done":
             src.diarization_status = "none"
+        idn.after_change(db, src.project_id)
+        if restored["open"]:
+            ctx.progress(
+                message=f"{restored['open']} Abschnitte mit Handzuordnung passen nicht eindeutig zum neuen "
+                "Text und sind in Schritt 3 als unsicher markiert.",
+                force=True,
+            )
         events.project_event(src.project_id, "transcript")
-    return {"segments": n, "chunks": total}
+    return {"segments": n, "chunks": total, "manual": restored}
 
 
 def _guard_transcript(db: Any, src: Source, force: bool) -> None:
@@ -331,10 +345,14 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
 
         turns = _voice_turns(ctx, dia, analysis, duration, report)
         with session_scope() as db:
+            assignments.lock_sources(db, [sid])
             src = _source(db, sid)
             idn.carry_over(db, src)
-            had_result = db.scalar(
-                select(DiarizationTurn.id).where(DiarizationTurn.source_id == sid).limit(1)
+            # Auch die erste Analyse ist umkehrbar, sobald es etwas zu bewahren gibt
+            had_result = (
+                db.scalar(select(DiarizationTurn.id).where(DiarizationTurn.source_id == sid).limit(1))
+                or idn.last_operation(db, project_id)
+                or idn.manual_decisions(db, src)
             )
             rec = (
                 idn.Recorder(db, project_id, "diarize", f"Neue Analyse: {name}", {sid})
@@ -343,7 +361,9 @@ def diarize(ctx: JobContext) -> dict[str, Any]:
             )
             pinned = idn.apply_pins(db, src, turns)
             grouping = acoustics.group_turns(turns, profile, get_settings().diarization_window_seconds)
-            res = idn.store_grouping(db, src, turns, grouping, model)
+            res = idn.store_grouping(
+                db, src, turns, grouping, model, reopen_empty=bool(ctx.params.get("reopen_empty"))
+            )
             ctx.progress(step="Hörproben auswählen", chapter=name, done=n + 0.95, total=total, force=True)
             _missing_clips(db, src)
             src.diarization_status = "done"

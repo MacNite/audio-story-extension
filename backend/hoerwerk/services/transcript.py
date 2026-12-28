@@ -3,7 +3,9 @@ Sätze bilden, Unsicherheiten markieren, Bearbeiten mit Rückgängig und Exporte
 
 from __future__ import annotations
 
+import itertools
 import json
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -172,18 +174,25 @@ def segment_to_dict(s: Segment) -> dict[str, Any]:
         "speaker_overlap": s.speaker_overlap,
         "speaker_ambiguous": s.speaker_ambiguous,
         "speaker_manual": s.speaker_manual,
+        "role_manual": s.role_manual,
     }
 
 
-def _snapshot(s: Segment) -> dict[str, Any]:
+def snapshot(s: Segment) -> dict[str, Any]:
     d = segment_to_dict(s)
     d["start_s"], d["end_s"] = d.pop("start"), d.pop("end")
     return d
 
 
-def _restore(db: Session, snap: dict[str, Any]) -> None:
+def snapshot_fields(snap: dict[str, Any]) -> dict[str, Any]:
     fields = {k: v for k, v in snap.items() if k in Segment.__table__.columns}
-    db.add(Segment(**fields))
+    # Schnappschüsse vor Revision 0008 kennen die Kennung nicht: Rollen setzte damals nur der Nutzer
+    fields.setdefault("role_manual", bool(fields.get("role_id")))
+    return fields
+
+
+def _restore(db: Session, snap: dict[str, Any]) -> None:
+    db.add(Segment(**snapshot_fields(snap)))
 
 
 def _bump(db: Session, source_id: str) -> None:
@@ -202,10 +211,12 @@ def get_segment(db: Session, segment_id: str) -> Segment:
     return seg
 
 
-def _record(db: Session, source_id: str, op: str, before: list[Segment], after_ids: list[str]) -> None:
-    db.add(
-        TranscriptOp(source_id=source_id, op=op, before=[_snapshot(s) for s in before], after_ids=after_ids)
-    )
+def _record(
+    db: Session, source_id: str, op: str, before: list[Segment], after_ids: list[str]
+) -> TranscriptOp:
+    row = TranscriptOp(source_id=source_id, op=op, before=[snapshot(s) for s in before], after_ids=after_ids)
+    db.add(row)
+    return row
 
 
 def edit_text(db: Session, seg: Segment, text: str) -> Segment:
@@ -224,7 +235,7 @@ def edit_text(db: Session, seg: Segment, text: str) -> Segment:
     return seg
 
 
-def _renumber(db: Session, source_id: str, chapter_idx: int) -> None:
+def renumber(db: Session, source_id: str, chapter_idx: int) -> None:
     segs = db.scalars(
         select(Segment)
         .where(Segment.source_id == source_id, Segment.chapter_idx == chapter_idx)
@@ -234,52 +245,124 @@ def _renumber(db: Session, source_id: str, chapter_idx: int) -> None:
         s.position = i * 10
 
 
-def split_segment(db: Session, seg: Segment, char_offset: int) -> tuple[Segment, Segment]:
-    text = seg.text
-    if not 0 < char_offset < len(text):
-        raise UserFacingError("Bitte innerhalb des Textes teilen.")
-    left_text, right_text = text[:char_offset].strip(), text[char_offset:].strip()
-    if not left_text or not right_text:
-        raise UserFacingError("Beide Teile müssen Text enthalten.")
+def word_spans(text: str, words: list[Any]) -> list[tuple[int, int]] | None:
+    """Zeichenbereiche der Wörter im Text; ``None``, wenn Text und Wortliste nicht zusammenpassen."""
+    out, pos = [], 0
+    for w in words:
+        token = str(w.get("w", "")).strip()
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if not token or not text.startswith(token, pos):
+            return None
+        out.append((pos, pos + len(token)))
+        pos += len(token)
+    return None if not out or text[pos:].strip() else out
+
+
+def reliable_words(seg: Segment) -> list[tuple[int, int]] | None:
+    """Wortbereiche, wenn die Wortzeiten zum Text gehören – nach Textkorrekturen tun sie das nicht mehr."""
     words = seg.words or []
-    # Zeitpunkt der Teilung: über Wortpositionen (unbearbeitet) oder anteilig
-    split_t = seg.start_s + (seg.end_s - seg.start_s) * (char_offset / max(1, len(text)))
-    left_words: list[Any] = []
-    right_words: list[Any] = []
-    if words and not seg.edited:
-        pos = 0
-        for w in words:
-            pos += len(w["w"]) + 1
-            (left_words if pos <= char_offset + 1 else right_words).append(w)
-        if left_words and right_words:
-            split_t = (left_words[-1]["e"] + right_words[0]["s"]) / 2
-    _record(db, seg.source_id, "split", [seg], [])
+    if seg.edited or not words:
+        return None
+    times = [t for w in words for t in (float(w["s"]), float(w["e"]))]
+    if any(b < a - 0.05 for a, b in itertools.pairwise(times)):
+        return None
+    if times[0] < seg.start_s - 0.05 or times[-1] > seg.end_s + 0.05:
+        return None
+    return word_spans(seg.text, words)
+
+
+MIN_PIECE_S = 0.02
+
+
+def cut_time(seg: Segment, char_offset: int, at: float | None) -> float:
+    """Prüft eine Schnittstelle und liefert ihren Zeitpunkt.
+
+    Mit zuverlässigen Wortzeiten liegt der Schnitt zwischen den beiden Nachbarwörtern. Sonst muss die Zeit
+    ausdrücklich bestätigt sein – sie wird nie geschätzt.
+    """
+    text = seg.text
+    if not 0 < char_offset < len(text) or not text[:char_offset].strip() or not text[char_offset:].strip():
+        raise UserFacingError("Bitte innerhalb des Textes teilen – beide Teile müssen Text enthalten.")
+    if text[char_offset - 1].isalnum() and text[char_offset].isalnum():
+        raise UserFacingError("Die Schnittstelle liegt mitten in einem Wort.", "Wähle eine Wortgrenze.")
+    if at is not None and not math.isfinite(at):
+        raise UserFacingError("Ungültige Zeitangabe.")
+    spans = reliable_words(seg)
+    if spans is not None:
+        words = seg.words
+        k = sum(1 for _, end in spans if end <= char_offset)
+        if not 0 < k < len(words):
+            raise UserFacingError("Bitte an einer Wortgrenze teilen.")
+        lo, hi = sorted((float(words[k - 1]["e"]), float(words[k]["s"])))
+        if at is None:
+            at = (lo + hi) / 2
+        elif not lo - 0.02 <= at <= hi + 0.02:
+            raise UserFacingError(
+                "Die Schnittzeit passt nicht zur gewählten Wortgrenze.", "Wähle die Stelle noch einmal aus."
+            )
+    elif at is None:
+        raise UserFacingError(
+            "Für diesen Abschnitt gibt es keine zuverlässigen Wortzeiten.",
+            "Bestätige Textstelle und Zeitpunkt der Teilung ausdrücklich.",
+        )
+    if not seg.start_s + MIN_PIECE_S <= at <= seg.end_s - MIN_PIECE_S:
+        raise UserFacingError("Die Schnittzeit liegt außerhalb des Abschnitts.")
+    return round(at, 3)
+
+
+def cut(db: Session, seg: Segment, char_offset: int, at: float, *, renumber_after: bool = True) -> Segment:
+    """Trennt den hinteren Teil ab. Text, Wörter und Zuordnung bleiben vollständig erhalten."""
+    spans = None if seg.edited else word_spans(seg.text, seg.words or [])
+    words = seg.words or []
+    if spans is not None:
+        k = sum(1 for _, end in spans if end <= char_offset)
+    else:  # Wortzeiten gehören nicht (mehr) zum Text: nur nach ihrer eigenen Zeit aufteilen
+        k = sum(1 for w in words if (float(w["s"]) + float(w["e"])) / 2 < at)
+    left_words, right_words = words[:k], words[k:]
+    text = seg.text
     right = Segment(
         source_id=seg.source_id,
         chapter_idx=seg.chapter_idx,
         position=seg.position + 5,
-        start_s=split_t,
+        start_s=at,
         end_s=seg.end_s,
-        text=right_text,
+        text=text[char_offset:].strip(),
         words=right_words,
-        uncertain=any(w.get("p", 1) < UNCERTAIN_PROB for w in right_words),
+        uncertain=not seg.edited and any(w.get("p", 1) < UNCERTAIN_PROB for w in right_words),
         edited=seg.edited,
         speaker_id=seg.speaker_id,
         role_id=seg.role_id,
         speaker_manual=seg.speaker_manual,
+        role_manual=seg.role_manual,
+        speaker_overlap=seg.speaker_overlap,
+        speaker_ambiguous=seg.speaker_ambiguous,
     )
-    seg.text, seg.end_s, seg.words = left_text, split_t, left_words
-    seg.uncertain = any(w.get("p", 1) < UNCERTAIN_PROB for w in left_words)
+    seg.text, seg.end_s, seg.words = text[:char_offset].strip(), at, left_words
+    seg.uncertain = not seg.edited and any(w.get("p", 1) < UNCERTAIN_PROB for w in left_words)
     db.add(right)
     db.flush()
-    op = db.scalars(
-        select(TranscriptOp)
-        .where(TranscriptOp.source_id == seg.source_id)
-        .order_by(TranscriptOp.created_at.desc())
-    ).first()
-    if op:
-        op.after_ids = [seg.id, right.id]
-    _renumber(db, seg.source_id, seg.chapter_idx)
+    if renumber_after:
+        renumber(db, seg.source_id, seg.chapter_idx)
+        db.flush()
+    return right
+
+
+def split_segment(db: Session, seg: Segment, char_offset: int) -> tuple[Segment, Segment]:
+    text = seg.text
+    if not 0 < char_offset < len(text):
+        raise UserFacingError("Bitte innerhalb des Textes teilen.")
+    if not text[:char_offset].strip() or not text[char_offset:].strip():
+        raise UserFacingError("Beide Teile müssen Text enthalten.")
+    # Zeitpunkt der Teilung: über Wortpositionen (unbearbeitet) oder anteilig
+    at = seg.start_s + (seg.end_s - seg.start_s) * (char_offset / max(1, len(text)))
+    if not seg.edited and (spans := word_spans(text, seg.words or [])):
+        k = sum(1 for _, end in spans if end <= char_offset)
+        if 0 < k < len(spans):
+            at = (seg.words[k - 1]["e"] + seg.words[k]["s"]) / 2
+    op = _record(db, seg.source_id, "split", [seg], [])
+    right = cut(db, seg, char_offset, at)
+    op.after_ids = [seg.id, right.id]
     _bump(db, seg.source_id)
     return seg, right
 
@@ -304,9 +387,11 @@ def merge_with_next(db: Session, seg: Segment) -> Segment:
     seg.uncertain = seg.uncertain or nxt.uncertain
     if seg.speaker_id != nxt.speaker_id:
         seg.speaker_ambiguous = True
+    if seg.role_id != nxt.role_id:  # verschiedene Figuren: Rolle bleibt offen statt geraten
+        seg.role_id, seg.role_manual = None, seg.role_manual or nxt.role_manual
     db.delete(nxt)
     db.flush()
-    _renumber(db, seg.source_id, seg.chapter_idx)
+    renumber(db, seg.source_id, seg.chapter_idx)
     _bump(db, seg.source_id)
     return seg
 
@@ -316,6 +401,8 @@ def record_speaker_change(db: Session, seg: Segment) -> None:
 
 
 def undo_last(db: Session, source_id: str) -> dict[str, Any]:
+    from . import identities as idn
+
     op = db.scalars(
         select(TranscriptOp)
         .where(TranscriptOp.source_id == source_id)
@@ -323,6 +410,20 @@ def undo_last(db: Session, source_id: str) -> dict[str, Any]:
     ).first()
     if op is None:
         raise UserFacingError("Es gibt nichts rückgängig zu machen.")
+    if op.op == "editor":  # gemeinsame Operation mit Schritt 3: nur einmal und nur vollständig zurück
+        from . import editor_history
+
+        editor_history.undo_marker(db, op)
+        return {"undone": "editor"}
+    if op.op == "edit":  # nur der Text: spätere Zuordnungen des Abschnitts bleiben unberührt
+        for snap in op.before:
+            seg = db.get(Segment, snap["id"])
+            if seg is not None:
+                seg.text, seg.words = snap["text"], snap["words"]
+                seg.edited, seg.uncertain = snap["edited"], snap["uncertain"]
+        db.delete(op)
+        _bump(db, source_id)
+        return {"undone": "edit"}
     ids = set(op.after_ids or []) | {b["id"] for b in op.before}
     db.execute(delete(Segment).where(Segment.id.in_(ids)))
     db.flush()
@@ -333,10 +434,8 @@ def undo_last(db: Session, source_id: str) -> dict[str, Any]:
     db.delete(op)
     db.flush()
     for ch in chapters:
-        _renumber(db, source_id, ch)
+        renumber(db, source_id, ch)
     if op.op == "speaker":  # Sprecherzeitleiste folgt der zurückgenommenen Zuordnung
-        from . import identities as idn
-
         idn.sync_segments(db, source_id, [b["id"] for b in op.before])
     _bump(db, source_id)
     return {"undone": op.op}

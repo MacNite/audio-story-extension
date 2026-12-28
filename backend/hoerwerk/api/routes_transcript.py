@@ -12,7 +12,9 @@ from sqlalchemy import func, select
 
 from ..errors import UserFacingError
 from ..models import Segment, Source, Speaker, SpeakerClip, utcnow
+from ..services import assignments as asg
 from ..services import identities as idn
+from ..services import speaker_editor as editor
 from ..services import transcript as tr
 from .deps import DB, AuthDep, get_project
 from .routes_sources import get_source
@@ -76,6 +78,14 @@ def _flag_clips(db: Any, seg: Segment) -> None:
             clip.warnings = [*(clip.warnings or []), note]
 
 
+def _editable(db: Any, segment_id: str) -> Segment:
+    """Abschnitt, dessen Quelle gerade kein Auftrag neu berechnet."""
+    seg = tr.get_segment(db, segment_id)
+    asg.ensure_idle(db, _project_of(db, seg), [seg.source_id])
+    db.refresh(seg)
+    return seg
+
+
 def _project_of(db: Any, seg: Segment) -> str:
     src = db.get(Source, seg.source_id)
     assert src is not None
@@ -100,21 +110,23 @@ def _check_refs(db: Any, project_id: str, speaker_id: str | None, role_id: str |
 
 @router.patch("/segments/{segment_id}")
 def patch_segment(segment_id: str, body: SegmentPatch, _: AuthDep, db: DB) -> dict[str, Any]:
-    seg = tr.get_segment(db, segment_id)
+    seg = _editable(db, segment_id)
     _check_refs(db, _project_of(db, seg), body.speaker_id, None if body.clear_role else body.role_id)
     if body.text is not None:
         tr.edit_text(db, seg, body.text)
         _flag_clips(db, seg)
-    if body.speaker_id is not None:
-        spk = db.get(Speaker, body.speaker_id)
-        if spk is None:
-            raise UserFacingError("Sprecher nicht gefunden.")
+    set_role = body.role_id is not None or body.clear_role
+    if body.speaker_id is not None or set_role:
+        project_id = _project_of(db, seg)
         tr.record_speaker_change(db, seg)
-        target = db.get(Speaker, idn.roots(db, spk.project_id)[spk.id])
-        assert target is not None
-        idn.after_change(db, target.project_id, idn.move_segments(db, [seg], target))
-    if body.role_id is not None or body.clear_role:
-        seg.role_id = None if body.clear_role else body.role_id
+        with asg.mode_guard(db, project_id):
+            if set_role:
+                seg.role_id, seg.role_manual = None if body.clear_role else body.role_id or None, True
+            if body.speaker_id is not None:
+                target = db.get(Speaker, idn.roots(db, project_id)[body.speaker_id])
+                assert target is not None
+                idn.after_change(db, project_id, idn.move_segments(db, [seg], target))
+            db.flush()
     return tr.segment_to_dict(seg)
 
 
@@ -124,18 +136,18 @@ class SplitIn(BaseModel):
 
 @router.post("/segments/{segment_id}/split")
 def split(segment_id: str, body: SplitIn, _: AuthDep, db: DB) -> list[dict[str, Any]]:
-    a, b = tr.split_segment(db, tr.get_segment(db, segment_id), body.char_offset)
+    a, b = tr.split_segment(db, _editable(db, segment_id), body.char_offset)
     return [tr.segment_to_dict(a), tr.segment_to_dict(b)]
 
 
 @router.post("/segments/{segment_id}/merge-next")
 def merge(segment_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
-    return tr.segment_to_dict(tr.merge_with_next(db, tr.get_segment(db, segment_id)))
+    return tr.segment_to_dict(tr.merge_with_next(db, _editable(db, segment_id)))
 
 
 @router.post("/sources/{source_id}/transcript/undo")
 def undo(source_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
-    get_source(db, source_id)
+    asg.ensure_idle(db, get_source(db, source_id).project_id, [source_id])
     return tr.undo_last(db, source_id)
 
 
@@ -157,16 +169,21 @@ def bulk_assign(body: BulkRoleIn, _: AuthDep, db: DB) -> dict[str, int]:
     }
     if len(projects) != 1:
         raise UserFacingError("Die Auswahl umfasst Abschnitte aus mehreren Projekten.")
-    spk = _check_refs(db, next(iter(projects)), body.speaker_id, body.role_id or None)
-    if spk:
-        for s in segs:
-            tr.record_speaker_change(db, s)
-        target = db.get(Speaker, idn.roots(db, spk.project_id)[spk.id])
-        assert target is not None
-        idn.assign(db, spk.project_id, list(segs), target)
-    for s in segs:
-        if body.role_id is not None:
-            s.role_id = body.role_id or None
+    project_id = next(iter(projects))
+    _check_refs(db, project_id, body.speaker_id, body.role_id or None)
+    if body.speaker_id is None and body.role_id is None:
+        return {"updated": len(segs)}
+    speaker, role = editor.Change(), editor.Change()
+    if body.speaker_id:
+        speaker = editor.Change("assign", body.speaker_id)
+    if body.role_id is not None:
+        role = editor.Change("assign", body.role_id) if body.role_id else editor.Change("clear")
+    if speaker.action == role.action == "keep":
+        return {"updated": len(segs)}
+    # Wie im Editor: eine Aktion, ein Rückgängig-Schritt; die Rolle wird hier nur am Abschnitt vermerkt
+    editor.assign(
+        db, get_project(db, project_id), [s.id for s in segs], [], speaker, role, strict_links=False
+    )
     return {"updated": len(segs)}
 
 

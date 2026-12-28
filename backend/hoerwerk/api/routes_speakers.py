@@ -11,7 +11,7 @@ from sqlalchemy import select
 from .. import jobs
 from ..config import get_settings
 from ..engines import catalog
-from ..errors import NotFound, UserFacingError
+from ..errors import Conflict, NotFound, UserFacingError
 from ..models import (
     Project,
     Role,
@@ -24,6 +24,7 @@ from ..models import (
     utcnow,
 )
 from ..serializers import job_to_dict
+from ..services import assignments as asg
 from ..services import casting, isolation, review
 from ..services import identities as idn
 from ..services import roles as role_svc
@@ -31,6 +32,7 @@ from ..services import speakers as spk
 from ..services.purpose import require_source, source_allows
 from .deps import DB, AuthDep, get_project
 from .routes_sources import get_source
+from .routes_speaker_editor import undo_info
 
 router = APIRouter(prefix="/api", tags=["Sprecher"])
 
@@ -113,6 +115,8 @@ class DiarizeIn(BaseModel):
     source_ids: list[str] | None = Field(default=None, max_length=500)
     # Experimentell: Dialogspur statt Originalton analysieren
     isolated: bool = False
+    # Von Hand geleerte Passagen wieder automatisch zuordnen lassen (sonst bleiben sie leer)
+    reopen_empty: bool = False
     # Veraltet (frühere Höchstzahl): wird angenommen und gespeichert, begrenzt aber nichts mehr
     max_speakers: int | None = Field(default=None, ge=1, le=spk.MAX_SPEAKERS_LIMIT)
 
@@ -173,6 +177,7 @@ def start_diarization(
         "preset": preset,
         "isolated": body.isolated,
         "source_ids": body.source_ids,
+        "reopen_empty": body.reopen_empty,
     }
     return job_to_dict(jobs.create_job(db, "diarize", project_id, params))
 
@@ -234,7 +239,7 @@ def list_speakers(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
             "presets": catalog.preset_status(),
             "isolation_available": get_settings().test_mode or catalog.spec_installed(catalog.SEPARATION)[0],
         },
-        "undo": {"kind": op.kind, "label": op.label, "at": op.created_at.isoformat()} if op else None,
+        "undo": undo_info(op),
         # Veraltet, nur für ältere Clients: die Höchstzahl begrenzt nichts mehr
         "limits": {
             "max_speakers": project.max_speakers or get_settings().diarization_max_speakers,
@@ -249,9 +254,22 @@ def review_queue(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
     return review.build(db, get_project(db, project_id))
 
 
+class UndoIn(BaseModel):
+    # Angezeigter Schritt: verhindert, dass ein zweiter Tab etwas anderes zurücknimmt
+    operation_id: str | None = Field(default=None, max_length=32)
+
+
 @router.post("/projects/{project_id}/speakers/undo")
-def undo_speakers(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def undo_speakers(project_id: str, _: AuthDep, db: DB, body: UndoIn | None = None) -> dict[str, Any]:
     get_project(db, project_id)
+    last = idn.last_operation(db, project_id)
+    if last is not None:
+        if body and body.operation_id and body.operation_id != last.id:
+            raise UserFacingError(
+                "Inzwischen gibt es eine neuere Änderung.", "Prüfe, was „Rückgängig“ jetzt zurücknimmt.", 409
+            )
+        snap = last.snapshot
+        asg.ensure_idle(db, project_id, snap["sources"] if last.kind == "editor" else snap.get("turns", {}))
     op = idn.undo(db, project_id)
     out: dict[str, Any] = {"undone": op.label, "kind": op.kind, "job": None}
     if op.kind == "diarize":  # Stimmabdrücke und Hörproben des früheren Stands neu bilden
@@ -270,12 +288,13 @@ def refresh_speakers(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
 @router.post("/projects/{project_id}/speaker-matches/accept-reliable")
 def accept_reliable(project_id: str, _: AuthDep, db: DB) -> dict[str, int]:
     get_project(db, project_id)
-    return idn.accept_reliable(db, project_id)
+    with asg.mode_guard(db, project_id):
+        return idn.accept_reliable(db, project_id)
 
 
 @router.get("/sources/{source_id}/speaker-timeline")
-def speaker_timeline(source_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
-    return review.timeline(db, get_source(db, source_id))
+def speaker_timeline(source_id: str, _: AuthDep, db: DB, detail: bool = False) -> dict[str, Any]:
+    return review.timeline(db, get_source(db, source_id), detail=detail)
 
 
 @router.post("/sources/{source_id}/dialogue")
@@ -358,7 +377,8 @@ def merge_preview(body: MergeIn, _: AuthDep, db: DB) -> dict[str, Any]:
 @router.post("/speakers/merge")
 def merge(body: MergeIn, _: AuthDep, db: DB) -> dict[str, bool]:
     target, others = _merge_args(db, body)
-    idn.merge(db, target, others, override=body.override)
+    with asg.mode_guard(db, target.project_id):
+        idn.merge(db, target, others, override=body.override)
     return {"ok": True}
 
 
@@ -393,7 +413,9 @@ class SplitIn(BaseModel):
 
 @router.post("/speakers/{speaker_id}/split")
 def split(speaker_id: str, body: SplitIn, _: AuthDep, db: DB) -> dict[str, Any]:
-    new = idn.split(db, get_speaker(db, speaker_id), body.segment_ids, body.name)
+    s = get_speaker(db, speaker_id)
+    with asg.mode_guard(db, s.project_id):
+        new = idn.split(db, s, body.segment_ids, body.name)
     return {"id": new.id, "name": new.name}
 
 
@@ -504,7 +526,8 @@ def decide_match(match_id: str, decision: str, _: AuthDep, db: DB) -> dict[str, 
     if decision == "accept":
         a, b = get_speaker(db, m.speaker_a_id), get_speaker(db, m.speaker_b_id)
         target, other = (a, b) if a.speech_seconds >= b.speech_seconds else (b, a)
-        idn.merge(db, target, [other])
+        with asg.mode_guard(db, target.project_id):
+            idn.merge(db, target, [other])
         return {"ok": True, "status": "accepted"}
     if decision == "reject":
         idn.reject(db, m)
@@ -557,18 +580,19 @@ def create_role(project_id: str, body: RoleIn, _: AuthDep, db: DB) -> dict[str, 
     get_project(db, project_id)
     _check_speakers(db, project_id, body.speaker_ids)
     n = len(db.scalars(select(Role.id).where(Role.project_id == project_id)).all())
-    r = Role(
-        project_id=project_id,
-        name=spk.clean_name(body.name),
-        kind=body.kind,
-        description=body.description,
-        speaker_ids=body.speaker_ids,
-        color=spk.color_for(n),
-        confirmed=True,
-        origin="manual",
-    )
-    db.add(r)
-    db.flush()
+    with asg.mode_guard(db, project_id):
+        r = Role(
+            project_id=project_id,
+            name=spk.clean_name(body.name),
+            kind=body.kind,
+            description=body.description,
+            speaker_ids=body.speaker_ids,
+            color=spk.color_for(n),
+            confirmed=True,
+            origin="manual",
+        )
+        db.add(r)
+        db.flush()
     return role_to_dict(r)
 
 
@@ -582,9 +606,11 @@ def patch_role(role_id: str, body: RolePatch, _: AuthDep, db: DB) -> dict[str, A
         _check_speakers(db, r.project_id, data["speaker_ids"])
     if "name" in data:
         r.name = spk.clean_name(data["name"])
-    for k in ("kind", "description", "speaker_ids", "confirmed", "color"):
-        if k in data and data[k] is not None:
-            setattr(r, k, data[k])
+    with asg.mode_guard(db, r.project_id):
+        for k in ("kind", "description", "speaker_ids", "confirmed", "color"):
+            if k in data and data[k] is not None:
+                setattr(r, k, data[k])
+        db.flush()
     if "bible_name" in data:
         r.bible_name = (data["bible_name"] or "").strip()[:120] or None
     brief = {k: data[k] for k in ("voice_instruct", "voice_sample") if data.get(k) is not None}
@@ -609,7 +635,7 @@ def delete_role(role_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
     if r is None:
         raise NotFound("Rolle")
     for s in db.scalars(select(Segment).where(Segment.role_id == role_id)).all():
-        s.role_id = None
+        s.role_id, s.role_manual = None, False
     db.delete(r)
     return {"ok": True}
 
@@ -622,7 +648,9 @@ def decide_proposal(role_id: str, speaker_id: str, decision: str, _: AuthDep, db
         raise NotFound("Rolle")
     if decision not in ("accept", "reject"):
         raise UserFacingError("Entscheidung muss accept oder reject sein.")
-    role_svc.decide(db, r, speaker_id, accept=decision == "accept")
+    with asg.mode_guard(db, r.project_id):
+        role_svc.decide(db, r, speaker_id, accept=decision == "accept")
+        db.flush()
     return role_to_dict(r)
 
 
@@ -634,17 +662,31 @@ def suggest(project_id: str, _: AuthDep, db: DB, plan_id: str | None = None) -> 
     return job_to_dict(start_text_job(db, project_id, "suggest_roles", {}, plan_id=plan_id))
 
 
+class ConfirmIn(BaseModel):
+    # Verbleibende offene Passagen ausdrücklich so lassen (wird mit der Bestätigung festgehalten)
+    acknowledge_open: bool = False
+
+
+class OpenPassages(Conflict):
+    kind = "open_passages"
+
+
 @router.post("/projects/{project_id}/speakers/confirm")
-def confirm_speakers(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
+def confirm_speakers(project_id: str, _: AuthDep, db: DB, body: ConfirmIn | None = None) -> dict[str, Any]:
     p = get_project(db, project_id)
-    roles = db.scalars(select(Role).where(Role.project_id == project_id)).all()
-    if not roles:
-        raise UserFacingError("Lege mindestens eine Rolle an (z. B. „Erzähler“).")
-    unconfirmed = [r.name for r in roles if not r.confirmed]
-    if unconfirmed:
+    check = asg.confirmation_check(db, p)
+    if check["blockers"]:
         raise UserFacingError(
-            "Offene Rollenvorschläge: " + ", ".join(unconfirmed), "Bestätige oder lösche die Vorschläge."
+            check["blockers"][0],
+            "Ergänze die Zuordnung in Schritt 3; offene Vorschläge bestätigen oder löschen.",
+        )
+    n = check["open"]["segments"]
+    if n and not (body and body.acknowledge_open):
+        raise OpenPassages(
+            f"{n} Abschnitt{' ist' if n == 1 else 'e sind'} noch nicht eindeutig zugeordnet.",
+            "Ordne sie im Editor zu oder bestätige ausdrücklich, dass sie offen bleiben.",
         )
     p.speakers_confirmed_at = utcnow()
+    p.speakers_confirmation = asg.confirmation_stamp(db, p, check)
     p.last_step = max(p.last_step, 4)
-    return {"ok": True}
+    return {"ok": True, "open": check["open"]}
