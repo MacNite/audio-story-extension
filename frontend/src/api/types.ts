@@ -34,6 +34,8 @@ export interface StepInfo {
 export type ProjectVisibility = 'private' | 'shared'
 export type ProjectKind = 'audiobook' | 'radio_play'
 
+export type SpeakerMode = 'one_to_one' | 'separate'
+
 export interface Project {
   id: string
   title: string
@@ -47,6 +49,8 @@ export interface Project {
   updated_at: string
   voices_adopted_at: string | null
   speakers_confirmed_at: string | null
+  /** Schritt 3: eine Person = eine Rolle, oder Sprecher und Rollen unabhängig */
+  speaker_mode?: SpeakerMode
   /** private: nur der Eigentümer; shared: alle angemeldeten Benutzer */
   visibility: ProjectVisibility
   /** Hörbuch (bisheriger Ablauf) oder Hörspiel (Soundstudio standardmäßig an) */
@@ -386,6 +390,8 @@ export interface DiarizeOptions {
   preset?: DiarizePreset
   source_ids?: string[]
   isolated?: boolean
+  /** Von Hand geleerte Passagen wieder automatisch zuordnen lassen */
+  reopen_empty?: boolean
 }
 
 export interface SpeakerSource {
@@ -408,6 +414,8 @@ export interface DiarizePreview {
   kept_segments: number
   manual_segments: number
   recomputed_segments: number
+  /** Passagen, deren Zuordnung von Hand entfernt wurde */
+  empty_segments?: number
   protected_speakers: number
   automatic_speakers: number
 }
@@ -463,14 +471,113 @@ export interface TimelineSegment {
   manual: boolean
   uncertain: boolean
   overlap: boolean
+  role_id?: string | null
+  role_manual?: boolean
+  /** Nur mit `detail`: */
+  chapter_idx?: number
+  edited?: boolean
+  /** Wortzeiten passen zum Text; sonst brauchen Schnitte eine bestätigte Zeit. */
+  word_times?: boolean
 }
 
 export interface SpeakerTimelineData {
   source_id: string
+  /** Stand der Zuordnung; Schreibzugriffe nennen ihn (Konflikterkennung) */
+  revision?: string
   duration: number | null
   /** Beginn, Ende, Sprecher, manuell (0/1), unsicher (0/1) */
   turns: [number, number, string, number, number][]
   segments: TimelineSegment[]
+}
+
+/** Wort, Anfang, Ende (Sekunden), Zeichenbereich im Abschnittstext (Codepunkte) */
+export type TimedWord = [string, number, number, number, number]
+
+export interface SegmentProgress {
+  total: number
+  done: number
+  no_speaker: number
+  no_role: number
+  unclear_role: number
+  manual: number
+  automatic: number
+  unsure: number
+}
+
+export interface ModeConflict {
+  kind: 'speaker' | 'role'
+  id: string
+  name: string
+  partners: { id: string; name: string; linked: boolean; segments: number; example: { source_id: string; start: number } | null }[]
+}
+
+export interface EditorSource {
+  id: string
+  name: string
+  duration: number | null
+  blocked: 'rights' | 'unused' | 'transcript' | null
+  busy: { kind: string; label: string; job_id: string; status: string } | null
+  analyzed: boolean
+  progress: SegmentProgress
+}
+
+export interface UndoInfo {
+  id?: string
+  kind: string
+  label: string
+  at: string
+}
+
+export interface EditorOverview {
+  mode: SpeakerMode
+  mode_chosen: boolean
+  conflicts: ModeConflict[]
+  sources: EditorSource[]
+  confirmation: {
+    blockers: string[]
+    open: { no_speaker: number; no_role: number; unclear_role: number; segments: number }
+    sources: { id: string; name: string; open: number }[]
+    confirmed_at: string | null
+    stale: boolean
+  }
+  undo: UndoInfo | null
+}
+
+export interface AssignChange {
+  action: 'keep' | 'assign' | 'create' | 'clear'
+  id?: string
+  name?: string
+  kind?: 'character' | 'narrator'
+}
+
+/** Teil eines Abschnitts: Zeichenbereich (Codepunkte) und – falls nötig – bestätigte Schnittzeiten */
+export interface AssignPart {
+  segment_id: string
+  from_char?: number
+  to_char?: number
+  from_time?: number
+  to_time?: number
+}
+
+export interface AssignRequest {
+  source_id: string
+  expected_revision: string
+  segment_ids: string[]
+  parts: AssignPart[]
+  speaker: AssignChange
+  role: AssignChange
+  link_speaker_to_role: boolean
+}
+
+export interface AssignResult {
+  revision: string
+  segment_ids: string[]
+  segments: TimelineSegment[]
+  created_speaker_id: string | null
+  created_role_id: string | null
+  linked: { speaker_id: string; role_id: string }[]
+  progress: SegmentProgress
+  undo: UndoInfo | null
 }
 
 /** Ergebnis des Auftrags „speaker_split“: Vorschlag für die zweite Stimme. */
@@ -491,7 +598,7 @@ export interface SpeakerOverview {
     presets: DiarizePresetInfo[]
     isolation_available: boolean
   }
-  undo: { kind: string; label: string; at: string } | null
+  undo: UndoInfo | null
 }
 
 // ---------------------------------------------------------------- Schritt 4

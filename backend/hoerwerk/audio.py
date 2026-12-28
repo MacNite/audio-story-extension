@@ -5,6 +5,7 @@ Originale werden nie verändert. Alle Zeitangaben beziehen sich auf die Original
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import subprocess
@@ -287,9 +288,11 @@ def compute_peaks_file(path: Path, max_points: int = 16000, per_second: int = 40
         peaks: list[float] = []
         with wave.open(str(path), "rb") as w:
             n = w.getnframes()
-            per = max(1, n // points)
-            for _ in range(points):
-                raw = w.readframes(per)
+            points = min(points, max(1, n))
+            # Exakte Grenzen: sonst verschiebt sich die Wellenform zum Dateiende hin gegen die Zeitachse
+            edges = [n * i // points for i in range(points + 1)]
+            for a, b in itertools.pairwise(edges):
+                raw = w.readframes(b - a)
                 if not raw:
                     break
                 d = np.frombuffer(raw, dtype="<i2").astype(np.int32)

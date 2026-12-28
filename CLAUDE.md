@@ -42,7 +42,9 @@ backend/hoerwerk/
                 (Auflösung), plan/privacy (Freigabe), runtime, costs, livecheck (manuelle Live-Prüfung)
   services/     Fachlogik je Schritt (transcript, speakers, voices, script, writing, production); Sprecher:
                 acoustics (Gruppieren, Schwellen je Modell), identities (Personen, Entscheidungen, Rückgängig),
-                review (Prüfliste), role_evidence/roles (Rollenvorschläge), isolation (Dialogspur)
+                review (Prüfliste), role_evidence/roles (Rollenvorschläge), isolation (Dialogspur);
+                manueller Editor: speaker_editor (atomare Zuordnung/Teilung), assignments (Modus, Revision,
+                Abschlussprüfung), editor_history (Rückgängig)
   evaluation/   Messwerkzeug der Sprechererkennung (speaker-eval, speaker-export), DER/RTTM, früheres Verfahren
   sound/        Soundstudio: providers/ (lokal, Freesound, Openverse), net (sichere Downloads), licenses,
                 search (Bewertung/Ausweichen), design (KI-Aufgabe sound_design), plans, mix, credits, secrets
@@ -51,9 +53,10 @@ backend/hoerwerk/
   migrations/   Alembic (eine Revision je Schemaänderung; `alembic check` muss leer sein)
   acceptance.py Echtmodell-Abnahmetest (`python -m hoerwerk acceptance`)
 backend/tests/  unit/, integration/ (braucht PostgreSQL + Redis), e2e/api_flow.py (gegen laufenden Stack)
-frontend/src/   api/ (Client, Typen; sound.ts), features/ (Schritte; steps/sound = Soundstudio), components/,
+frontend/src/   api/ (Client, Typen; sound.ts), features/ (Schritte; steps/sound = Soundstudio,
+                steps/speakers/editor = manueller Sprecher-Editor), components/,
                 hooks/ (SSE, Uploads)
-frontend/e2e/   Playwright (Desktop + Mobil, workflow.soundstudio.desktop), gegen laufenden Stack im Testmodus
+frontend/e2e/   Playwright (Desktop + Mobil, workflow.soundstudio.desktop, editor.*), gegen laufenden Stack im Testmodus
 deploy/         web.Dockerfile, nginx-Template, compose.test.yaml, compose.offline.yaml, truenas/*.yaml (generiert!)
 scripts/        make_test_audio.py, fake_ollama.py, fake_sound_providers.py, dev-local.sh, validate_compose.sh,
                 gen_truenas.py, init-env.sh, backup.sh, restore.sh

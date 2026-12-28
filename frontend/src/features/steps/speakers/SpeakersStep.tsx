@@ -1,20 +1,21 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowRight, Info, Mic, RefreshCw, Undo2 } from 'lucide-react'
+import { ArrowRight, AudioLines, Info, PencilLine, RefreshCw, Undo2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import { useNavigate } from 'react-router'
+import { useNavigate, useSearchParams } from 'react-router'
 import { sourceApi, speakerApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
 import type { DiarizeOptions } from '../../../api/types'
 import { InlineJob } from '../../../components/jobs/JobCard'
 import { Badge } from '../../../components/ui/Badge'
 import { Button } from '../../../components/ui/Button'
+import { ConfirmDialog } from '../../../components/ui/ConfirmDialog'
 import { EmptyState } from '../../../components/ui/EmptyState'
 import { ErrorBox } from '../../../components/ui/ErrorBox'
 import { Spinner } from '../../../components/ui/Spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../../components/ui/Tabs'
 import { useToast } from '../../../components/ui/Toast'
 import { isActive, upsertJob, useJobsOfKind } from '../../../hooks/useJobs'
-import { plural } from '../../../lib/format'
+import { formatNumber, plural } from '../../../lib/format'
 import { StepHeader } from '../../project/StepHeader'
 import type { StepProps } from '../../project/stepProps'
 import { stepPath } from '../../project/steps'
@@ -25,12 +26,13 @@ import { CompareDialog } from './CompareDialog'
 import { ReviewQueue } from './ReviewQueue'
 import { RolesSection } from './RolesSection'
 import { SpeakerCard, SpeakerSegmentsDialog } from './SpeakerCard'
-import { SpeakerTimeline } from './SpeakerTimeline'
+import { SpeakerEditor } from './editor/SpeakerEditor'
 import { urgentCount } from './speakerLogic'
 import { useAnalysisForm } from './useAnalysisForm'
 import { useSpeakerActions } from './useSpeakerActions'
 
-type View = 'pruefen' | 'sprecher' | 'zeitleiste' | 'besetzung'
+const VIEWS = ['pruefen', 'sprecher', 'zeitleiste', 'besetzung'] as const
+type View = (typeof VIEWS)[number]
 
 function Glossary() {
   return (
@@ -41,7 +43,7 @@ function Glossary() {
       <dl className="space-y-2">
         <div>
           <dt className="font-semibold">Sprecher</dt>
-          <dd className="text-muted">Eine akustisch erkannte Stimme in der Aufnahme – automatisch gefunden, mit Hörproben.</dd>
+          <dd className="text-muted">Eine tatsächlich hörbare Person in der Aufnahme – von Hand angelegt oder automatisch erkannt.</dd>
         </div>
         <div>
           <dt className="font-semibold">Rolle / Figur</dt>
@@ -62,6 +64,8 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
   const toast = useToast()
   const overview = useQuery({ queryKey: qk.speakers(projectId), queryFn: () => speakerApi.overview(projectId) })
   const sources = useQuery({ queryKey: qk.sources(projectId), queryFn: () => sourceApi.list(projectId) })
+  // Stand des Editors: Fortschritt je Folge, Modus, Abschlussprüfung (dieselben Gründe wie auf dem Server)
+  const editor = useQuery({ queryKey: qk.speakerEditor(projectId), queryFn: () => speakerApi.editor(projectId) })
   const diarizeJob = useJobsOfKind(projectId, 'diarize')
   const suggestJob = useJobsOfKind(projectId, 'suggest_roles')
   const [rediarize, setRediarize] = useState(false)
@@ -81,14 +85,31 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
   const { undo } = useSpeakerActions(projectId)
   const form = useAnalysisForm(overview.data?.analysis)
 
-  // Ansicht: solange der Nutzer nicht wählt, zuerst Wichtiges prüfen – sonst die Sprecherliste
-  const [picked, setPicked] = useState<View | null>(null)
+  // Ansicht: solange der Nutzer nicht wählt, zuerst Wichtiges prüfen – sonst die Sprecherliste, bei reiner
+  // Handarbeit der Editor
+  const analyzed = overview.data?.sources.some((x) => x.analyzed) ?? false
+  // Die gewählte Ansicht und Folge stehen in der Adresse und überstehen so ein Neuladen
+  const [params, setParams] = useSearchParams()
+  const picked = VIEWS.find((v) => v === params.get('ansicht')) ?? null
+  const pickedSource = params.get('folge')
+  const [focusAt, setFocusAt] = useState<number | null>(null)
+  const show = (v: View, source?: string, at: number | null = null) => {
+    setFocusAt(at)
+    setParams(
+      (prev) => {
+        const n = new URLSearchParams(prev)
+        n.set('ansicht', v)
+        if (source) n.set('folge', source)
+        return n
+      },
+      { replace: true },
+    )
+  }
   const [initial, setInitial] = useState<View | null>(null)
-  if (!initial && review.data) setInitial(urgent ? 'pruefen' : 'sprecher')
+  if (!initial && review.data && speakers.length) setInitial(urgent ? 'pruefen' : analyzed ? 'sprecher' : 'zeitleiste')
   const view: View = picked ?? initial ?? 'sprecher'
   const [pair, setPair] = useState<{ a: string; b: string; item?: string } | null>(null)
   const [splitting, setSplitting] = useState<string | null>(null)
-  const [timeline, setTimeline] = useState<{ source: string | null; at: number | null }>({ source: null, at: null })
   const pairs = items.filter((x) => (x.kind === 'duplicate' || x.kind === 'cross') && x.speaker_ids.length === 2)
   const matchOf = (id: string | undefined) => overview.data?.matches.find((m) => m.id === pairs.find((x) => x.id === id)?.match_id)
   // Nach einer Entscheidung direkt zum nächsten noch offenen Paar (ohne die beiden eben behandelten)
@@ -112,7 +133,7 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
     },
   })
   const confirm = useMutation({
-    mutationFn: () => speakerApi.confirm(projectId),
+    mutationFn: (acknowledge: boolean) => speakerApi.confirm(projectId, acknowledge),
     onSuccess: () => {
       toast.success('Sprecher bestätigt', 'Weiter im Stimmenstudio.')
       void qc.invalidateQueries({ queryKey: ['p', projectId] })
@@ -120,14 +141,12 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
     },
   })
 
-  const unconfirmed = roles.filter((r) => !r.confirmed)
-  const blockReason = !speakers.length
-    ? 'Es wurden noch keine Sprecher erkannt.'
-    : !roles.length
-      ? 'Lege mindestens eine Rolle an (z. B. „Erzähler“).'
-      : unconfirmed.length
-        ? `Offene Rollenvorschläge: ${unconfirmed.map((r) => r.name).join(', ')}`
-        : null
+  const check = editor.data?.confirmation
+  /** Es gibt etwas zu bearbeiten, oder der Nutzer hat den Editor gewählt */
+  const working = speakers.length > 0 || picked !== null
+  const blockReason = check?.blockers.length ? check.blockers.join(' ') : null
+  const open = check?.open.segments ?? 0
+  const [askOpen, setAskOpen] = useState(false)
   const confirmed = !!project.speakers_confirmed_at && step?.status !== 'veraltet'
 
   const primary = (
@@ -140,9 +159,9 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
       <Button
         variant={confirmed ? 'secondary' : 'primary'}
         size="lg"
-        disabled={!!blockReason || diarizing}
+        disabled={!check || !!blockReason || diarizing}
         loading={confirm.isPending}
-        onClick={() => confirm.mutate()}
+        onClick={() => (open ? setAskOpen(true) : confirm.mutate(false))}
         iconRight={confirmed ? undefined : <ArrowRight className="size-4" aria-hidden />}
       >
         {confirmed ? 'Erneut bestätigen' : 'Sprecher bestätigen'}
@@ -153,18 +172,46 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
   return (
     <div className="space-y-8">
       <StepHeader n={3} info={step} projectId={projectId} actions={primary}>
-        Entscheide zuerst die wenigen auffälligen Stellen, führe gleiche Stimmen über Folgen hinweg zusammen und ordne die Sprecher den Rollen
-        der Geschichte zu.
+        Lege fest, wer wann spricht: von Hand auf der Zeitleiste oder mit automatischer Erkennung als Vorschlag, den du korrigierst. Beides lässt
+        sich jederzeit mischen.
       </StepHeader>
       <ToolPortal>
         <Glossary />
       </ToolPortal>
-      {blockReason && speakers.length ? (
+      {blockReason && (speakers.length || roles.length) ? (
         <p className="text-sm text-muted" data-testid="block-reason">
           {blockReason}
         </p>
       ) : null}
-      {confirm.error ? <ErrorBox error={confirm.error} onRetry={() => confirm.mutate()} /> : null}
+      {!blockReason && open ? (
+        <p className="text-sm text-muted" data-testid="open-passages">
+          {plural(open, 'Abschnitt ist', 'Abschnitte sind')} noch offen:{' '}
+          {check?.sources.map((x, i) => (
+            <span key={x.id}>
+              {i ? ', ' : ''}
+              <button type="button" className="underline underline-offset-2 hover:text-fg" onClick={() => show('zeitleiste', x.id)}>
+                {x.name} ({x.open})
+              </button>
+            </span>
+          ))}
+        </p>
+      ) : null}
+      {confirm.error ? <ErrorBox error={confirm.error} onRetry={() => confirm.mutate(false)} /> : null}
+      <ConfirmDialog
+        open={askOpen}
+        onOpenChange={setAskOpen}
+        title="Offene Abschnitte so lassen?"
+        confirmLabel="Offen lassen und bestätigen"
+        cancelLabel="Weiter zuordnen"
+        testId="confirm-open"
+        onConfirm={() => confirm.mutateAsync(true)}
+      >
+        <p>
+          {plural(open, 'Abschnitt hat', 'Abschnitte haben')} noch keinen eindeutigen Sprecher oder keine eindeutige Rolle
+          {check?.open.unclear_role ? ` – davon ${formatNumber(check.open.unclear_role)}, weil der Sprecher mehrere Rollen hat` : ''}.
+        </p>
+        <p>Du kannst trotzdem fortfahren. Beim Skriptimport wird nichts geraten: Dort fragt Hörwerk bei unklaren Rollen noch einmal nach.</p>
+      </ConfirmDialog>
       {diarizeJob.active ? <InlineJob job={diarizeJob.active} /> : null}
       {diarizeJob.latest?.status === 'failed' && !diarizeJob.active ? <InlineJob job={diarizeJob.latest} /> : null}
       {diarize.error ? <ErrorBox error={diarize.error} /> : null}
@@ -173,63 +220,83 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
       {overview.isPending ? <Spinner label="Sprecher werden geladen …" /> : null}
       {overview.error ? <ErrorBox error={overview.error} onRetry={() => void overview.refetch()} /> : null}
 
-      {overview.data && !speakers.length && !diarizing ? (
-        <EmptyState
-          icon={<Mic className="size-8" aria-hidden />}
-          title="Noch keine Sprecher erkannt"
-          action={
-            <div className="mx-auto flex max-w-2xl flex-col items-center gap-4">
+      {editor.error ? <ErrorBox error={editor.error} onRetry={() => void editor.refetch()} /> : null}
+
+      {overview.data && !working ? (
+        <section aria-labelledby="start-title" className="space-y-4" data-testid="speaker-start">
+          <h2 id="start-title" className="font-display text-xl font-semibold">
+            Noch keine Sprecher zugeordnet
+          </h2>
+          <div className="grid gap-4 lg:grid-cols-2">
+            <div className="hw-card flex flex-col gap-3 p-5">
+              <h3 className="flex items-center gap-2 text-lg font-semibold">
+                <PencilLine className="size-5 text-accent-text" aria-hidden /> Manuell zuordnen
+              </h3>
+              <p className="flex-1 text-sm text-muted">
+                Anhören, auf der Zeitleiste markieren, Sprecher und Rolle vergeben – und weiter zur nächsten Stelle. Braucht nur ein Transkript, kein
+                zusätzliches Modell.
+              </p>
+              <Button variant="primary" className="self-start" onClick={() => show('zeitleiste')} data-testid="start-manual">
+                Manuell zuordnen
+              </Button>
+            </div>
+            <div className="hw-card flex flex-col gap-3 p-5">
+              <h3 className="flex items-center gap-2 text-lg font-semibold">
+                <AudioLines className="size-5 text-accent-text" aria-hidden /> Automatisch erkennen
+              </h3>
+              <p className="text-sm text-muted">Hörwerk schlägt vor, wer wann spricht. Die Vorschläge korrigierst du im selben Editor.</p>
               <AnalysisFields form={form} analysis={overview.data.analysis} />
               <Button
                 variant="primary"
+                className="self-start"
                 loading={diarize.isPending}
-                disabled={!form.options}
+                disabled={!form.options || diarizing}
                 onClick={() => form.options && diarize.mutate({ force: false, options: form.options })}
+                data-testid="start-automatic"
               >
                 Sprecher erkennen
               </Button>
             </div>
-          }
-        >
-          Die Sprechererkennung braucht ein Transkript (Schritt 2).
-        </EmptyState>
+          </div>
+        </section>
       ) : null}
 
-      {overview.data && !speakers.length ? (
-        <RolesSection projectId={projectId} roles={roles} speakers={speakers} suggestJob={suggestJob.latest} />
-      ) : null}
-
-      {overview.data && speakers.length ? (
+      {overview.data && working ? (
         <>
           <section aria-label="Überblick" className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
               <p className="min-w-0 flex-1 basis-60 text-sm" data-testid="speaker-summary">
-                <strong>{plural(speakers.length, 'Sprecher', 'Sprecher')}</strong> in {plural(overview.data.sources.filter((x) => x.analyzed).length, 'Folge', 'Folgen')},{' '}
-                {speakers.filter((s) => s.verified).length} geprüft
+                <strong>{plural(speakers.length, 'Sprecher', 'Sprecher')}</strong>, {plural(roles.length, 'Rolle', 'Rollen')}
+                {analyzed ? `, ${speakers.filter((s) => s.verified).length} geprüft` : ''}
                 {items.length ? `, ${plural(items.length, 'offene Prüfung', 'offene Prüfungen')}` : ''}
               </p>
-              {overview.data.undo ? (
+              {overview.data.undo && view !== 'zeitleiste' ? (
                 <Button
                   size="sm"
                   variant="secondary"
                   icon={<Undo2 className="size-3.5" aria-hidden />}
                   loading={undo.isPending}
                   disabled={diarizing}
-                  onClick={() => undo.mutate()}
+                  onClick={() => undo.mutate(overview.data.undo?.id)}
                   title={overview.data.undo.label}
                   data-testid="speaker-undo"
                 >
                   Rückgängig: <span className="max-w-48 truncate">{overview.data.undo.label}</span>
                 </Button>
               ) : null}
-              <Button size="sm" variant="ghost" icon={<RefreshCw className="size-3.5" aria-hidden />} disabled={diarizing} onClick={() => setRediarize(true)}>
-                Neu erkennen
+              {view !== 'zeitleiste' ? (
+                <Button size="sm" variant="secondary" icon={<PencilLine className="size-3.5" aria-hidden />} onClick={() => show('zeitleiste')}>
+                  Manuell zuordnen
+                </Button>
+              ) : null}
+              <Button size="sm" variant="secondary" icon={<RefreshCw className="size-3.5" aria-hidden />} disabled={diarizing} onClick={() => setRediarize(true)}>
+                {analyzed ? 'Neu erkennen' : 'Automatisch erkennen'}
               </Button>
             </div>
             <SourceList projectId={projectId} sources={overview.data.sources} sourceById={sourceById} analysis={overview.data.analysis} />
           </section>
 
-          <Tabs value={view} onValueChange={(v) => setPicked(v as View)}>
+          <Tabs value={view} onValueChange={(v) => show(v as View)}>
             <TabsList label="Ansichten">
               <TabsTrigger value="pruefen" testId="tab-pruefen">
                 Prüfen {items.length ? <Badge tone={urgent ? 'warning' : 'neutral'}>{items.length}</Badge> : null}
@@ -238,14 +305,15 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
                 Sprecher & Rollen
               </TabsTrigger>
               <TabsTrigger value="zeitleiste" testId="tab-zeitleiste">
-                Zeitleiste
+                Zeitleiste & Editor
               </TabsTrigger>
               <TabsTrigger value="besetzung" testId="tab-besetzung">
                 Besetzung
               </TabsTrigger>
             </TabsList>
             <TabsContent value="pruefen" className="pt-5">
-              {review.isPending ? <Spinner label="Prüfliste wird erstellt …" /> : null}
+              {!speakers.length ? <EmptyState title="Nichts zu prüfen">Vorschläge erscheinen hier nach einer automatischen Erkennung.</EmptyState> : null}
+              {speakers.length && review.isPending ? <Spinner label="Prüfliste wird erstellt …" /> : null}
               {review.error ? <ErrorBox error={review.error} onRetry={() => void review.refetch()} /> : null}
               {review.data ? (
                 <ReviewQueue
@@ -257,8 +325,7 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
                   onCompare={(x) => setPair({ a: x.speaker_ids[0], b: x.speaker_ids[1], item: x.id })}
                   onSplit={(sp) => setSplitting(sp.id)}
                   onTimeline={(source, at) => {
-                    setTimeline({ source, at })
-                    setPicked('zeitleiste')
+                    show('zeitleiste', source, at)
                   }}
                 />
               ) : null}
@@ -286,18 +353,23 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
               </section>
             </TabsContent>
             <TabsContent value="zeitleiste" className="pt-5">
-              <SpeakerTimeline
-                projectId={projectId}
-                sources={(sources.data?.sources ?? []).filter((x) => overview.data.sources.some((o) => o.id === x.id && o.analyzed))}
-                speakers={speakers}
-                sourceId={timeline.source}
-                focusAt={timeline.at}
-                onSourceChange={(source) => setTimeline({ source, at: null })}
-                onCompare={(x, y) => setPair({ a: x, b: y })}
-              />
+              {editor.data ? (
+                <SpeakerEditor
+                  projectId={projectId}
+                  sources={sources.data?.sources ?? []}
+                  overview={overview.data}
+                  info={editor.data}
+                  sourceId={pickedSource}
+                  focusAt={focusAt}
+                  onSourceChange={(source, at) => show('zeitleiste', source, at ?? null)}
+                  onCompare={(x, y) => setPair({ a: x, b: y })}
+                />
+              ) : editor.isPending ? (
+                <Spinner label="Editor wird geladen …" />
+              ) : null}
             </TabsContent>
             <TabsContent value="besetzung" className="pt-5">
-              <CastOverview projectId={projectId} speakers={speakers} roles={roles} sources={sourceById} review={items} onReview={() => setPicked('pruefen')} />
+              <CastOverview projectId={projectId} speakers={speakers} roles={roles} sources={sourceById} review={items} onReview={() => show('pruefen')} />
             </TabsContent>
           </Tabs>
 
@@ -307,7 +379,8 @@ export default function SpeakersStep({ projectId, step, project }: StepProps) {
             sources={overview.data.sources}
             open={rediarize}
             onOpenChange={setRediarize}
-            onStart={(options) => diarize.mutateAsync({ force: true, options })}
+            first={!analyzed}
+            onStart={(options) => diarize.mutateAsync({ force: analyzed, options })}
           />
           {pairA && pairB ? (
             <CompareDialog

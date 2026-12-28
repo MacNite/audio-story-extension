@@ -27,7 +27,8 @@ Produktion. Übertragen werden dabei nur Geräuschsuchbegriffe. Siehe [docs/soun
 2. **Transkript** – Transkription (faster-whisper, Deutsch, Wortzeitstempel), Wort-für-Wort-Mitlesen,
    unsichere Wörter markiert, Korrigieren, Teilen, Zusammenführen, Rückgängig, Suche, Export als TXT/SRT/JSON,
    Freigabe.
-3. **Sprecher & Hörproben** – automatische Sprechertrennung (sherpa-onnx) in drei Genauigkeitsstufen, Prüfliste
+3. **Sprecher & Hörproben** – von Hand auf einer Zeitleiste zuordnen, wer wann in welcher Rolle spricht
+   ([Anleitung](docs/manuelle-sprecherzuordnung.md)), oder automatische Sprechertrennung (sherpa-onnx) in drei Genauigkeitsstufen, Prüfliste
    mit den wirksamsten Entscheidungen zuerst, A/B-Vergleich, Aufteilen, Zeitleiste, Personen über alle Folgen,
    Rückgängig; Rollennamen mit geprüften Belegstellen (Text-KI), ausgewählte Hörproben
    ([Details und Messwerte](docs/speaker-recognition-v2.md)).

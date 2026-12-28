@@ -3,7 +3,15 @@
 from __future__ import annotations
 
 import itertools
+import wave
+from pathlib import Path
 
+import numpy as np
+import pytest
+
+from hoerwerk import audio
+from hoerwerk.errors import UserFacingError
+from hoerwerk.models import Segment
 from hoerwerk.services import transcript as tr
 
 
@@ -67,3 +75,47 @@ def test_words_to_segments_splits_on_pause_and_sentence() -> None:
 
 def test_join_words_attaches_punctuation() -> None:
     assert tr.join_words(["Hallo", ",", "Welt", "!"]) == "Hallo, Welt!"
+
+
+# --- Schneiden für den Sprecher-Editor -------------------------------------------------------------
+def _segment(text: str, words: list[tuple[str, float, float]], **extra: object) -> Segment:
+    ws = [{"w": w, "s": s, "e": e, "p": 0.9} for w, s, e in words]
+    return Segment(text=text, words=ws, start_s=0.0, end_s=4.0, **{"edited": False, **extra})
+
+
+def test_cut_time_uses_word_gap_and_never_guesses() -> None:
+    g = _segment("Guten Tag Lena", [("Guten", 0.0, 1.0), ("Tag", 1.2, 2.0), ("Lena", 2.5, 3.0)])
+    assert tr.cut_time(g, 5, None) == pytest.approx(1.1)
+    assert tr.cut_time(g, 9, 2.3) == 2.3
+    for offset, at in [(0, None), (14, None), (3, None), (9, 1.0), (9, float("nan"))]:
+        with pytest.raises(UserFacingError):
+            tr.cut_time(g, offset, at)
+    # Bearbeiteter Text: Wortzeiten gelten nicht mehr, die Zeit muss bestätigt sein und im Abschnitt liegen
+    e = _segment("Guten Abend Lena", [("Guten", 0.0, 1.0), ("Tag", 1.2, 2.0)], edited=True)
+    with pytest.raises(UserFacingError, match="Wortzeiten"):
+        tr.cut_time(e, 11, None)
+    assert tr.cut_time(e, 11, 1.7) == 1.7
+    with pytest.raises(UserFacingError):
+        tr.cut_time(e, 11, 9.0)
+
+
+def test_word_spans_require_matching_text() -> None:
+    assert tr.word_spans("a  bc", [{"w": " a"}, {"w": "bc"}]) == [(0, 1), (3, 5)]
+    assert tr.word_spans("a b", [{"w": "a"}]) is None
+    assert tr.word_spans("a b", [{"w": "a"}, {"w": "c"}]) is None
+
+
+def test_peaks_stay_aligned_with_time_axis(tmp_path: Path) -> None:
+    """Ein Knacks kurz vor Schluss liegt auch in der Wellenform kurz vor Schluss."""
+    rate, seconds = 16000, 45.7
+    data = np.zeros(int(rate * seconds), dtype="<i2")
+    data[int(45.0 * rate) : int(45.01 * rate)] = 20000
+    f = tmp_path / "a.wav"
+    with wave.open(str(f), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(data.tobytes())
+    out = audio.compute_peaks_file(f, max_points=1000)
+    peaks = out["peaks"]
+    assert int(np.argmax(peaks)) / len(peaks) * seconds == pytest.approx(45.0, abs=0.06)

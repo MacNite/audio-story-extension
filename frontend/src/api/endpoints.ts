@@ -43,6 +43,11 @@ import type {
   SpeakerComparison,
   SpeakerOverview,
   SpeakerTimelineData,
+  SpeakerMode,
+  TimedWord,
+  EditorOverview,
+  AssignRequest,
+  AssignResult,
   StepInfo,
   SystemStatus,
   TemplateSettings,
@@ -223,7 +228,18 @@ export const speakerApi = {
     api.post<DiarizePreview>(`/api/projects/${enc(pid)}/diarize/preview`, sourceIds ? { source_ids: sourceIds } : {}),
   review: (pid: string) => api.get<{ items: ReviewItem[]; reliable: number }>(`/api/projects/${enc(pid)}/speakers/review`),
   timeline: (sourceId: string) => api.get<SpeakerTimelineData>(`/api/sources/${enc(sourceId)}/speaker-timeline`),
-  undo: (pid: string) => api.post<{ undone: string; job: Job | null }>(`/api/projects/${enc(pid)}/speakers/undo`, {}),
+  /** Volle Texte, Rollen und Textzustand für den Editor. */
+  timelineDetail: (sourceId: string) => api.get<SpeakerTimelineData>(`/api/sources/${enc(sourceId)}/speaker-timeline?detail=true`),
+  words: (sourceId: string, start: number, end: number) =>
+    api.get<{ source_id: string; words: Record<string, TimedWord[]> }>(
+      `/api/sources/${enc(sourceId)}/speaker-timeline/words?start=${start.toFixed(3)}&end=${end.toFixed(3)}`,
+    ),
+  editor: (pid: string) => api.get<EditorOverview>(`/api/projects/${enc(pid)}/speaker-editor`),
+  assign: (pid: string, body: AssignRequest) => api.post<AssignResult>(`/api/projects/${enc(pid)}/speaker-editor/assign`, body),
+  setMode: (pid: string, mode: SpeakerMode) =>
+    api.put<{ mode: SpeakerMode; mode_chosen: boolean }>(`/api/projects/${enc(pid)}/speaker-editor/mode`, { mode }),
+  undo: (pid: string, operationId?: string) =>
+    api.post<{ undone: string; job: Job | null }>(`/api/projects/${enc(pid)}/speakers/undo`, operationId ? { operation_id: operationId } : {}),
   /** Fehlende Stimmabdrücke berechnen, ohne Zuordnungen zu ändern. */
   refresh: (pid: string) => api.post<Job>(`/api/projects/${enc(pid)}/speakers/refresh`, {}),
   acceptReliable: (pid: string) =>
@@ -273,7 +289,8 @@ export const speakerApi = {
     api.post<Role>(`/api/roles/${enc(roleId)}/proposals/${enc(speakerId)}/${decision}`, {}),
   suggestRoles: (pid: string, planId?: string | null) =>
     api.post<Job>(`/api/projects/${enc(pid)}/roles/suggest${planQuery(planId)}`, {}),
-  confirm: (pid: string) => api.post<{ ok: boolean }>(`/api/projects/${enc(pid)}/speakers/confirm`, {}),
+  confirm: (pid: string, acknowledgeOpen = false) =>
+    api.post<{ ok: boolean }>(`/api/projects/${enc(pid)}/speakers/confirm`, { acknowledge_open: acknowledgeOpen }),
 }
 
 // ------------------------------------------------------------------ Schritt 4
@@ -349,7 +366,7 @@ export const scriptApi = {
     return api.post<Job>(`/api/projects/${enc(pid)}/bible/generate${qs ? `?${qs}` : ''}`, {})
   },
   list: (pid: string) => api.get<ScriptList>(`/api/projects/${enc(pid)}/script`),
-  create: (pid: string, body: { mode: 'template' | 'import' | 'transcript'; title?: string; settings?: TemplateSettings; text?: string }) =>
+  create: (pid: string, body: { mode: 'template' | 'import' | 'transcript'; title?: string; settings?: TemplateSettings; text?: string; unclear_to_narrator?: boolean }) =>
     api.post<ScriptVersionDetail>(`/api/projects/${enc(pid)}/script/versions`, body),
   get: (vid: string) => api.get<ScriptVersionDetail>(`/api/script-versions/${enc(vid)}`),
   patch: (vid: string, body: { title?: string; note?: string; settings?: TemplateSettings }) =>

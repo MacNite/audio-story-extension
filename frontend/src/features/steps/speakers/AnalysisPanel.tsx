@@ -93,6 +93,7 @@ export function RediarizeDialog({
   open,
   onOpenChange,
   onStart,
+  first = false,
 }: {
   projectId: string
   analysis: SpeakerOverview['analysis']
@@ -100,9 +101,12 @@ export function RediarizeDialog({
   open: boolean
   onOpenChange: (o: boolean) => void
   onStart: (o: DiarizeOptions) => Promise<unknown>
+  /** Bisher keine Folge analysiert: Vorschläge zur Handarbeit ergänzen */
+  first?: boolean
 }) {
   const form = useAnalysisForm(analysis)
   const [only, setOnly] = useState('')
+  const [reopen, setReopen] = useState(false)
   const preview = useQuery({
     queryKey: qk.diarizePreview(projectId, only),
     queryFn: () => speakerApi.diarizePreview(projectId, only ? [only] : undefined),
@@ -113,11 +117,11 @@ export function RediarizeDialog({
     <ConfirmDialog
       open={open}
       onOpenChange={onOpenChange}
-      title="Sprecher neu erkennen?"
-      confirmLabel="Neu erkennen"
+      title={first ? 'Sprecher automatisch erkennen?' : 'Sprecher neu erkennen?'}
+      confirmLabel={first ? 'Erkennen' : 'Neu erkennen'}
       confirmDisabled={!form.options}
       testId="rediarize-dialog"
-      onConfirm={() => onStart({ ...form.options, ...(only ? { source_ids: [only] } : {}) })}
+      onConfirm={() => onStart({ ...form.options, reopen_empty: reopen, ...(only ? { source_ids: [only] } : {}) })}
     >
       {preview.isPending ? <Spinner label="Auswirkungen werden ermittelt …" /> : null}
       {preview.error ? <ErrorBox error={preview.error} compact onRetry={() => void preview.refetch()} /> : null}
@@ -131,6 +135,14 @@ export function RediarizeDialog({
           <p>
             <strong>Wird neu berechnet:</strong> {plural(p.recomputed_segments, 'automatischer Abschnitt', 'automatische Abschnitte')}.
           </p>
+          {p.empty_segments ? (
+            <Checkbox
+              checked={reopen}
+              onCheckedChange={setReopen}
+              testId="reopen-empty"
+              label={`${plural(p.empty_segments, 'von Hand geleerten Abschnitt', 'von Hand geleerte Abschnitte')} wieder automatisch zuordnen (sonst bleiben sie leer)`}
+            />
+          ) : null}
           <p className="text-muted">Danach kannst du die Analyse mit „Rückgängig“ vollständig zurücknehmen.</p>
         </div>
       ) : null}

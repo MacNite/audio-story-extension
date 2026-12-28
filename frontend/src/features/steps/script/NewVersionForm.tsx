@@ -1,10 +1,11 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { FileText, FileUp, LayoutTemplate, ScrollText } from 'lucide-react'
 import { useRef, useState } from 'react'
+import { errorCode } from '../../../api/client'
 import { scriptApi } from '../../../api/endpoints'
 import type { Role, ScriptVersionDetail, TemplateSettings } from '../../../api/types'
 import { Button } from '../../../components/ui/Button'
-import { ErrorBox } from '../../../components/ui/ErrorBox'
+import { ErrorBox, Notice } from '../../../components/ui/ErrorBox'
 import { Checkbox, Field, Input, Segmented, Textarea } from '../../../components/ui/Field'
 import { formatNumber } from '../../../lib/format'
 
@@ -40,12 +41,13 @@ export function NewVersionForm({
   const [fileError, setFileError] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const create = useMutation({
-    mutationFn: () =>
+    mutationFn: (unclearToNarrator: boolean) =>
       scriptApi.create(projectId, {
         mode,
         title: title.trim() || 'Fortsetzung',
         settings: mode === 'template' ? s : {},
         text: mode === 'import' ? text : undefined,
+        ...(unclearToNarrator ? { unclear_to_narrator: true } : {}),
       }),
     onSuccess: (v) => {
       void qc.invalidateQueries({ queryKey: ['p', projectId] })
@@ -179,14 +181,29 @@ export function NewVersionForm({
         </p>
       ) : null}
 
-      {create.error ? <ErrorBox error={create.error} /> : null}
+      {errorCode(create.error) === 'unclear_roles' ? (
+        <Notice
+          tone="warning"
+          title="Rollen nicht eindeutig"
+          testId="unclear-roles"
+          action={
+            <Button size="sm" loading={create.isPending} onClick={() => create.mutate(true)}>
+              Diese Stellen dem Erzähler geben
+            </Button>
+          }
+        >
+          {create.error?.message} Du kannst sie in Schritt 3 unter „Zeitleiste & Editor“ zuordnen (Filter „Ohne Rolle“) und danach erneut importieren.
+        </Notice>
+      ) : create.error ? (
+        <ErrorBox error={create.error} />
+      ) : null}
       <div className="flex flex-wrap justify-end gap-2">
         {onCancel ? (
           <Button variant="ghost" onClick={onCancel}>
             Abbrechen
           </Button>
         ) : null}
-        <Button variant="primary" disabled={!valid} loading={create.isPending} onClick={() => create.mutate()}>
+        <Button variant="primary" disabled={!valid} loading={create.isPending} onClick={() => create.mutate(false)}>
           Fassung anlegen
         </Button>
       </div>

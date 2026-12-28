@@ -45,7 +45,7 @@ export function ReviewQueue({
   const [limit, setLimit] = useState(PAGE)
   const verify = useMutation({
     mutationFn: (id: string) => speakerApi.patch(id, { verified: true }),
-    onSuccess: refreshAll,
+    onSuccess: () => refreshAll(),
   })
   if (!items.length)
     return (

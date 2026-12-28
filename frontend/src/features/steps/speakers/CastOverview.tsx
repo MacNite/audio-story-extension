@@ -63,7 +63,7 @@ export function CastOverview({
   const voices = useQuery({ queryKey: qk.voices(projectId), queryFn: () => voiceApi.list(projectId) })
   const verify = useMutation({
     mutationFn: (s: Speaker) => speakerApi.patch(s.id, { verified: !s.verified }),
-    onSuccess: refreshAll,
+    onSuccess: () => refreshAll(),
   })
   const voiceName = (id: string | null) => voices.data?.voices.find((v) => v.id === id)?.name
   const rows = [...speakers].sort((a, b) => b.sources.length - a.sources.length || b.speech_seconds - a.speech_seconds)

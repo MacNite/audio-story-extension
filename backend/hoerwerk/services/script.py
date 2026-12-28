@@ -656,7 +656,8 @@ def import_transcripts(db: Session, v: ScriptVersion, *, unclear_to_narrator: bo
         raise UnclearRoles(
             f"Bei {n} Abschnitt{'' if n == 1 else 'en'} ist nicht eindeutig, welche Rolle spricht (Sprecher "
             "mit mehreren Rollen oder bewusst ohne Rolle).",
-            "Ordne die Rollen in Schritt 3 „Zeitleiste“ zu oder gib diese Passagen bewusst dem Erzähler.",
+            "Ordne die Rollen in Schritt 3 „Zeitleiste & Editor“ zu oder gib diese Passagen bewusst dem "
+            "Erzähler.",
         )
     n = 0
     for src in sources:

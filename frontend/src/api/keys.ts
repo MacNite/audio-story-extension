@@ -29,6 +29,12 @@ export const qk = {
   // Liegen unter „speakers“, damit jede Änderung an Sprechern auch diese Ansichten erneuert
   speakerReview: (pid: string) => ['p', pid, 'speakers', 'review'] as const,
   speakerTimeline: (pid: string, sourceId: string) => ['p', pid, 'speakers', 'timeline', sourceId] as const,
+  speakerEditor: (pid: string) => ['p', pid, 'speakers', 'editor'] as const,
+  editorTimeline: (pid: string, sourceId: string) => ['p', pid, 'speakers', 'editor-timeline', sourceId] as const,
+  editorWords: (pid: string, sourceId: string, revision: string, start: number, end: number) =>
+    ['p', pid, 'speakers', 'editor-words', sourceId, revision, start, end] as const,
+  /** Unveränderliche Audiodaten – außerhalb des Projektpräfixes, damit Änderungen sie nicht neu laden */
+  detailPeaks: (sourceId: string, start: number, end: number) => ['detail-peaks', sourceId, start, end] as const,
   speakerCompare: (pid: string, a: string, b: string) => ['p', pid, 'speakers', 'compare', a, b] as const,
   diarizePreview: (pid: string, ids: string) => ['p', pid, 'speakers', 'preview', ids] as const,
   speakerSegments: (pid: string, speakerId: string) => ['p', pid, 'speaker-segments', speakerId] as const,

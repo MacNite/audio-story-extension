@@ -37,6 +37,11 @@ Zeilennummern beziehen sich auf den Stand vor dem Umbau (`9711916`). Kürzel: *t
 Zusätzlich gefunden: Das Löschen einer Quelle entfernte Sprecher, die auch in anderen Folgen vorkommen. Behoben:
 Die Person bleibt und zieht in eine andere Folge um.
 
+> Sprecher und Rollen lassen sich auch ganz ohne Erkennung zuordnen:
+> [manuelle-sprecherzuordnung.md](manuelle-sprecherzuordnung.md). Von Hand Zugeordnetes, Rollen je Abschnitt und
+> bewusst geleerte Abschnitte bleiben bei jeder Erkennung erhalten; geleerte nur dann nicht, wenn sie im
+> Dialog vor der Erkennung ausdrücklich freigegeben werden (`reopen_empty`).
+
 ## 2. Plan und Stand
 
 | Stufe | Inhalt | Stand |
