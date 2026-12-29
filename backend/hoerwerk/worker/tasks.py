@@ -58,7 +58,17 @@ from ..models import (
     new_id,
     utcnow,
 )
-from ..services import acoustics, assignments, casting, editor_history, isolation, writing
+from ..services import (
+    acoustics,
+    assignments,
+    casting,
+    editor_history,
+    isolation,
+    role_policy,
+    source_context,
+    voice_basis,
+    writing,
+)
 from ..services import identities as idn
 from ..services import production as prod
 from ..services import roles as role_svc
@@ -674,7 +684,7 @@ def bible_input(db: Any, project_id: str) -> tuple[list[dict[str, Any]], str]:
     return bi.items, bi.fingerprint
 
 
-def _note_keys(run: TaskRun, project_id: str, text: str) -> list[str]:
+def _note_keys(run: TaskRun, project_id: str, text: str, scope: list[str]) -> list[str]:
     sel = run.sel
     keys = [
         ti_plan.chapter_cache_key(
@@ -684,15 +694,16 @@ def _note_keys(run: TaskRun, project_id: str, text: str) -> list[str]:
             target_fp=sel.get("target_fp"),
             model=sel["model"],
             context_tokens=int(sel.get("context_tokens") or 8192),
+            scope=scope,
         )
     ]
     fb = sel.get("fallback")
     if fb:
-        keys.append(_fallback_key(project_id, text, fb))
+        keys.append(_fallback_key(project_id, text, fb, scope))
     return keys
 
 
-def _fallback_key(project_id: str, text: str, fb: dict[str, Any]) -> str:
+def _fallback_key(project_id: str, text: str, fb: dict[str, Any], scope: list[str]) -> str:
     with session_scope() as db:
         from ..models import TextAIProfile
 
@@ -707,11 +718,16 @@ def _fallback_key(project_id: str, text: str, fb: dict[str, Any]) -> str:
         target_fp=target_fp,
         model=fb["model"],
         context_tokens=ctx_tokens,
+        scope=scope,
     )
 
 
-def _notes_unit(it: dict[str, Any], c: writing.TextClient) -> writing.ChapterNotes:
-    return writing.chapter_notes(c, it["title"], it["text"], it["ref"])
+def _notes_unit(
+    it: dict[str, Any], limits: writing.RoleLimits | None, c: writing.TextClient
+) -> writing.ChapterNotes:
+    return writing.chapter_notes(
+        c, it["title"], it["text"], it["ref"], context=it.get("context", ""), limits=limits
+    )
 
 
 def _scene_unit(args: dict[str, Any], c: writing.TextClient) -> writing.Scene:
@@ -733,6 +749,11 @@ def bible(ctx: JobContext) -> dict[str, Any]:
                 "Bestätige das Überschreiben ausdrücklich, um sie neu zu erzeugen.",
             )
         start_version = existing.version if existing else 0
+        policy = role_policy.ensure_current(db, project_id, "bible", ctx.params)
+        limits = policy.limit
+        # Kontext (fortlaufendes Kapitel, Rollenbegrenzung) je Einheit; gleicher Stand wie die Eingabe
+        scopes = [ti_plan.notes_scope(db, project_id, it) for it in bi.items]
+        sources_stamp = source_context.context_stamp(db, project_id)
     if not bi.items:
         raise UserFacingError(
             "Keine freigegebenen Transkripte von Textquellen.",
@@ -751,9 +772,10 @@ def bible(ctx: JobContext) -> dict[str, Any]:
             total=total,
             force=True,
         )
-        keys = _note_keys(run_notes, project_id, it["text"])
+        keys = _note_keys(run_notes, project_id, it["text"], scopes[i])
         with session_scope() as db:
-            cached = ti_plan.cached_note(db, it, keys, legacy_model)
+            role_policy.ensure_current(db, project_id, "bible", ctx.params)
+            cached = ti_plan.cached_note(db, it, keys, legacy_model, scopes[i])
             if cached is not None:
                 notes.append(
                     (
@@ -765,7 +787,7 @@ def bible(ctx: JobContext) -> dict[str, Any]:
                 )
                 reused += 1
                 continue
-        n = run_notes.call(functools.partial(_notes_unit, it))
+        n = run_notes.call(functools.partial(_notes_unit, it, limits))
         used = run_notes.summary()["used"] or {}
         key = keys[1] if run_notes.active == "fallback" and len(keys) > 1 else keys[0]
         with session_scope() as db:
@@ -799,15 +821,21 @@ def bible(ctx: JobContext) -> dict[str, Any]:
         total=total,
         force=True,
     )
-    b = run_merge.call(lambda c: writing.reduce_bible(c, notes))
+    with session_scope() as db:
+        role_policy.ensure_current(db, project_id, "bible", ctx.params)
+    labels = [it["label"] for it in bi.items]
+    b = run_merge.call(lambda c: writing.reduce_bible(c, notes, labels=labels, works=bi.works, limits=limits))
     summaries = [run_notes.summary(), run_merge.summary()]
     localities = {(x["used"] or x["selected"]).get("locality") for x in summaries}
     provenance = {
         "locality": "external" if "external" in localities else "local",
         "legacy": False,
         "tasks": {x["task"]: x["used"] or x["selected"] for x in summaries},
+        "sources": sources_stamp,
+        **({role_policy.STAMP: policy.stamp()} if policy.strict else {}),
     }
     with session_scope() as db:
+        role_policy.ensure_current(db, project_id, "bible", ctx.params)
         brow = db.scalar(select(SeriesBible).where(SeriesBible.project_id == project_id).with_for_update())
         if brow is not None and (brow.version or 0) != start_version:
             # Inzwischen bearbeitet: aktuellen Stand behalten, Ergebnis separat zur Prüfung anbieten
@@ -815,6 +843,7 @@ def bible(ctx: JobContext) -> dict[str, Any]:
                 "content": b.model_dump(),
                 "created_at": utcnow().isoformat(),
                 "provenance": provenance,
+                "input_fingerprint": bi.fingerprint,
             }
             events.project_event(project_id, "bible")
             return {"chapters": len(bi.items), "reused_notes": reused, "conflict": True, "textai": summaries}
@@ -832,13 +861,9 @@ def bible(ctx: JobContext) -> dict[str, Any]:
     return {"chapters": len(bi.items), "reused_notes": reused, "textai": summaries}
 
 
-def _role_names(db: Any, project_id: str) -> tuple[list[str], dict[str, str]]:
-    roles = db.scalars(select(Role).where(Role.project_id == project_id)).all()
-    names = [r.name for r in roles]
-    return names, {r.name: r.id for r in roles}
-
-
-def _late_write_guard(db: Any, vid: str, bible_version: int | None) -> ScriptVersion:
+def _late_write_guard(
+    db: Any, vid: str, bible_version: int | None, kind: str, params: dict[str, Any]
+) -> ScriptVersion:
     """Sperrt die Fassung für den späten Schreibvorgang und prüft, ob sich die Grundlage geändert hat.
 
     Zwischen Start und Antwort des Textmodells kann jemand freigeben oder die Serienbibel bearbeiten –
@@ -857,7 +882,19 @@ def _late_write_guard(db: Any, vid: str, bible_version: int | None) -> ScriptVer
                 "Die Serienbibel wurde während der Erzeugung geändert – das Ergebnis wurde verworfen.",
                 "Starte den Schritt erneut, damit die aktuelle Serienbibel berücksichtigt wird.",
             )
+    role_policy.ensure_current(db, v.project_id, kind, params)
     return v
+
+
+def _writing_roles(
+    db: Any, v: ScriptVersion, kind: str, params: dict[str, Any]
+) -> tuple[list[str], writing.RoleLimits | None]:
+    """Rollennamen für den Prompt; ohne Begrenzung alle Rollen (Erzähler wird wie bisher ergänzt)."""
+    policy = role_policy.ensure_current(db, v.project_id, kind, params)
+    if not policy.strict and kind == "outline":
+        script_svc.ensure_narrator(db, v.project_id)
+        policy = role_policy.resolve(db, v.project_id)
+    return policy.names, policy.limit
 
 
 @handler("outline")
@@ -870,14 +907,13 @@ def outline(ctx: JobContext) -> dict[str, Any]:
         bible_c, bver = ti_plan.writing_bible(
             db, v.project_id, external=run.sel.get("locality") == "external"
         )
-        script_svc.ensure_narrator(db, v.project_id)
-        names, _ = _role_names(db, v.project_id)
+        names, limits = _writing_roles(db, v, "outline", ctx.params)
         settings = dict(v.settings or {})
     ctx.progress(step=f"Handlungsplan erstellen ({_target_label(run)})", done=0, total=1, force=True)
-    o = run.call(lambda c: writing.make_outline(c, bible_c, settings, names))
+    o = run.call(lambda c: writing.make_outline(c, bible_c, settings, names, limits))
     ctx.check()
     with session_scope() as db:
-        v = _late_write_guard(db, vid, bver)
+        v = _late_write_guard(db, vid, bver, "outline", ctx.params)
         res = script_svc.apply_outline(db, v, o.model_dump(), bver)
         events.project_event(v.project_id, "script")
         if res["new_role_ids"]:
@@ -899,7 +935,7 @@ def scenes(ctx: JobContext) -> dict[str, Any]:
             db, v.project_id, external=run.sel.get("locality") == "external"
         )
         settings = dict(v.settings or {})
-        names, _ = _role_names(db, v.project_id)
+        names, limits = _writing_roles(db, v, "scenes", ctx.params)
     all_scenes = [(ci, ch, sc) for ci, ch in enumerate(outline_c["chapters"]) for sc in ch["scenes"]]
     written = 0
     for i, (ci, ch, sc) in enumerate(all_scenes):
@@ -913,6 +949,7 @@ def scenes(ctx: JobContext) -> dict[str, Any]:
         )
         with session_scope() as db:
             v = script_svc.get_version(db, vid)
+            role_policy.ensure_current(db, v.project_id, "scenes", ctx.params)
             exists = db.scalar(
                 select(ScriptBlock.id).where(ScriptBlock.version_id == vid, ScriptBlock.scene_id == sc["id"])
             )
@@ -928,11 +965,12 @@ def scenes(ctx: JobContext) -> dict[str, Any]:
             "running_summary": before,
             "role_names": names,
             "settings": settings,
+            "limits": limits,
         }
         scene = run.call(functools.partial(_scene_unit, unit))
         ctx.check()
         with session_scope() as db:
-            v = _late_write_guard(db, vid, bver)
+            v = _late_write_guard(db, vid, bver, "scenes", ctx.params)
             if db.scalar(
                 select(ScriptBlock.id).where(ScriptBlock.version_id == vid, ScriptBlock.scene_id == sc["id"])
             ):
@@ -962,7 +1000,7 @@ def rewrite_scene(ctx: JobContext) -> dict[str, Any]:
             {"id": scene_id, "summary": "Szene überarbeiten", "target_words": 250},
         )
         chapter = db.get(ScriptChapter, bl[0].chapter_id)
-        names, _ = _role_names(db, v.project_id)
+        names, limits = _writing_roles(db, v, "rewrite_scene", ctx.params)
         bible_c, bver = ti_plan.writing_bible(
             db, v.project_id, external=run.sel.get("locality") == "external"
         )
@@ -976,6 +1014,7 @@ def rewrite_scene(ctx: JobContext) -> dict[str, Any]:
             "running_summary": script_svc.summary_before(dict(v.outline or {}), scene_id),
             "role_names": names,
             "settings": dict(v.settings or {}),
+            "limits": limits,
         }
     ctx.progress(step=f"Szene neu schreiben ({_target_label(run)})", done=0, total=1, force=True)
     scene = run.call(
@@ -985,7 +1024,7 @@ def rewrite_scene(ctx: JobContext) -> dict[str, Any]:
     )
     ctx.check()
     with session_scope() as db:
-        v = _late_write_guard(db, vid, bver)
+        v = _late_write_guard(db, vid, bver, "rewrite_scene", ctx.params)
         bl = [b for b in script_svc.blocks(db, vid) if b.scene_id == scene_id]
         if not bl or script_svc.scene_signature(bl) != signature:
             raise Conflict(
@@ -1008,6 +1047,7 @@ def voice_design(ctx: JobContext) -> dict[str, Any]:
     count = int(ctx.params.get("count", 3))
     with session_scope() as db:
         voice = voice_svc.get_voice(db, voice_id)
+        voice_basis.ensure_generation_allowed(db, voice)  # Zuordnung kann sich seit dem Start geändert haben
         project_id = voice.project_id
         engine_id = ctx.params.get("engine", "qwen3-tts")
     engine = get_tts(engine_id)

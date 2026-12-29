@@ -46,7 +46,8 @@ export function matchLabel(p: Pick<CastingPerson, 'bible_match' | 'bible_name' |
 
 /** Kann für diese Person eine Stimme aus der Vorgabe entworfen werden? (wie `casting.design_targets`) */
 export function canDesign(p: CastingPerson): boolean {
-  if (!p.role_id) return false
+  // Rollen mit Hörproben bekommen eine Referenzstimme in der Rollenkarte
+  if (!p.role_id || p.reference_required) return false
   const v = p.voice
   if (!v) return true
   return v.kind === 'design' && !v.locked && !v.confirmed
@@ -71,10 +72,10 @@ export function sortPersons(persons: CastingPerson[]): CastingPerson[] {
 }
 
 /** Vorauswahl: alle offenen Personen ohne Rolle und alle Rollen, deren Stimme noch fehlt. */
-export function defaultSelection(persons: CastingPerson[]): Set<string> {
+export function defaultSelection(persons: CastingPerson[], existingOnly = false): Set<string> {
   return new Set(
     persons
-      .filter((p) => !p.ignored && (p.status === 'role_missing' || (p.status === 'voice_missing' && canDesign(p))))
+      .filter((p) => !p.ignored && ((p.status === 'role_missing' && !existingOnly) || (p.status === 'voice_missing' && canDesign(p))))
       .map((p) => p.key),
   )
 }
@@ -90,11 +91,13 @@ export interface SelectionPlan {
   designRoles: string[]
 }
 
-export function planSelection(persons: CastingPerson[], selected: Set<string>): SelectionPlan {
+/** `existingOnly`: Projekt lässt nur vorhandene Rollen zu – dann entstehen aus Bibel und Plan keine neuen. */
+export function planSelection(persons: CastingPerson[], selected: Set<string>, existingOnly = false): SelectionPlan {
   const out: SelectionPlan = { createFromBible: [], createManual: [], briefRoles: [], designRoles: [] }
   for (const p of persons) {
     if (!selected.has(p.key) || p.ignored) continue
     if (!p.role_id) {
+      if (existingOnly) continue
       if (p.bible_name) out.createFromBible.push(p.bible_name)
       else out.createManual.push(p.name)
       continue

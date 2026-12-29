@@ -72,7 +72,16 @@ test('Schritt 1: Projekt anlegen, Quellen hochladen, Rechte bestätigen', async 
     await box.click()
     await expect(box).toHaveAttribute('data-state', 'checked')
   }
+  // Art der Quellen: Kapitel eines Werks, übersteht das Neuladen, zurück auf getrennte Werke
+  const chaptersMode = page.getByRole('radio', { name: 'Kapitel desselben Hörbuchs' })
+  await chaptersMode.check()
+  await expect(page.getByTestId('source-mode-help')).toContainText('Erzählreihenfolge')
+  await expect.poll(async () => (await api.get<{ source_mode: string }>(`/api/projects/${projectId}`)).source_mode).toBe('same_book_chapters')
+  await page.reload()
+  await expect(chaptersMode).toBeChecked()
   await shot(page, '01-quellen')
+  await page.getByRole('radio', { name: 'Mehrere Hörbücher' }).check()
+  await expect.poll(async () => (await api.get<{ source_mode: string }>(`/api/projects/${projectId}`)).source_mode).toBe('separate_books')
   await expect(start).toBeEnabled()
   await start.click()
   await expect(page).toHaveURL(/\/schritt\/transkript$/)
@@ -192,35 +201,57 @@ test('Schritt 3: Sprecher zusammenführen, korrigieren und Rollen bestätigen', 
   await page.getByRole('button', { name: 'Alle Vorschläge übernehmen' }).click()
   await expect(page.locator('[data-testid="role-card"]:not([data-confirmed])')).toHaveCount(0)
   expect(await page.getByTestId('role-card').count()).toBeGreaterThanOrEqual(2)
+  // Sprecherzuordnung: eingeklappt, je Rolle unabhängig, auch nach dem Neuladen
+  const roleCard = (n: string) => page.locator(`[data-testid="role-card"][data-role-name="${n}"]`)
+  const picker = roleCard('Lena').getByTestId('speaker-picker-toggle')
+  const before = await picker.innerText()
+  await expect(page.locator('[data-testid="speaker-picker-toggle"][aria-expanded="true"]')).toHaveCount(0)
+  await picker.press('Enter')
+  await expect(page.locator('[data-testid="speaker-picker-toggle"][aria-expanded="true"]')).toHaveCount(1)
+  const extra = roleCard('Lena').getByRole('checkbox', { checked: false }).first()
+  const extraId = await extra.getAttribute('id')
+  await extra.click()
+  await expect(picker).toContainText('+1')
+  await expect(picker).toHaveAttribute('aria-expanded', 'true')
+  await roleCard('Lena').locator(`[id="${extraId}"]`).click()
+  await expect(page.getByTestId('save-status')).toContainText('Gespeichert')
+  await page.reload()
+  await expect(roleCard('Lena').getByTestId('speaker-picker-toggle')).toHaveText(before, { useInnerText: true })
+  await expect(page.locator('[data-testid="speaker-picker-toggle"][aria-expanded="true"]')).toHaveCount(0)
   await shot(page, '03-sprecher')
   await page.getByRole('button', { name: 'Sprecher bestätigen' }).click()
   await expect(page).toHaveURL(/\/schritt\/stimmen$/)
 })
 
-test('Schritt 4: Stimmen beschreiben, Standardstimme, Referenz mit Berechtigung', async () => {
+test('Schritt 4: Referenzstimmen aus den Hörproben, Ablehnung und Widerruf der Berechtigung', async () => {
   await api.idle(projectId)
   const card = (name: string) => page.locator(`[data-testid="role-voice-card"][data-role-name="${name}"]`)
   await expect(page.getByTestId('role-voice-card')).toHaveCount(3)
   await expect(page.getByRole('button', { name: 'Stimmen übernehmen' })).toBeDisabled()
 
-  // Lena: neue Stimme beschreiben, Variante wählen, Version bestätigen
-  const lena = card('Lena')
-  await lena.getByTestId('choose-design').click()
-  await lena.getByTestId('design-instruct').fill('Junge Frau, Anfang zwanzig, warm, neugierig, ruhiges Tempo')
-  await lena.getByLabel('Anzahl Varianten').selectOption('2')
-  await lena.getByRole('button', { name: 'Stimmen entwerfen' }).click()
-  await expect(lena.getByTestId('design-candidate')).toHaveCount(2, { timeout: 60_000 })
-  await lena.getByTestId('design-candidate').nth(1).getByRole('button', { name: 'Auswählen' }).click()
-  await lena.getByRole('button', { name: 'Version 1 bestätigen' }).click()
-  await expect(lena.getByText('Version 1 bestätigt')).toBeVisible()
-
-  // Kapitän: Standardstimme (Piper)
-  const kapitaen = card('Kapitän')
-  await kapitaen.getByTestId('choose-standard').click()
-  await expect(kapitaen.getByTestId('standard-voice-select')).not.toHaveValue('')
-  await kapitaen.getByRole('button', { name: 'Übernehmen', exact: true }).click()
-  await kapitaen.getByRole('button', { name: 'Version 1 bestätigen' }).click()
-  await expect(kapitaen.getByText('Version 1 bestätigt')).toBeVisible()
+  // Alle drei Rollen haben Hörproben aus Schritt 3: Die Stimme entsteht verbindlich daraus
+  const consent = page.getByTestId('consent-dialog')
+  for (const name of ['Lena', 'Kapitän']) {
+    const c = card(name)
+    const proposal = c.getByTestId('basis-card')
+    await expect(proposal).toHaveAttribute('data-state', 'Vorgeschlagen')
+    await expect(c.getByTestId('choose-design')).toHaveCount(0)
+    await expect(c.getByTestId('choose-standard')).toHaveCount(0)
+    await c.getByTestId('choose-reference').click()
+    await c.getByRole('button', { name: 'Berechtigung prüfen …' }).click()
+    await consent.getByTestId('consent-checkbox').click()
+    await consent.getByRole('button', { name: 'Berechtigung bestätigen' }).click()
+    await expect(c.getByTestId('consent-active')).toBeVisible()
+    await c.getByTestId('reference-clip').filter({ hasText: 'Vorgeschlagen' }).getByRole('button', { name: 'Als Referenz verwenden' }).click()
+    await expect(c.getByTestId('basis-card')).toHaveAttribute('data-state', 'Gewählt – noch zu bestätigen (Version 1)')
+    await c.getByRole('button', { name: 'Version 1 bestätigen' }).click()
+    await expect(c.getByTestId('basis-card')).toHaveAttribute('data-state', 'Aktuell bestätigt (Version 1)')
+  }
+  // Nach dem Neuladen ist die aktive Hörprobe weiterhin eindeutig
+  const used = await card('Lena').getByTestId('basis-card').innerText()
+  await page.reload()
+  await expect(card('Lena').getByTestId('basis-card')).toHaveText(used, { useInnerText: true })
+  await expect(card('Lena').getByTestId('reference-clip').filter({ hasText: 'Aktiv (Version 1)' })).toHaveCount(1)
 
   // Erzähler: Referenzstimme – zuerst Berechtigung ablehnen
   const erz = card('Erzähler')
@@ -228,7 +259,6 @@ test('Schritt 4: Stimmen beschreiben, Standardstimme, Referenz mit Berechtigung'
   const useClip = erz.getByTestId('reference-clip').first().getByRole('button', { name: 'Als Referenz verwenden' })
   await expect(useClip).toBeDisabled()
   await erz.getByRole('button', { name: 'Berechtigung prüfen …' }).click()
-  const consent = page.getByTestId('consent-dialog')
   await expect(consent.getByTestId('consent-statement')).not.toBeEmpty()
   await expect(consent.getByRole('button', { name: 'Berechtigung bestätigen' })).toBeDisabled()
   await consent.getByRole('button', { name: 'Ablehnen' }).click()
@@ -273,12 +303,27 @@ test('Schritt 4: Stimmen beschreiben, Standardstimme, Referenz mit Berechtigung'
 
 test('Schritt 5: Serienbibel, Handlungsplan, Szenen, Regie und Freigabe', async () => {
   await api.idle(projectId)
+  const rolesOf = async () => (await api.get<{ roles: { id: string }[] }>(`/api/projects/${projectId}/speakers`)).roles.map((r) => r.id).sort()
+  const rolesBefore = await rolesOf()
+
+  // Nur vorhandene Rollen: gilt für Bibel und Skript, übersteht das Neuladen
+  const limit = page.getByRole('switch', { name: 'Nur vorhandene Rollen verwenden' })
+  await expect(limit).not.toBeChecked()
+  await limit.click()
+  await expect(limit).toBeChecked()
+  await expect.poll(async () => (await api.get<{ existing_roles_only: boolean }>(`/api/projects/${projectId}`)).existing_roles_only).toBe(true)
+  await page.reload()
+  await expect(limit).toBeChecked()
+  await expect(page.getByTestId('role-limit-roles')).toContainText('3 bestätigte Rollen')
 
   // Serienbibel aus den freigegebenen Transkripten
   await page.getByRole('tab', { name: /Serienbibel/ }).click()
   const bible = page.getByTestId('bible-view')
   await bible.getByRole('button', { name: 'Serienbibel erzeugen' }).click()
   await expect(bible.getByRole('button', { name: 'Bearbeiten' })).toBeVisible({ timeout: 60_000 })
+
+  await expect(bible.getByTestId('role-limit-note')).toContainText('Lena')
+  await expect(bible.getByTestId('bible-stale')).toHaveCount(0)
 
   // Neue Fassung aus Vorlage → Handlungsplan → Szenen
   await page.getByRole('tab', { name: /Fassung/ }).click()
@@ -293,6 +338,10 @@ test('Schritt 5: Serienbibel, Handlungsplan, Szenen, Regie und Freigabe', async 
   await page.getByTestId('generate-scenes').click()
   await expect(page.getByTestId('script-block').first()).toBeVisible({ timeout: 60_000 })
   await api.idle(projectId)
+
+  // Keine neue Rolle durch Bibel, Plan oder Szenen
+  expect(await rolesOf()).toEqual(rolesBefore)
+  await shot(page, '05a-rollenvorgabe')
 
   // Freigabesperre: Regie in eckigen Klammern im gesprochenen Text
   const text = page.getByTestId('script-block').first().getByTestId('block-text')

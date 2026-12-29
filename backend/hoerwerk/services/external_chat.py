@@ -32,8 +32,8 @@ from ..textai.errors import ProviderError
 from ..textai.inputs import build_guard
 from ..textai.plan import writing_bible
 from ..textai.privacy import CATEGORY_LABEL as GUARD_LABEL
+from . import role_policy, writing
 from . import script as ss
-from . import writing
 
 Task = Literal["outline", "chapter", "scene", "bible"]
 TASK_LABEL: dict[str, str] = {
@@ -148,9 +148,26 @@ RULES = (
 )
 
 
-def _md(task: str, system: str, task_text: str, material: str) -> str:
+def _example(task: str, limits: writing.RoleLimits | None) -> Any:
+    """Formbeispiel; mit Rollenbegrenzung ohne neue Figuren und mit einer tatsächlich erlaubten Rolle."""
+    if limits is None:
+        return EXAMPLES[task]
+    name = json.dumps(limits.names[0], ensure_ascii=False)
+    text = json.dumps(EXAMPLES[task], ensure_ascii=False).replace('"Erzähler"', name)
+    out = json.loads(text)
+    if task == "outline":
+        out["new_characters"] = []
+    if task == "bible":
+        out["characters"] = [{"name": limits.names[0], "description": "…"}]
+        out["relationships"] = []
+    return out
+
+
+def _md(
+    task: str, system: str, task_text: str, material: str, limits: writing.RoleLimits | None = None
+) -> str:
     schema = json.dumps(SCHEMAS[task].model_json_schema(), ensure_ascii=False, indent=1)
-    example = json.dumps(EXAMPLES[task], ensure_ascii=False, indent=1)
+    example = json.dumps(_example(task, limits), ensure_ascii=False, indent=1)
     return (
         f"# Hörwerk Studio – Auftrag für einen externen Chat: {TASK_LABEL[task]}\n\n"
         "> So gehst du vor: Kopiere diese **gesamte Datei** in ein Chatfenster eines Sprachmodells "
@@ -255,8 +272,10 @@ def export_package(
             "neuen Fakten – nutze nur das vorhandene Material. Behalte Quellenbezüge (source_ref) "
             "unverändert bei." + extra
         )
+        limits = role_policy.resolve(db, project_id).limit
+        system += writing._bible_rule(limits)
         material = "Serienbibel:\n" + writing.data_block(json.dumps(bible, ensure_ascii=False, indent=1))
-        md = _md(task, system, task_text, material)
+        md = _md(task, system, task_text, material, limits)
         pkg = Package(task, "hoerwerk-serienbibel.md", md, list(TASK_CATEGORIES[task]))
         _check_payload(db, project_id, md)
         return pkg
@@ -264,20 +283,19 @@ def export_package(
     if version is None:
         raise UserFacingError("Fassung fehlt.")
     ss.ensure_editable(version)
-    ss.ensure_narrator(db, project_id)
-    role_names = sorted(ss.role_ids_by_name(db, project_id))
     settings = dict(version.settings or {})
+    role_names, limits = _roles_for(db, version, task, scene_id)
     outline = dict(version.outline or {})
     n = version.number
 
     if task == "outline":
-        system, user, _ = writing.outline_prompt(bible, settings, role_names)
+        system, user, _ = writing.outline_prompt(bible, settings, role_names, limits=limits)
         task_text = (
             "Erstelle den Handlungsplan als JSON nach dem Schema unten. Vergib je Szene eine kurze, "
             "eindeutige id (z. B. k1s1, k1s2, k2s1) und eine realistische Zielwortzahl (target_words). "
             "Rollen exakt so schreiben wie unter „Verfügbare Rollen“." + extra
         )
-        md = _md(task, system, task_text, user)
+        md = _md(task, system, task_text, user, limits)
         pkg = Package(task, f"hoerwerk-v{n}-handlungsplan.md", md, list(TASK_CATEGORIES[task]))
 
     elif task == "chapter":
@@ -290,6 +308,7 @@ def export_package(
                 "Wähle „Auch vorhandene Szenen neu schreiben“ oder ein anderes Kapitel.",
             )
         before = ss.summary_before(outline, todo[0]["id"], limit=6000)
+        bible = writing.limited_bible(bible, limits)
         scene_lines = [
             f"- id {sc['id']}: {sc.get('summary', '')} "
             f"(Rollen: {', '.join(sc.get('roles') or []) or 'frei'}; "
@@ -310,7 +329,7 @@ def export_package(
             f"Verfügbare Rollen: {', '.join(role_names)}\n\n"
             f"Serienbibel:\n{writing.data_block(json.dumps(bible, ensure_ascii=False, indent=1))}"
         )
-        md = _md(task, writing.scene_system(settings), task_text, material)
+        md = _md(task, writing.scene_system(settings, limits), task_text, material, limits)
         pkg = Package(
             task,
             f"hoerwerk-v{n}-kapitel-{ci + 1}.md",
@@ -338,15 +357,31 @@ def export_package(
             fixed_blocks=fixed,
             removed_texts=removed,
             instruction=instruction,
+            limits=limits,
         )
         task_text = "Schreibe die Szene als JSON nach dem Schema unten (Blöcke und scene_summary)."
-        md = _md(task, system, task_text, user)
+        md = _md(task, system, task_text, user, limits)
         pkg = Package(
             task, f"hoerwerk-v{n}-szene-{_safe(scene_id)}.md", md, list(TASK_CATEGORIES[task]), [scene_id]
         )
 
     _check_payload(db, project_id, md)
     return pkg
+
+
+JOB_KIND = {"outline": "outline", "chapter": "scenes", "scene": "rewrite_scene"}
+
+
+def _roles_for(
+    db: Session, version: ScriptVersion, task: str, scene_id: str | None
+) -> tuple[list[str], writing.RoleLimits | None]:
+    """Gleiche Rollenregel wie für Aufträge; ohne Begrenzung wird der Erzähler wie bisher ergänzt."""
+    params = {"version_id": version.id, "scene_id": scene_id or ""}
+    policy = role_policy.for_job(db, version.project_id, JOB_KIND[task], params)
+    if policy.strict:
+        return policy.names, policy.limit
+    ss.ensure_narrator(db, version.project_id)
+    return sorted(ss.role_ids_by_name(db, version.project_id)), None
 
 
 def _safe(s: str) -> str:
@@ -455,22 +490,28 @@ def _apply(
         b = db.scalar(select(SeriesBible).where(SeriesBible.project_id == project_id).with_for_update())
         if b is None or not b.content:
             raise UserFacingError("Es gibt noch keine Serienbibel.", "Erstelle zuerst die Serienbibel.")
+        policy = role_policy.resolve(db, project_id)
+        if policy.limit is not None:
+            problems = writing.character_problems(parsed, policy.limit)
+            if problems:
+                raise ReplyProblems(problems)
+            writing.canonical_characters(parsed, policy.limit)
         b.content = parsed.model_dump()
         b.version = (b.version or 0) + 1
         b.edited = True
         b.provenance = {**(b.provenance or {}), "manual": True, **PROVENANCE, "external_chat_at": _now()}
+        b.provenance = role_policy.with_stamp(b.provenance, policy.stamp())
         b.updated_at = utcnow()
         return {"task": task, "bible_version": b.version}
 
     if version is None:
         raise UserFacingError("Fassung fehlt.")
     ss.ensure_editable(version)
-    ss.ensure_narrator(db, project_id)
-    role_names = sorted(ss.role_ids_by_name(db, project_id))
+    role_names, limits = _roles_for(db, version, task, scene_id)
 
     if task == "outline":
         assert isinstance(parsed, writing.Outline)
-        problems = writing.outline_problems(parsed, dict(version.settings or {}), role_names)
+        problems = writing.outline_problems(parsed, dict(version.settings or {}), role_names, limits)
         if problems:
             raise ReplyProblems(problems)
         writing.finalize_outline(parsed, role_names)
@@ -485,7 +526,7 @@ def _apply(
         if not scene_id:
             raise UserFacingError("Szene fehlt.")
         ci, _ = _find_scene(version, scene_id)
-        problems = writing.block_problems(parsed.blocks, role_names)
+        problems = writing.block_problems(parsed.blocks, role_names, limits=limits)
         if problems:
             raise ReplyProblems(problems)
         writing.canonical_roles(parsed.blocks, role_names)
@@ -509,7 +550,7 @@ def _apply(
         if sc.id in seen:
             problems.append(f"Szene {sc.id!r} doppelt")
         seen.add(sc.id)
-        problems += writing.block_problems(sc.blocks, role_names, prefix=f"Szene {sc.id}, ")
+        problems += writing.block_problems(sc.blocks, role_names, prefix=f"Szene {sc.id}, ", limits=limits)
     if problems:
         raise ReplyProblems(problems)
     written, skipped, n_blocks = [], [], 0

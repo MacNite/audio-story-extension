@@ -1,4 +1,4 @@
-import type { ScriptVersionDetail } from '../../../api/types'
+import type { RolePolicySummary, ScriptVersionDetail } from '../../../api/types'
 import { plural } from '../../../lib/format'
 import type { SaveSnapshot } from '../../../lib/saveCoordinator'
 
@@ -26,6 +26,8 @@ export function approvalBlockers(v: ScriptVersionDetail, roleNames: Map<string, 
     (b) => !b.has_bracket_direction && !b.text.trim() && !(b.sfx?.length || b.music || b.pause_ms),
   ).length
   if (empty) out.push(`${plural(empty, 'Block', 'Blöcke')} ohne Inhalt.`)
+  // „Nur vorhandene Rollen“: Konflikte kennt nur der Server
+  for (const p of v.approval_problems ?? []) if (p.reason === 'role_conflict' && !out.includes(p.message)) out.push(p.message)
   return out
 }
 
@@ -41,7 +43,7 @@ export function missingCasting(v: ScriptVersionDetail, roleNames: Map<string, st
 }
 
 /** Speicherschlüssel, die zur Skriptfassung gehören (Blöcke, Reihenfolge, Kapitel, Handlungsplan, Titel). */
-const SCRIPT_SAVE_PREFIXES = ['block:', 'move:', 'chapter:', 'outline:', 'version-title:', 'cues:script:'] as const
+const SCRIPT_SAVE_PREFIXES = ['block:', 'move:', 'chapter:', 'outline:', 'version-title:', 'version-roles:', 'cues:script:'] as const
 
 export function isScriptSaveKey(key: string): boolean {
   return SCRIPT_SAVE_PREFIXES.some((p) => key.startsWith(p))
@@ -73,4 +75,21 @@ export function saveApprovalBlocker(s: Pick<SaveSnapshot, 'errors' | 'running' |
     }
   }
   return null
+}
+
+/**
+ * Rollenauswahl einer Fassung gegen die zulässigen Rollen. Keine Auswahl heißt „alle“; Namen, die es nicht (mehr)
+ * als zulässige Rolle gibt, werden gemeldet statt still weggelassen.
+ */
+export function versionRoles(
+  policy: Pick<RolePolicySummary, 'allowed'>,
+  wanted: string[] | undefined,
+): { selected: string[]; dropped: string[]; all: boolean } {
+  const names = policy.allowed.map((r) => r.name)
+  if (!wanted?.length) return { selected: names, dropped: [], all: true }
+  const norm = (s: string) => s.trim().toLocaleLowerCase('de')
+  const want = new Set(wanted.map(norm))
+  const have = new Set(names.map(norm))
+  const selected = names.filter((n) => want.has(norm(n)))
+  return { selected, dropped: wanted.filter((n) => !have.has(norm(n))), all: selected.length === names.length }
 }

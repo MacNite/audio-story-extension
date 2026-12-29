@@ -58,6 +58,10 @@ lassen sich wieder einblenden. Ausblenden geht nur für Personen ohne Rolle.
 * **Serienbibel:** neue Figuren erscheinen sofort im Abgleich und lassen sich mit Beschreibung und
   Stimmvorgabe als Rolle übernehmen (Herkunft „aus Serienbibel“, verknüpft mit der Figur).
 
+Mit **„Nur vorhandene Rollen verwenden“** (Schritt 5) entfällt diese Rückkopplung: Weder Plan noch Bibel legen
+Rollen an, „Als Rolle übernehmen“ ist gesperrt
+([quellen-stimmen-rollen.md](quellen-stimmen-rollen.md#schritt-5-nur-vorhandene-rollen-verwenden)).
+
 ## Stimmvorgaben
 
 **Aus Beschreibungen (Regeln, sofort, lokal):** Aus der Beschreibung (Bibel-Figur vor Rollenbeschreibung)
@@ -89,6 +93,9 @@ außer „Bearbeitete Vorgaben ersetzen“ ist gewählt.
 Fehlt einer Rolle noch die Vorgabe oder der Probesatz, wird beides zuerst regelbasiert ergänzt. Rollen
 ohne Stimme bekommen eine neue beschriebene Stimme „<Rolle> (Design)“. Läuft für eine Stimme bereits ein
 Entwurf, wird er weiterverwendet.
+
+Rollen mit Hörproben aus Schritt 3 werden ebenfalls übersprungen: Ihre Stimme entsteht verbindlich aus der Hörprobe
+([Stimmgrundlage](quellen-stimmen-rollen.md#schritt-4-stimmen-entstehen-aus-der-hörprobe)).
 
 Übersprungen (mit Grund) werden Rollen mit gesperrter oder bereits bestätigter Stimme und Rollen mit
 Standard- oder Referenzstimme. Die schweren Aufträge laufen wie immer nacheinander. Ist die

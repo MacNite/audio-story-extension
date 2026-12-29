@@ -9,6 +9,7 @@ import { Dialog } from '../../../components/ui/Dialog'
 import { ErrorBox, Notice } from '../../../components/ui/ErrorBox'
 import { Checkbox, Field, Select, Textarea } from '../../../components/ui/Field'
 import { useToast } from '../../../components/ui/Toast'
+import { RoleLimitNote } from './RoleLimit'
 import { copyText, downloadText, EXTERNAL_TASK_LABEL, importSummary, missingScenes } from './externalChatLogic'
 
 type Failed = Extract<ExternalImportResult, { ok: false }>
@@ -114,6 +115,7 @@ export function ExternalChatDialog({
       description="Für Chat-Modelle ohne API-Zugang: Paket erstellen, in einen Chat deiner Wahl kopieren, die JSON-Antwort hier einfügen. Hörwerk selbst sendet dabei nichts."
     >
       <div className="space-y-6">
+        <RoleLimitNote projectId={projectId} version={version} />
         <section className="space-y-3" aria-labelledby={`${uid}-s1`}>
           <h3 id={`${uid}-s1`} className="font-display text-lg font-semibold">
             1. Paket erstellen

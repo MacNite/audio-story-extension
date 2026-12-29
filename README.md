@@ -24,6 +24,7 @@ Produktion. Übertragen werden dabei nur Geräuschsuchbegriffe. Siehe [docs/soun
 1. **Quellen** – Hörbücher hochladen (fortsetzbar, auch sehr große Dateien), Analyse mit
    FFmpeg, Kapitel, Wellenform, Duplikaterkennung, Speicherplatzanzeige, Rechtebestätigung
    (M4B, M4A, MP3, WAV, FLAC, OGG; kopiergeschützte Dateien werden erkannt und abgelehnt).
+   Auswahl, ob die Dateien eigene Hörbücher oder Kapitel desselben Hörbuchs sind.
    Im zweiten Reiter optional fertige **Audioressourcen** (Intro, Titelmusik, Trenner, Outro), die unverändert
    ins Hörbuch eingefügt werden – ohne Auswertung und unabhängig vom Soundstudio
    ([docs/audioressourcen.md](docs/audioressourcen.md)).
@@ -35,7 +36,8 @@ Produktion. Übertragen werden dabei nur Geräuschsuchbegriffe. Siehe [docs/soun
    mit den wirksamsten Entscheidungen zuerst, A/B-Vergleich, Aufteilen, Zeitleiste, Personen über alle Folgen,
    Rückgängig; Rollennamen mit geprüften Belegstellen (Text-KI), ausgewählte Hörproben
    ([Details und Messwerte](docs/speaker-recognition-v2.md)).
-4. **Stimmstudio** – Stimmen aus Hörproben (nur mit Einwilligung, Widerruf jederzeit), neue Stimmen aus
+4. **Stimmstudio** – Stimmen aus Hörproben (nur mit Einwilligung, Widerruf jederzeit; verbindlich für Rollen mit
+   Hörprobe, [docs/quellen-stimmen-rollen.md](docs/quellen-stimmen-rollen.md)), sonst neue Stimmen aus
    einer Beschreibung (Qwen3-TTS VoiceDesign) oder leichte Standardstimmen (Piper); Testsätze, Versionen,
    Vergleich. Die verwendete Engine ist immer sichtbar; es wird nie still ersetzt. Der
    **Besetzungsabgleich** findet Figuren aus Serienbibel und Handlungsplan ohne Rolle oder Stimme, erzeugt
@@ -44,7 +46,8 @@ Produktion. Übertragen werden dabei nur Geräuschsuchbegriffe. Siehe [docs/soun
 5. **Skript** – Serienbibel, Handlungsplan und Szenen mit der Text-KI (lokal mit Ollama oder je Aufgabe
    über einen externen Anbieter; JSON-Schemata, Validierung) oder per manuellem Skriptimport,
    blockweiser Editor mit Rollen, Regie, Pausen, Musik und Geräuschen, Versionen, Vergleich,
-   Laufzeitschätzung und **Freigabe** als Voraussetzung für die Produktion.
+   Laufzeitschätzung und **Freigabe** als Voraussetzung für die Produktion. Auf Wunsch „Nur vorhandene Rollen
+   verwenden“: Die Text-KI erfindet dann keine zusätzlichen Figuren.
 6. **Soundstudio** (optional, für Hörspiele) – „Hörspiel automatisch vertonen“: KI-Planung von Geräuschen,
    Atmosphäre und Musik an Skriptblöcken, Suche (lokal → Freesound → Openverse), Lizenzprüfung,
    Geräuschregie, Mehrspur-Zeitleiste mit Szenenvorschau und Freigabe; Credits nur für verwendete Dateien.

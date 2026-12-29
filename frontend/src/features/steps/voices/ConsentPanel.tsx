@@ -24,6 +24,7 @@ export function ConsentDialog({
   speakers,
   sources,
   projectTitle,
+  defaultSpeakerId,
   onRefuse,
 }: {
   projectId: string
@@ -34,11 +35,12 @@ export function ConsentDialog({
   speakers: Speaker[]
   sources: Source[]
   projectTitle: string
+  defaultSpeakerId?: string | null
   onRefuse: () => void
 }) {
   const qc = useQueryClient()
   const [scope, setScope] = useState(`Privates Hörspielprojekt „${projectTitle}“, nicht öffentlich`)
-  const [speakerId, setSpeakerId] = useState(speakers[0]?.id ?? '')
+  const [speakerId, setSpeakerId] = useState((speakers.some((s) => s.id === defaultSpeakerId) ? defaultSpeakerId : speakers[0]?.id) ?? '')
   const [agree, setAgree] = useState(false)
   const give = useMutation({
     mutationFn: () =>
@@ -122,6 +124,8 @@ export function ConsentPanel({
   speakers,
   sources,
   projectTitle,
+  defaultSpeakerId,
+  referenceOnly = false,
 }: {
   projectId: string
   voice: Voice
@@ -129,6 +133,10 @@ export function ConsentPanel({
   speakers: Speaker[]
   sources: Source[]
   projectTitle: string
+  /** Person der vorgeschlagenen Hörprobe */
+  defaultSpeakerId?: string | null
+  /** Rolle mit Hörproben: Design- und Standardstimmen sind keine Alternative */
+  referenceOnly?: boolean
 }) {
   const qc = useQueryClient()
   const toast = useToast()
@@ -205,8 +213,10 @@ export function ConsentPanel({
       ) : refused ? (
         <Notice tone="danger" icon={<Ban className="size-4" aria-hidden />} title="Berechtigung abgelehnt – Synthese gesperrt">
           <div data-testid="consent-refused">
-            Ohne ausdrückliche Berechtigung wird diese Referenzstimme nicht nachgebildet. Wähle für die Rolle eine beschriebene oder eine
-            Standardstimme – oder bestätige die Berechtigung später.
+            Ohne ausdrückliche Berechtigung wird diese Referenzstimme nicht nachgebildet.{' '}
+            {referenceOnly
+              ? 'Die Rolle bleibt so lange ohne Stimme. Bestätige die Berechtigung später oder ordne der Rolle in Schritt 3 einen anderen Sprecher zu.'
+              : 'Wähle für die Rolle eine beschriebene oder eine Standardstimme – oder bestätige die Berechtigung später.'}
             <div className="mt-2">
               <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>
                 Doch bestätigen …
@@ -248,6 +258,7 @@ export function ConsentPanel({
         speakers={speakers}
         sources={sources}
         projectTitle={projectTitle}
+        defaultSpeakerId={defaultSpeakerId}
         onRefuse={() => setRefused(true)}
       />
       <ConfirmDialog

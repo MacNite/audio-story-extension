@@ -27,6 +27,7 @@ from ..models import (
 )
 from ..serializers import iso, job_to_dict
 from ..services import production as prod
+from ..services import role_policy
 from ..services import script as ss
 from ..services import voices as voice_svc
 from ..services.steps import production_stale
@@ -68,6 +69,15 @@ def plan(project_id: str, _: AuthDep, db: DB, version_id: str | None = None) -> 
                 "kind": "approval",
                 "message": f"Version {v.number} ist nicht freigegeben.",
                 "hint": "Vollständige Produktion nur mit freigegebener Version möglich.",
+            }
+        )
+    if v is not None and (wrong := _role_conflicts(db, v)):
+        problems.append(
+            {
+                "kind": "roles",
+                "message": "Nicht erlaubte Rollen im Skript: " + ", ".join(wrong),
+                "hint": "„Nur vorhandene Rollen verwenden“ ist eingeschaltet. Bestätige die Rollen in "
+                "Schritt 3 oder überarbeite das Skript in Schritt 5.",
             }
         )
     est: dict[str, Any] | None = None
@@ -158,6 +168,11 @@ def plan(project_id: str, _: AuthDep, db: DB, version_id: str | None = None) -> 
         and v.status == "approved"
         and not [p for p in problems if p["kind"] != "benchmark"],
     }
+
+
+def _role_conflicts(db: Any, v: ScriptVersion) -> list[str]:
+    """Namen nicht erlaubter Rollen mit Sprechtext (leer ohne „Nur vorhandene Rollen verwenden“)."""
+    return sorted({p["role_name"] for p in ss.role_conflicts(db, v, ss.blocks(db, v.id))})
 
 
 def get_settings_min_free() -> int:
@@ -310,6 +325,12 @@ def start_production(project_id: str, body: StartIn, _: AuthDep, db: DB) -> dict
         )
     if not body.confirm:
         raise UserFacingError("Bitte Schätzung und Speicherbedarf bestätigen.")
+    if wrong := _role_conflicts(db, v):
+        raise role_policy.RoleLimit(
+            "Das Skript verwendet nicht erlaubte Rollen: " + ", ".join(wrong),
+            "Bestätige sie in Schritt 3, überarbeite das Skript in Schritt 5 oder schalte „Nur vorhandene "
+            "Rollen verwenden“ aus.",
+        )
     plans = prod.build_plan(db, v)
     for vid in {u.voice_version_id for u in prod.all_units(plans)}:
         vv = db.get(VoiceVersion, vid)

@@ -231,6 +231,12 @@ Datenumfang je Projekt:
 | Nur geprüfte Zusammenfassungen und Schreibvorgaben | Stimmen beschreiben, Handlung planen, Szenen schreiben, Szene überarbeiten, Vertonung planen |
 | Auch genehmigte Transkriptausschnitte | zusätzlich Rollen vorschlagen, Kapitel analysieren, Serienbibel zusammenführen |
 
+## Quellenart und Rollenvorgabe
+
+Die Quellenart (Schritt 1) und „Nur vorhandene Rollen verwenden“ (Schritt 5) gelten für lokale Modelle, externe
+Anbieter und den externen Chat gleich. Beide gehören zum geprüften Plan: Ändern sie sich, ist für externe Ziele eine
+neue Freigabe nötig ([quellen-stimmen-rollen.md](quellen-stimmen-rollen.md)).
+
 ## Freigabe und Widerruf
 
 * Die Übertragungsvorschau zeigt Ziel, Modell, Datenarten, Quellen (neutral als Q1, Q2 …), Umfang,

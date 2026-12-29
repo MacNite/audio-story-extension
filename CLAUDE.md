@@ -30,6 +30,8 @@ nur CPU. Benutzeroberfläche, Fehlermeldungen und Dokumentation sind **Deutsch**
 * Sprecher: nie automatisch zusammenführen, nie eine Höchstzahl erzwingen. Änderungen an Zuordnungen nur über
   `services/identities.py` (hält Entscheidungen, Stimmproben und Rückgängig zusammen). Schwellen in `PROFILES`
   nur nach Messung ändern (`docs/speaker-recognition-v2.md`).
+* Rollen mit Hörprobe bekommen neue Stimmen nur daraus (`services/voice_basis.py`); „Nur vorhandene Rollen
+  verwenden“ gilt auf jedem Textweg über `services/role_policy.py` (`docs/quellen-stimmen-rollen.md`).
 * Text-KI: Standard bleibt „Nur lokal“. Externe Übertragung nur nach serverseitiger Prüfung von
   Betriebsart, Datenumfang und Freigabe (an den Plan gebunden). API-Schlüssel nie an den Browser, in
   Logs, SSE, Auftragsparameter, Celery-Nachrichten oder Fehlertexte; Secrets nur in `api`/`worker`.
@@ -45,6 +47,7 @@ backend/hoerwerk/
                 (Auflösung), plan/privacy (Freigabe), runtime, costs, livecheck (manuelle Live-Prüfung)
   services/     Fachlogik je Schritt (transcript, speakers, voices, script, writing, production); Sprecher:
                 acoustics (Gruppieren, Schwellen je Modell), identities (Personen, Entscheidungen, Rückgängig),
+                source_context (Quellenart), voice_basis (Hörprobe → Stimme), role_policy (erlaubte Rollen);
                 review (Prüfliste), role_evidence/roles (Rollenvorschläge), isolation (Dialogspur);
                 manueller Editor: speaker_editor (atomare Zuordnung/Teilung), assignments (Modus, Revision,
                 Abschlussprüfung), editor_history (Rückgängig)

@@ -27,7 +27,11 @@ from ..models import (
     VoiceProfile,
     VoiceVersion,
 )
+from . import role_policy
 from .assignments import confirmation_stale, fingerprint
+from .source_context import bible_fingerprint, bible_stale_reasons
+
+__all__ = ["bible_fingerprint", "compute_steps", "import_fingerprint", "production_stale"]
 
 STEP_TITLES = [
     (1, "quellen", "Quellen hochladen"),
@@ -62,22 +66,6 @@ JOB_STEP = {
     "preview": 7,
     "rerender": 7,
 }
-
-
-def bible_fingerprint(db: Session, project_id: str) -> str:
-    from .writing import fingerprint
-
-    sources = db.scalars(
-        select(Source)
-        .where(
-            Source.project_id == project_id,
-            Source.use_text.is_(True),
-            Source.transcript_status == "approved",
-            Source.rights_confirmed_at.is_not(None),
-        )
-        .order_by(Source.sort_order)
-    ).all()
-    return fingerprint([(s.id, s.transcript_rev) for s in sources])
 
 
 def import_fingerprint(db: Session, project_id: str) -> str:
@@ -253,9 +241,14 @@ def compute_steps(db: Session, project: Project) -> list[dict[str, Any]]:
     # 5 Skript
     versions = db.scalars(select(ScriptVersion).where(ScriptVersion.project_id == pid)).all()
     bible = db.scalar(select(SeriesBible).where(SeriesBible.project_id == pid))
-    stale5 = []
-    if bible and bible.content and bible.input_fingerprint != bible_fingerprint(db, pid):
-        stale5.append("Serienbibel: Transkripte wurden seit der Erstellung geändert")
+    stale5 = [f"Serienbibel: {r}" for r in bible_stale_reasons(db, pid, bible)]
+    if problem := role_policy.bible_problem(db, pid, bible):
+        stale5.append(problem)
+    draft = next((v for v in versions if v.status == "draft"), None)
+    if draft is not None:
+        from .script import version_stale_reasons
+
+        stale5 += [f"Version {draft.number}: {r}" for r in version_stale_reasons(db, draft)]
     imported = max(
         (v for v in versions if v.assignment_fingerprint and v.status != "archived"),
         key=lambda v: v.number,

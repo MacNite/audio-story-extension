@@ -36,6 +36,9 @@ export type ProjectKind = 'audiobook' | 'radio_play'
 
 export type SpeakerMode = 'one_to_one' | 'separate'
 
+/** Schritt 1: jede Datei ein eigenes Werk, oder alle Dateien zusammen ein Werk in der festgelegten Reihenfolge */
+export type SourceMode = 'separate_books' | 'same_book_chapters'
+
 export interface Project {
   id: string
   title: string
@@ -57,6 +60,9 @@ export interface Project {
   kind: ProjectKind
   /** Soundstudio für dieses Projekt eingeschaltet */
   sound_enabled: boolean
+  source_mode: SourceMode
+  /** Schritt 5: Text-KI nur mit den bestätigten Rollen aus Schritt 3 */
+  existing_roles_only: boolean
   owner: { id: string; username: string } | null
   is_owner: boolean
   /** Eigentümer oder Administration: Sichtbarkeit, KI-Datenumfang, Löschen */
@@ -347,6 +353,8 @@ export interface CastingPerson {
   brief: { instruct: string; sample: string; origin: BriefOrigin }
   status: CastingStatus
   ignored: boolean
+  /** Rolle hat Hörproben aus Schritt 3 – Stimmdesign ist für sie nicht vorgesehen */
+  reference_required?: boolean
 }
 
 export interface CastingOverview {
@@ -355,6 +363,8 @@ export interface CastingOverview {
   status_labels: Record<CastingStatus, string>
   script: { version_id: string; number: number; status: string; title: string } | null
   bible: { characters: number } | null
+  /** Projekt lässt nur vorhandene Rollen zu: hier entstehen keine neuen */
+  existing_roles_only?: boolean
 }
 
 export interface CastingDesignResult {
@@ -649,6 +659,41 @@ export interface VoiceVersion {
   consent_id: string | null
   confirmed_at: string | null
   created_at: string
+  /** Passt die gespeicherte Herkunft noch zum Stand von Schritt 3? */
+  basis: VersionBasis
+}
+
+export interface VersionBasis {
+  status: 'none' | 'current' | 'clip_deleted' | 'clip_changed' | 'speaker_mismatch' | 'source_blocked'
+  messages: string[]
+  speaker_name: string
+  source_name: string
+}
+
+/** Hörprobe aus Schritt 3 als mögliche Stimmgrundlage einer Rolle. */
+export interface BasisClip {
+  id: string
+  speaker_id: string | null
+  speaker_name: string
+  source_id: string
+  source_name: string
+  start: number
+  end: number
+  duration: number
+  ref_text: string
+  score: number
+  favorite: boolean
+  warnings: string[]
+  /** Warum die Probe nicht als Referenz taugt (null = geeignet) */
+  problem: string | null
+}
+
+export interface RoleBasis {
+  /** Rolle hat zugeordnete Hörproben: Referenzstimme ist verbindlich */
+  required: boolean
+  suggested_clip_id: string | null
+  message: string | null
+  clips: BasisClip[]
 }
 
 export interface VoiceCandidate {
@@ -692,6 +737,8 @@ export interface Voice {
 
 export interface VoiceList {
   voices: Voice[]
+  role_basis: Record<string, RoleBasis>
+  clone_engine: { ready: boolean; message: string | null }
   consent_statement: string
   test_mode: boolean
 }
@@ -725,6 +772,10 @@ export interface Bible {
   version: number
   edited: boolean
   stale: boolean
+  /** Was sich seit der Erstellung geändert hat */
+  stale_reasons: string[]
+  /** „Nur vorhandene Rollen“: warum diese Bibel nicht als Grundlage taugt */
+  role_problem: string | null
   updated_at?: string
   provenance?: { manual?: boolean; external_chat?: boolean; [k: string]: unknown }
 }
@@ -796,6 +847,15 @@ export interface ScriptList {
   versions: ScriptVersionSummary[]
   draft_id: string | null
   approved_ids: string[]
+  role_policy: RolePolicySummary
+}
+
+export interface RolePolicySummary {
+  existing_roles_only: boolean
+  /** Bestätigte Rollen aus Schritt 3 */
+  allowed: { id: string; name: string; kind: Role['kind'] }[]
+  unconfirmed: number
+  blocker: { message: string; hint: string | null } | null
 }
 
 export interface SceneOutline {
@@ -864,7 +924,7 @@ export interface MissingCastingRole {
 }
 
 export interface ApprovalProblem {
-  reason: 'no_text' | 'empty_block' | 'bracket_direction' | 'missing_casting' | string
+  reason: 'no_text' | 'empty_block' | 'bracket_direction' | 'missing_casting' | 'role_conflict' | string
   message: string
   block_id?: string
   role_id?: string | null
@@ -892,6 +952,8 @@ export interface ScriptVersionDetail extends ScriptVersionSummary {
   stats: ScriptStats
   /** Gründe gegen eine Freigabe laut Server (Stand der letzten Abfrage) */
   approval_problems?: ApprovalProblem[]
+  /** Was sich seit der Erzeugung geändert hat (Quellen, Rollenvorgabe …) */
+  stale_reasons?: string[]
 }
 
 export interface TemplateSettings {
@@ -903,6 +965,8 @@ export interface TemplateSettings {
   target_minutes?: number
   chapters?: number
   roles?: string[]
+  /** Vom Server aus `roles` aufgelöst */
+  role_ids?: string[]
 }
 
 export interface DiffEntry {

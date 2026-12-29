@@ -1,40 +1,25 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { CheckCircle2, Copy, FlaskConical, Pause, Play, Sparkles, Star, Wand2 } from 'lucide-react'
+import { CheckCircle2, Copy, FlaskConical, Sparkles, Star, Wand2 } from 'lucide-react'
 import { useMemo, useState, type ReactNode } from 'react'
 import { media, voiceApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
-import type { Clip, ParamSpec, Speaker, TtsEngine, Voice, VoiceVersion } from '../../../api/types'
+import type { BasisClip, ParamSpec, RoleBasis, TtsEngine, Voice, VoiceVersion } from '../../../api/types'
 import { InlineJob } from '../../../components/jobs/JobCard'
-import { usePlayer, type Track } from '../../../components/player/PlayerContext'
+import type { Track } from '../../../components/player/PlayerContext'
 import { Badge } from '../../../components/ui/Badge'
 import { Button } from '../../../components/ui/Button'
-import { ErrorBox, Notice } from '../../../components/ui/ErrorBox'
+import { ErrorBox } from '../../../components/ui/ErrorBox'
 import { Field, Select, Slider, Textarea } from '../../../components/ui/Field'
 import { useToast } from '../../../components/ui/Toast'
 import { isActive, upsertJob, useJob, useJobsOfKind } from '../../../hooks/useJobs'
 import { useSave } from '../../../hooks/useSave'
 import { useSynced } from '../../../hooks/useSynced'
 import { cn } from '../../../lib/cn'
-import { formatDateTime, formatNumber, formatPrecise } from '../../../lib/format'
-import { clipTrack } from '../common'
+import { formatDateTime, formatNumber } from '../../../lib/format'
+import { PlayButton } from './PlayButton'
+import { basisClipTrack, clipRange, clipUse, originText } from './voiceLogic'
 
 export const DEFAULT_TEST_SENTENCE = 'Der Wind trug den Geruch von Salz über die Klippen, und irgendwo schlug eine Tür.'
-
-function PlayButton({ track, label, testId }: { track: Track; label: string; testId?: string }) {
-  const player = usePlayer()
-  const on = player.isCurrent(track.id) && player.playing
-  return (
-    <Button
-      size="sm"
-      variant="secondary"
-      icon={on ? <Pause className="size-3.5" aria-hidden /> : <Play className="size-3.5" aria-hidden />}
-      onClick={() => (on ? player.pause() : player.load(track, { autoplay: true }))}
-      data-testid={testId}
-    >
-      {label}
-    </Button>
-  )
-}
 
 // ---------------------------------------------------------------------------- Parameter
 function ParamsEditor({
@@ -91,12 +76,10 @@ function TestPanel({
   projectId,
   voice,
   version,
-  originalClip,
 }: {
   projectId: string
   voice: Voice
   version: VoiceVersion
-  originalClip: { clip: Clip; speaker: Speaker } | null
 }) {
   const qc = useQueryClient()
   const [text, setText] = useState(DEFAULT_TEST_SENTENCE)
@@ -139,20 +122,18 @@ function TestPanel({
       {run.error ? <ErrorBox error={run.error} compact /> : null}
       {job && isActive(job) ? <InlineJob job={job} /> : null}
       {job?.status === 'failed' ? <ErrorBox message={job.error ?? 'Synthese fehlgeschlagen.'} hint={job.error_hint} compact /> : null}
-      {(resultTrack || originalClip) ? (
-        <div className="grid gap-2 sm:grid-cols-2" aria-label="Vergleich Original und Synthese">
+      {resultTrack || version.has_ref_audio ? (
+        <div className="grid gap-2 sm:grid-cols-2" aria-label="Vergleich Referenz und Synthese">
           <div className="rounded-lg border border-line bg-surface-1 p-3">
-            <p className="hw-eyebrow mb-2">Original</p>
-            {originalClip ? (
+            <p className="hw-eyebrow mb-2">Referenz dieser Version</p>
+            {version.has_ref_audio ? (
               <>
-                <PlayButton track={clipTrack(originalClip.clip, originalClip.speaker)} label="Original anhören" />
-                <p className="mt-2 line-clamp-3 text-xs text-muted">„{originalClip.clip.ref_text}“</p>
+                <PlayButton
+                  track={{ id: `ref:${version.id}`, url: media.versionReference(version.id), title: `Referenz – ${voice.name}` }}
+                  label="Referenz anhören"
+                />
+                {version.ref_text ? <p className="mt-2 line-clamp-3 text-xs text-muted">„{version.ref_text}“</p> : null}
               </>
-            ) : version.has_ref_audio ? (
-              <PlayButton
-                track={{ id: `ref:${version.id}`, url: media.versionReference(version.id), title: `Referenz – ${voice.name}` }}
-                label="Referenz anhören"
-              />
             ) : (
               <p className="text-xs text-muted">Keine Originalaufnahme (Standardstimme).</p>
             )}
@@ -183,7 +164,6 @@ function VersionRow({
   isCurrent,
   expanded,
   onToggle,
-  originalClip,
 }: {
   projectId: string
   voice: Voice
@@ -192,7 +172,6 @@ function VersionRow({
   isCurrent: boolean
   expanded: boolean
   onToggle: () => void
-  originalClip: { clip: Clip; speaker: Speaker } | null
 }) {
   const qc = useQueryClient()
   const save = useSave()
@@ -222,17 +201,7 @@ function VersionRow({
       await voiceApi.patchVersion(version.id, body)
       invalidate()
     })
-  const origin = version.origin as Record<string, unknown>
-  const originText =
-    origin.type === 'design'
-      ? `Stimmdesign: „${String(origin.instruct ?? '')}“`
-      : origin.type === 'reference'
-        ? `Referenz-Hörprobe ${formatPrecise(Number(origin.start ?? 0))} – ${formatPrecise(Number(origin.end ?? 0))}`
-        : origin.type === 'standard'
-          ? `Standardstimme ${String(origin.voice ?? version.standard_voice ?? '')}`
-          : origin.derived_from
-            ? `Abgeleitet von früherer Version${origin.reason ? ` (${String(origin.reason)})` : ''}`
-            : ''
+  const herkunft = originText(version)
   return (
     <li className={cn('rounded-xl border', isCurrent ? 'border-accent/50 bg-accent-soft/30' : 'border-line bg-surface-1')} data-testid="voice-version">
       <button type="button" className="flex w-full flex-wrap items-center gap-2 px-3 py-2.5 text-left" onClick={onToggle} aria-expanded={expanded}>
@@ -247,7 +216,16 @@ function VersionRow({
       </button>
       {expanded ? (
         <div className="space-y-3 border-t border-line px-3 py-3">
-          {originText ? <p className="text-xs text-muted">Herkunft: {originText}</p> : null}
+          {herkunft ? (
+            <p className="text-xs text-muted [overflow-wrap:anywhere]" data-testid="version-origin">
+              Herkunft: {herkunft}
+            </p>
+          ) : null}
+          {version.basis?.messages.map((m) => (
+            <p key={m} className="text-xs text-warning">
+              {m}
+            </p>
+          ))}
           {version.has_ref_audio || version.ref_text ? (
             <div className="space-y-1">
               <div className="flex items-center justify-between gap-2">
@@ -284,7 +262,7 @@ function VersionRow({
             {confirmed ? <p className="mt-1 text-xs text-subtle">Änderungen an einer bestätigten Version erzeugen automatisch eine neue Version.</p> : null}
           </div>
           {derive.error ? <ErrorBox error={derive.error} compact /> : null}
-          <TestPanel projectId={projectId} voice={voice} version={version} originalClip={originalClip} />
+          <TestPanel projectId={projectId} voice={voice} version={version} />
           <div className="flex flex-wrap gap-2">
             {!confirmed ? (
               <Button
@@ -458,12 +436,12 @@ function StandardPanel({
 function ReferencePanel({
   projectId,
   voice,
-  clips,
+  basis,
   consentActive,
 }: {
   projectId: string
   voice: Voice
-  clips: { clip: Clip; speaker: Speaker }[]
+  basis: RoleBasis
   consentActive: boolean
 }) {
   const qc = useQueryClient()
@@ -471,36 +449,44 @@ function ReferencePanel({
     mutationFn: (clipId: string) => voiceApi.createVersion(voice.id, { clip_id: clipId }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: qk.voices(projectId) }),
   })
-  const usedClip = new Set(voice.versions.map((v) => String((v.origin as Record<string, unknown>).clip_id ?? '')))
-  if (!clips.length) {
-    return (
-      <Notice tone="warning" title="Keine Hörproben">
-        Für die Sprecher dieser Rolle gibt es keine Hörproben. Ordne der Rolle in Schritt 3 einen Sprecher zu oder füge Hörproben hinzu.
-      </Notice>
-    )
+  if (!basis.clips.length) return null // Hinweis samt Link steht in „Stimmgrundlage aus Schritt 3“
+  const badge = (c: BasisClip) => {
+    const use = clipUse(voice, c.id)
+    if (use?.state === 'active') return <Badge tone="success">Aktiv (Version {use.version})</Badge>
+    if (use?.state === 'pending') return <Badge tone="warning">Gewählt – noch zu bestätigen</Badge>
+    if (use) return <Badge>Früher verwendet (Version {use.version})</Badge>
+    return c.id === basis.suggested_clip_id ? <Badge tone="accent">Vorgeschlagen</Badge> : null
   }
   return (
     <div className="space-y-2">
-      <p className="text-sm text-muted">Wähle die Hörprobe, aus der die Stimme nachgebildet wird. Favoriten aus Schritt 3 stehen oben.</p>
+      <p className="text-sm text-muted">
+        Wähle die Hörprobe, aus der die Stimme nachgebildet wird – genau diese eine Aufnahme geht an die Sprachsynthese. Favoriten aus Schritt 3
+        stehen oben.
+      </p>
       <ul className="space-y-2">
-        {clips.map(({ clip, speaker }) => (
-          <li key={clip.id} className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-surface-1 px-3 py-2" data-testid="reference-clip">
-            <PlayButton track={clipTrack(clip, speaker)} label="Anhören" />
-            {clip.favorite ? <Star className="size-4 fill-warning text-warning" aria-label="Favorit" /> : null}
-            <span className="text-xs text-muted">
-              {speaker.name} · {formatNumber(clip.duration, 1)} s
-            </span>
-            <p className="min-w-0 flex-1 truncate text-sm">„{clip.ref_text}“</p>
-            {usedClip.has(clip.id) ? <Badge tone="accent">Verwendet</Badge> : null}
-            <Button
-              size="sm"
-              disabled={!consentActive}
-              title={consentActive ? undefined : 'Erst nach bestätigter Berechtigung möglich'}
-              loading={create.isPending && create.variables === clip.id}
-              onClick={() => create.mutate(clip.id)}
-            >
-              Als Referenz verwenden
-            </Button>
+        {basis.clips.map((c) => (
+          <li key={c.id} className="space-y-1.5 rounded-xl border border-line bg-surface-1 px-3 py-2" data-testid="reference-clip" data-clip-id={c.id}>
+            <div className="flex flex-wrap items-center gap-2">
+              <PlayButton track={basisClipTrack(c)} label="Anhören" />
+              {c.favorite ? <Star className="size-4 fill-warning text-warning" aria-label="Favorit" /> : null}
+              <span className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{c.speaker_name}</span>
+              {badge(c)}
+              <span className="flex-1" />
+              <Button
+                size="sm"
+                disabled={!consentActive || !!c.problem || create.isPending}
+                title={c.problem ?? (consentActive ? undefined : 'Erst nach bestätigter Berechtigung möglich')}
+                loading={create.isPending && create.variables === c.id}
+                onClick={() => create.mutate(c.id)}
+              >
+                Als Referenz verwenden
+              </Button>
+            </div>
+            <p className="text-xs text-muted [overflow-wrap:anywhere]">
+              {c.source_name} · {clipRange(c.start, c.end)}
+            </p>
+            <p className="line-clamp-2 text-sm">„{c.ref_text}“</p>
+            {c.problem ? <p className="text-xs text-danger">Nicht geeignet: {c.problem}.</p> : null}
           </li>
         ))}
       </ul>
@@ -518,7 +504,7 @@ export function VoiceEditor({
   piperVoices,
   roleName,
   brief,
-  roleClips,
+  basis,
   consentSlot,
 }: {
   projectId: string
@@ -528,43 +514,39 @@ export function VoiceEditor({
   roleName: string
   /** Stimmvorgabe der Rolle als Startwert für das Stimmdesign. */
   brief?: RoleBrief
-  roleClips: { clip: Clip; speaker: Speaker }[]
+  /** Hörproben der Rolle aus Schritt 3; mit ihnen ist nur noch die Referenzstimme vorgesehen */
+  basis: RoleBasis
   consentSlot?: ReactNode
 }) {
   const versions = useMemo(() => [...voice.versions].sort((a, b) => b.version - a.version), [voice.versions])
   const [open, setOpen] = useState<string | null>(null)
   const latestId = versions[0]?.id ?? null
   const expanded = open ?? latestId
-  const clipById = useMemo(() => new Map(roleClips.map((c) => [c.clip.id, c])), [roleClips])
   const engineOf = (v: VoiceVersion) => engines.find((e) => e.engine === v.engine)
   return (
     <div className="space-y-5">
       {consentSlot}
-      {voice.kind === 'design' ? <DesignPanel projectId={projectId} voice={voice} roleName={roleName} brief={brief} /> : null}
-      {voice.kind === 'standard' ? <StandardPanel projectId={projectId} voice={voice} piperVoices={piperVoices} /> : null}
+      {voice.kind === 'design' && !basis.required ? <DesignPanel projectId={projectId} voice={voice} roleName={roleName} brief={brief} /> : null}
+      {voice.kind === 'standard' && !basis.required ? <StandardPanel projectId={projectId} voice={voice} piperVoices={piperVoices} /> : null}
       {voice.kind === 'reference' ? (
-        <ReferencePanel projectId={projectId} voice={voice} clips={roleClips} consentActive={voice.consent_active && !voice.locked} />
+        <ReferencePanel projectId={projectId} voice={voice} basis={basis} consentActive={voice.consent_active && !voice.locked} />
       ) : null}
       {versions.length ? (
         <div>
           <p className="hw-eyebrow mb-2">Versionen ({versions.length})</p>
           <ul className="space-y-2">
-            {versions.map((v) => {
-              const clipId = String((v.origin as Record<string, unknown>).clip_id ?? '')
-              return (
-                <VersionRow
-                  key={v.id}
-                  projectId={projectId}
-                  voice={voice}
-                  version={v}
-                  engine={engineOf(v)}
-                  isCurrent={voice.current_version_id === v.id}
-                  expanded={expanded === v.id}
-                  onToggle={() => setOpen(expanded === v.id ? '' : v.id)}
-                  originalClip={clipById.get(clipId) ?? null}
-                />
-              )
-            })}
+            {versions.map((v) => (
+              <VersionRow
+                key={v.id}
+                projectId={projectId}
+                voice={voice}
+                version={v}
+                engine={engineOf(v)}
+                isCurrent={voice.current_version_id === v.id}
+                expanded={expanded === v.id}
+                onToggle={() => setOpen(expanded === v.id ? '' : v.id)}
+              />
+            ))}
           </ul>
         </div>
       ) : (

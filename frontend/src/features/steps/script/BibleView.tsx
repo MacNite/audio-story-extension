@@ -15,10 +15,12 @@ import { ErrorBox, Notice } from '../../../components/ui/ErrorBox'
 import { Input, Textarea } from '../../../components/ui/Field'
 import { isActive } from '../../../hooks/useJobs'
 import { useSave } from '../../../hooks/useSave'
-import { formatDateTime } from '../../../lib/format'
+import { formatDateTime, sentences } from '../../../lib/format'
 import { STATUS_TONE } from '../voices/castingLogic'
 import { useCastingHint } from '../voices/useCastingHint'
 import { ExternalChatDialog } from './ExternalChatDialog'
+import { RoleLimitNote } from './RoleLimit'
+import { useRolePolicy } from './useRolePolicy'
 
 const EMPTY: BibleContent = {
   premise: '',
@@ -179,6 +181,8 @@ export function BibleView({ projectId, bible, job }: { projectId: string; bible:
     () => new Map((casting.overview?.persons ?? []).filter((p) => p.bible_name).map((p) => [p.bible_name as string, p])),
     [casting.overview],
   )
+  // Eingeschränkt legt die App aus der Bibel keine Rollen an (der Server lehnt es ebenfalls ab)
+  const strict = !!useRolePolicy(projectId)?.existing_roles_only
   const missing = (c?.characters ?? []).filter((ch) => {
     const p = byFigure.get(ch.name)
     return p && !p.role_id && !p.ignored
@@ -230,10 +234,17 @@ export function BibleView({ projectId, bible, job }: { projectId: string; bible:
         Die Serienbibel fasst Figuren, Beziehungen, Ereignisse und offene Fäden aus den freigegebenen Transkripten zusammen. Sie ist die Grundlage
         für Handlungsplan und Szenen. Zwei Teilaufgaben: Kapitel analysieren und Serienbibel zusammenführen – jede mit eigenem Ziel.
       </p>
+      <RoleLimitNote projectId={projectId} />
       <AiTargetLine projectId={projectId} kind="bible" />
       {bible?.stale ? (
-        <Notice tone="warning" title="Die Transkripte haben sich seit der Erstellung geändert">
-          Erzeuge die Serienbibel neu, damit neue Korrekturen berücksichtigt werden.
+        <Notice tone="warning" title="Die Serienbibel ist veraltet" testId="bible-stale">
+          {bible.stale_reasons?.length ? sentences(bible.stale_reasons) : 'Die Transkripte haben sich seit der Erstellung geändert.'} Erzeuge sie neu, damit der
+          aktuelle Stand berücksichtigt wird. Die vorhandene Bibel bleibt bis dahin erhalten.
+        </Notice>
+      ) : null}
+      {bible?.role_problem ? (
+        <Notice tone="warning" title="Die Serienbibel passt nicht zur Rollenvorgabe" testId="bible-role-problem">
+          {bible.role_problem}
         </Notice>
       ) : null}
       {job && (running || job.status === 'failed') ? <InlineJob job={job} /> : null}
@@ -263,7 +274,7 @@ export function BibleView({ projectId, bible, job }: { projectId: string; bible:
             <div>
               <div className="mb-2 flex flex-wrap items-center gap-2">
                 <h3 className="hw-eyebrow flex-1">Figuren</h3>
-                {missing.length > 1 ? (
+                {missing.length > 1 && !strict ? (
                   <Button
                     size="sm"
                     icon={<UserPlus className="size-3.5" aria-hidden />}
@@ -291,7 +302,7 @@ export function BibleView({ projectId, bible, job }: { projectId: string; bible:
                         ) : null}
                       </div>
                       <p className="text-muted">{ch.description}</p>
-                      {p && !p.role_id && !p.ignored ? (
+                      {p && !p.role_id && !p.ignored && !strict ? (
                         <Button
                           size="sm"
                           variant="ghost"

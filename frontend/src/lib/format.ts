@@ -132,3 +132,8 @@ export function parseClock(input: string): number | null {
   for (const p of parts) total = total * 60 + Number(p)
   return Number.isFinite(total) ? total : null
 }
+
+/** Stichworte vom Server als Fließtext: jedes mit Satzzeichen am Ende. */
+export function sentences(parts: string[]): string {
+  return parts.map((p) => (/[.!?]$/.test(p) ? p : `${p}.`)).join(' ')
+}

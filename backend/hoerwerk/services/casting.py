@@ -256,6 +256,9 @@ def overview(db: Session, project_id: str) -> dict[str, Any]:
     v = current_version(db, project_id)
     blocks, scenes = script_usage(db, v)
     voices = {p.id: p for p in db.scalars(select(VoiceProfile).where(VoiceProfile.project_id == project_id))}
+    from . import role_policy, voice_basis
+
+    index = voice_basis.Index.load(db, project_id)
     persons: list[dict[str, Any]] = []
     role_keys: set[str] = set()
     for r in roles:
@@ -285,6 +288,8 @@ def overview(db: Session, project_id: str) -> dict[str, Any]:
                     "origin": r.voice_brief_origin or "",
                 },
                 "status": role_status(voice),
+                # Hörproben aus Schritt 3 zugeordnet: Stimme nur als Referenzstimme
+                "reference_required": voice_basis.reference_required(db, r, index),
             }
         )
     matched = {i for i, _ in matches.values()}
@@ -309,6 +314,7 @@ def overview(db: Session, project_id: str) -> dict[str, Any]:
                 "voice": None,
                 "brief": {"instruct": "", "sample": "", "origin": ""},
                 "status": "role_missing",
+                "reference_required": False,
             }
         )
     # Namen aus dem (ggf. manuell bearbeiteten) Handlungsplan ohne Rolle und ohne Bibeleintrag
@@ -334,6 +340,7 @@ def overview(db: Session, project_id: str) -> dict[str, Any]:
                 "voice": None,
                 "brief": {"instruct": "", "sample": "", "origin": ""},
                 "status": "role_missing",
+                "reference_required": False,
             }
         )
     summary = {k: sum(1 for p in persons if p["status"] == k) for k in STATUS_LABEL}
@@ -348,6 +355,7 @@ def overview(db: Session, project_id: str) -> dict[str, Any]:
         if v
         else None,
         "bible": {"characters": len(chars)} if bible is not None else None,
+        "existing_roles_only": role_policy.is_strict(db, project_id),
     }
 
 
@@ -359,8 +367,10 @@ def create_roles_from_bible(db: Session, project_id: str, names: list[str]) -> l
 
     Bereits zugeordnete Figuren werden übersprungen; unbekannte Namen sind ein Fehler.
     """
+    from . import role_policy
     from .speakers import clean_name, color_for
 
+    role_policy.forbid_new_roles(db, project_id)
     chars, _ = bible_characters(db, project_id)
     by_key = {name_key(c.name): c for c in chars}
     roles = list(db.scalars(select(Role).where(Role.project_id == project_id)))
@@ -400,8 +410,10 @@ def create_roles_from_bible(db: Session, project_id: str, names: list[str]) -> l
 
 def ensure_outline_roles(db: Session, project_id: str, characters: list[dict[str, Any]]) -> list[Role]:
     """Rollen für neue Figuren aus dem Handlungsplan (sonst könnten die Szenen sie nicht verwenden)."""
+    from . import role_policy
     from .speakers import clean_name, color_for
 
+    role_policy.forbid_new_roles(db, project_id)
     roles = list(db.scalars(select(Role).where(Role.project_id == project_id)))
     taken = {name_key(r.name) for r in roles}
     created: list[Role] = []
@@ -634,10 +646,15 @@ def store_ai_briefs(
 def design_targets(db: Session, project_id: str, role_ids: list[str]) -> list[tuple[Role, str | None]]:
     """(Rolle, Grund zum Überspringen oder None). Nur Rollen ohne Stimme bzw. mit unbestätigter
     Design-Stimme; Standard-/Referenzstimmen und bestätigte Stimmen werden nicht angetastet."""
+    from . import voice_basis
+
+    index = voice_basis.Index.load(db, project_id)
     out: list[tuple[Role, str | None]] = []
     for r in _roles(db, project_id, role_ids):
         v = db.get(VoiceProfile, r.voice_id) if r.voice_id else None
-        if v is None:
+        if voice_basis.reference_required(db, r, index) and not (v and v.current_version_id):
+            out.append((r, "Hörprobe aus Schritt 3 vorhanden – Referenzstimme verwenden"))
+        elif v is None:
             out.append((r, None))
         elif v.locked:
             out.append((r, "Stimme gesperrt"))

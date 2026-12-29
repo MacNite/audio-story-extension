@@ -23,6 +23,7 @@ import { CuePanel } from '../resources/CuePanel'
 import { AssetsPanel } from './AssetsPanel'
 import { BibleView } from './BibleView'
 import { NewVersionForm } from './NewVersionForm'
+import { RoleLimitCard } from './RoleLimit'
 import { ChapterEditor, ChapterTabs, VersionHeader } from './ScriptEditor'
 import { approvalBlockers, isScriptSaveKey, saveApprovalBlocker } from './scriptLogic'
 import { VersionsPanel } from './VersionsPanel'
@@ -194,6 +195,7 @@ export default function ScriptStep({ projectId, project, step }: StepProps) {
           </Notice>
         </div>
       ) : null}
+      {list?.role_policy ? <RoleLimitCard projectId={projectId} saved={project.existing_roles_only ?? false} policy={list.role_policy} /> : null}
       {casting.hint ? (
         <div data-testid="casting-hint">
           <Notice
@@ -206,7 +208,10 @@ export default function ScriptStep({ projectId, project, step }: StepProps) {
               </Button>
             }
           >
-            {casting.hint}. Neue Figuren aus Serienbibel und Handlungsplan bekommen in Schritt 4 eine Rolle, eine Stimmvorgabe und Stimmvarianten.
+            {casting.hint}.{' '}
+            {list?.role_policy?.existing_roles_only
+              ? 'Neue Rollen entstehen nicht automatisch – besetze die vorhandenen in Schritt 4.'
+              : 'Neue Figuren aus Serienbibel und Handlungsplan bekommen in Schritt 4 eine Rolle, eine Stimmvorgabe und Stimmvarianten.'}
           </Notice>
         </div>
       ) : null}
@@ -250,6 +255,7 @@ export default function ScriptStep({ projectId, project, step }: StepProps) {
                 <NewVersionForm
                   projectId={projectId}
                   roles={roles}
+                  policy={list.role_policy}
                   onCreated={(v) => {
                     void qc.invalidateQueries({ queryKey: ['p', projectId] })
                     open(v)
@@ -263,6 +269,7 @@ export default function ScriptStep({ projectId, project, step }: StepProps) {
                   projectId={projectId}
                   version={version}
                   roles={roles}
+                  policy={list.role_policy}
                   outlineJob={outlineJob.latest}
                   scenesJob={scenesJob.latest}
                   onFork={() => fork.mutate(version.id)}

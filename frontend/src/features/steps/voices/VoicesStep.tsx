@@ -4,7 +4,7 @@ import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { sourceApi, speakerApi, systemApi, voiceApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
-import type { Clip, Role, Speaker, TtsEngine, Voice, VoiceKind } from '../../../api/types'
+import type { Role, RoleBasis, Speaker, TtsEngine, Voice, VoiceKind } from '../../../api/types'
 import { Badge } from '../../../components/ui/Badge'
 import { Button, IconButton } from '../../../components/ui/Button'
 import { ConfirmDialog } from '../../../components/ui/ConfirmDialog'
@@ -23,6 +23,7 @@ import { ToolPortal } from '../../project/ToolSlot'
 import { CastingPanel } from './CastingPanel'
 import { roleAnchor } from './castingLogic'
 import { ConsentPanel } from './ConsentPanel'
+import { VoiceBasis } from './VoiceBasis'
 import { VoiceEditor } from './VoiceEditor'
 import { DELETE_LIMITS, describeDeletion, REFERENCE_DELETE_SCOPE } from './voiceLogic'
 
@@ -71,9 +72,17 @@ function EnginesPanel({ engines, loading, error }: { engines: TtsEngine[] | unde
   )
 }
 
+const NO_BASIS: RoleBasis = {
+  required: false,
+  suggested_clip_id: null,
+  message: 'Keine geeignete Hörprobe – bitte in Schritt 3 zuordnen/erstellen',
+  clips: [],
+}
+
 function KindChooser({
   role,
-  hasClips,
+  basis,
+  cloneEngine,
   engines,
   existing,
   onCreate,
@@ -81,40 +90,45 @@ function KindChooser({
   busy,
 }: {
   role: Role
-  hasClips: boolean
+  basis: RoleBasis
+  cloneEngine: { ready: boolean; message: string | null }
   engines: TtsEngine[]
   existing: Voice[]
   onCreate: (kind: VoiceKind) => void
   onAssign: (voiceId: string) => void
   busy: VoiceKind | null
 }) {
-  const can = (k: 'design' | 'clone' | 'standard') => engines.some((e) => e[k] && e.available)
-  const options: { kind: VoiceKind; title: string; text: string; ok: boolean; why?: string }[] = [
-    {
-      kind: 'design',
-      title: 'Neue Stimme beschreiben',
-      text: 'Beschreibe Alter, Klang und Art – du bekommst mehrere Varianten zur Auswahl.',
-      ok: can('design'),
-      why: 'Keine Engine mit Stimmdesign verfügbar.',
-    },
-    {
-      kind: 'standard',
-      title: 'Standardstimme',
-      text: 'Schnelle Piper-Stimme – gut für Entwürfe und Nebenfiguren.',
-      ok: can('standard'),
-      why: 'Keine Engine mit Standardstimmen verfügbar.',
-    },
-    {
-      kind: 'reference',
-      title: 'Referenzstimme aus Hörproben',
-      text: 'Bildet die Originalstimme aus Schritt 3 nach – nur mit deiner ausdrücklichen Berechtigung.',
-      ok: can('clone') && hasClips,
-      why: !hasClips ? 'Für diese Rolle gibt es keine Hörproben (Sprecher in Schritt 3 zuordnen).' : 'Keine Engine mit Stimmklon verfügbar.',
-    },
-  ]
+  const can = (k: 'design' | 'standard') => engines.some((e) => e[k] && e.available)
+  const reference = {
+    kind: 'reference' as const,
+    title: 'Referenzstimme aus Hörprobe (Schritt 3)',
+    text: 'Bildet die Originalstimme aus einer Hörprobe dieser Rolle nach – nur mit deiner ausdrücklichen Berechtigung.',
+    ok: cloneEngine.ready && !!basis.suggested_clip_id,
+    why: basis.suggested_clip_id ? (cloneEngine.message ?? 'Keine Engine mit Stimmklon verfügbar.') : (basis.message ?? 'Keine geeignete Hörprobe.'),
+  }
+  // Mit Hörproben ist die Referenzstimme verbindlich; Design und Standard gibt es nur ohne sie (Server prüft ebenso)
+  const options: { kind: VoiceKind; title: string; text: string; ok: boolean; why?: string }[] = basis.required
+    ? [reference]
+    : [
+        {
+          kind: 'design',
+          title: 'Neue Stimme beschreiben',
+          text: 'Beschreibe Alter, Klang und Art – du bekommst mehrere Varianten zur Auswahl.',
+          ok: can('design'),
+          why: 'Keine Engine mit Stimmdesign verfügbar.',
+        },
+        {
+          kind: 'standard',
+          title: 'Standardstimme',
+          text: 'Schnelle Piper-Stimme – gut für Entwürfe und Nebenfiguren.',
+          ok: can('standard'),
+          why: 'Keine Engine mit Standardstimmen verfügbar.',
+        },
+        reference,
+      ]
   return (
     <div className="space-y-3">
-      <div className="grid gap-2 md:grid-cols-3">
+      <div className={cn('grid gap-2', !basis.required && 'md:grid-cols-3')}>
         {options.map((o) => {
           const Icon = KIND_ICON[o.kind]
           return (
@@ -123,7 +137,10 @@ function KindChooser({
               type="button"
               disabled={!o.ok || !!busy}
               onClick={() => onCreate(o.kind)}
-              className="flex flex-col items-start gap-1.5 rounded-xl border border-line bg-surface-1 p-3 text-left transition-colors hover:border-accent hover:bg-accent-soft/40 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:border-line disabled:hover:bg-surface-1"
+              className={cn(
+                'flex flex-col items-start gap-1.5 rounded-xl border p-3 text-left transition-colors hover:border-accent hover:bg-accent-soft/40 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:border-line disabled:hover:bg-surface-1',
+                basis.required ? 'border-accent bg-accent-soft/40' : 'border-line bg-surface-1',
+              )}
               data-testid={`choose-${o.kind}`}
               aria-label={`${o.title} für ${role.name}`}
             >
@@ -137,6 +154,9 @@ function KindChooser({
           )
         })}
       </div>
+      {basis.required ? (
+        <p className="text-xs text-muted">Beschriebene und Standardstimmen gibt es nur für Rollen ohne Hörprobe aus Schritt 3.</p>
+      ) : null}
       {existing.length ? (
         <label className="flex flex-wrap items-center gap-2 text-sm">
           <span className="text-muted">oder vorhandene Stimme verwenden:</span>
@@ -172,6 +192,8 @@ function RoleVoiceCard({
   engines,
   piperVoices,
   statement,
+  basis,
+  cloneEngine,
 }: {
   projectId: string
   projectTitle: string
@@ -182,18 +204,16 @@ function RoleVoiceCard({
   engines: TtsEngine[]
   piperVoices: { id: string; label: string }[]
   statement: string
+  basis: RoleBasis
+  cloneEngine: { ready: boolean; message: string | null }
 }) {
   const qc = useQueryClient()
   const save = useSave()
   const toast = useToast()
   const sources = useQuery({ queryKey: qk.sources(projectId), queryFn: () => sourceApi.list(projectId) })
   const [del, setDel] = useState(false)
+  const [switching, setSwitching] = useState(false)
   const roleSpeakers = speakers.filter((s) => role.speaker_ids.includes(s.id))
-  const roleClips = useMemo(() => {
-    const out: { clip: Clip; speaker: Speaker }[] = []
-    for (const s of roleSpeakers) for (const c of s.clips) out.push({ clip: c, speaker: s })
-    return out.sort((a, b) => Number(b.clip.favorite) - Number(a.clip.favorite) || b.clip.score - a.clip.score)
-  }, [roleSpeakers])
   const invalidate = () => {
     void qc.invalidateQueries({ queryKey: qk.voices(projectId) })
     void qc.invalidateQueries({ queryKey: qk.speakers(projectId) })
@@ -215,6 +235,8 @@ function RoleVoiceCard({
     })
   const state = voiceState(voice)
   const Icon = voice ? KIND_ICON[voice.kind] : UserRoundCheck
+  const legacy = !!voice && voice.kind !== 'reference' && basis.required
+  const usable = basis.required ? voices.filter((v) => v.kind === 'reference') : voices
   const sharedWith = voice ? voice.roles.filter((r) => r !== role.id).length : 0
 
   return (
@@ -252,9 +274,15 @@ function RoleVoiceCard({
               </IconButton>
             </MenuTrigger>
             <MenuContent>
-              <MenuItem icon={<PenLine className="size-4" aria-hidden />} onSelect={() => assign(null)}>
-                Andere Stimmart wählen
-              </MenuItem>
+              {legacy ? (
+                <MenuItem icon={<AudioLines className="size-4" aria-hidden />} onSelect={() => setSwitching(true)}>
+                  Auf Hörprobe umstellen …
+                </MenuItem>
+              ) : (
+                <MenuItem icon={<PenLine className="size-4" aria-hidden />} onSelect={() => assign(null)}>
+                  {basis.required ? 'Andere Stimme zuweisen' : 'Andere Stimmart wählen'}
+                </MenuItem>
+              )}
               <MenuSeparator />
               <MenuItem danger icon={<Trash2 className="size-4" aria-hidden />} onSelect={() => setDel(true)}>
                 Stimme löschen
@@ -265,13 +293,15 @@ function RoleVoiceCard({
       </header>
       <div className="space-y-4 p-4">
         {sharedWith ? <p className="text-xs text-muted">Diese Stimme wird auch von {sharedWith} weiteren Rolle(n) genutzt.</p> : null}
+        <VoiceBasis projectId={projectId} basis={basis} voice={voice} engine={cloneEngine} onSwitch={() => setSwitching(true)} />
         {!voice ? (
           <>
             <KindChooser
               role={role}
-              hasClips={roleClips.length > 0}
+              basis={basis}
+              cloneEngine={cloneEngine}
               engines={engines}
-              existing={voices}
+              existing={usable}
               onCreate={(k) => create.mutate(k)}
               onAssign={(id) => assign(id)}
               busy={create.isPending ? (create.variables ?? null) : null}
@@ -286,7 +316,7 @@ function RoleVoiceCard({
             piperVoices={piperVoices}
             roleName={role.name}
             brief={{ instruct: role.voice_instruct, sample: role.voice_sample }}
-            roleClips={roleClips}
+            basis={basis}
             consentSlot={
               voice.kind === 'reference' ? (
                 <ConsentPanel
@@ -296,12 +326,32 @@ function RoleVoiceCard({
                   speakers={roleSpeakers.length ? roleSpeakers : speakers}
                   sources={sources.data?.sources ?? []}
                   projectTitle={projectTitle}
+                  defaultSpeakerId={basis.clips.find((c) => c.id === basis.suggested_clip_id)?.speaker_id}
+                  referenceOnly={basis.required}
                 />
               ) : null
             }
           />
         )}
       </div>
+      <ConfirmDialog
+        open={switching}
+        onOpenChange={setSwitching}
+        title={`„${role.name}“ auf eine Hörprobe umstellen?`}
+        confirmLabel="Umstellen"
+        onConfirm={async () => {
+          await create.mutateAsync('reference')
+        }}
+      >
+        <p>
+          Die Rolle bekommt eine neue Referenzstimme. Danach bestätigst du deine Berechtigung, wählst eine Hörprobe und bestätigst die Version –
+          erst dann hat die Rolle wieder eine bestätigte Stimme.
+        </p>
+        <p className="mt-2">
+          „{voice?.name}“ bleibt gespeichert, ebenso fertige Produktionen. Du kannst sie dieser Rolle aber nicht wieder zuweisen, solange die Rolle
+          Hörproben hat.
+        </p>
+      </ConfirmDialog>
       <ConfirmDialog
         open={del}
         onOpenChange={setDel}
@@ -381,8 +431,8 @@ export default function VoicesStep({ projectId, project, step }: StepProps) {
   return (
     <div className="space-y-6">
       <StepHeader n={4} info={step} projectId={projectId} actions={primary}>
-        Gib jeder Rolle eine Ausgabestimme: neu beschrieben, als schnelle Standardstimme oder – mit Berechtigung – nachgebildet aus den Hörproben.
-        Jede bestätigte Version ist unveränderlich und nachvollziehbar.
+        Gib jeder Rolle eine Ausgabestimme. Rollen mit Hörproben aus Schritt 3 werden – mit deiner Berechtigung – daraus nachgebildet; Rollen ohne
+        Hörprobe bekommen eine beschriebene oder eine Standardstimme. Jede bestätigte Version ist unveränderlich und nachvollziehbar.
       </StepHeader>
       <ToolPortal>
         <EnginesPanel engines={enginesQ.data} loading={enginesQ.isPending} error={enginesQ.error} />
@@ -422,6 +472,8 @@ export default function VoicesStep({ projectId, project, step }: StepProps) {
               engines={engines}
               piperVoices={setup.data?.piper_voices ?? []}
               statement={voicesQ.data.consent_statement}
+              basis={voicesQ.data.role_basis?.[r.id] ?? NO_BASIS}
+              cloneEngine={voicesQ.data.clone_engine ?? { ready: false, message: null }}
             />
           ))}
         </div>
