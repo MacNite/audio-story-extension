@@ -165,6 +165,8 @@ export const jobApi = {
     return api.get<Job[]>(`/api/jobs?${q.toString()}`)
   },
   get: (id: string) => api.get<Job>(`/api/jobs/${enc(id)}`),
+  /** Ändert sich der Wert, wurde am Projekt etwas geändert (Ersatz für Live-Ereignisse) */
+  changes: (projectId: string) => api.get<{ revision: string }>(`/api/projects/${enc(projectId)}/changes`),
   control: (id: string, action: 'pause' | 'resume' | 'cancel') =>
     api.post<Job>(`/api/jobs/${enc(id)}/control`, { action }),
   retry: (id: string, planId?: string | null) =>

@@ -99,7 +99,8 @@ Migration `0007_speaker_identities`:
 * `downgrade` ist möglich; dabei gehen nur die neuen Angaben verloren.
 
 Die API bleibt verträglich: `max_speakers` wird angenommen, begrenzt aber nichts mehr. Ohne Auswahl gilt das
-bisher eingestellte Modell. Entfallen ist nur `merged_by_limit` im Auftragsergebnis.
+bisher eingestellte Modell (`HOERWERK_DIARIZATION_EMBEDDING`) – auch in der Oberfläche und auch dann, wenn weitere
+Modelle installiert sind. Nur wenn es fehlt, schlägt die Oberfläche eine installierte Stufe vor. Entfallen ist nur `merged_by_limit` im Auftragsergebnis.
 
 ## 5. Messungen
 
@@ -207,7 +208,9 @@ Synthetischer Vergleich zum Nachstellen: `scripts/make_speaker_benchmark.py` (Pi
   Zersplitterung ist zu rechnen.
 * Gleichzeitige Sprache wird erkannt und angezeigt, der Text aber nur einer Person zugeordnet.
 * Sehr kurze Rollen (unter etwa 10 s) bleiben oft eigene, unsichere Gruppen. Das ist gewollt.
-* Hat ein Sprecher mehrere Rollen, gilt im Skript ohne Rolle am Abschnitt die erste verknüpfte.
+* Hat ein Sprecher mehrere Rollen und der Abschnitt keine eigene, wird nicht geraten: Der Skriptimport hält an,
+  bis die Rolle ausdrücklich gewählt ist
+  ([manuelle-sprecherzuordnung.md](manuelle-sprecherzuordnung.md#abschluss-und-folgeschritte)).
 * Die Belegregeln für Rollennamen kennen übliche deutsche Formulierungen, keine Grammatik.
 * Nächste Schritte in dieser Reihenfolge: Messung mit echten Folgen, danach Schwellen prüfen, dann ein
   Verfahren für überlappende Sprache.

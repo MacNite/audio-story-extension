@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { DiarizePresetInfo, Speaker, TimelineSegment } from '../../../api/types'
+import type { DiarizeDefault, DiarizePresetInfo, Speaker, TimelineSegment } from '../../../api/types'
 import { defaultPreset, mergeTarget, parseExpected, rangeSelect, supportLabel, urgentCount, visibleRange } from './speakerLogic'
 
 const preset = (key: DiarizePresetInfo['key'], installed: boolean): DiarizePresetInfo => ({ key, label: key, help: '', model: '', installed })
@@ -24,16 +24,22 @@ describe('parseExpected', () => {
 })
 
 describe('defaultPreset', () => {
+  const server = (preset: DiarizeDefault['preset'], installed = true): DiarizeDefault => ({ preset, model: 'M', installed })
   it('wählt nie eine nicht installierte Voreinstellung', () => {
     const p = [preset('fast', true), preset('balanced', false), preset('accurate', false)]
-    expect(defaultPreset(null, p)).toBe('fast')
-    expect(defaultPreset('accurate', p)).toBe('fast')
-    expect(defaultPreset(null, p.map((x) => ({ ...x, installed: false })))).toBeNull()
+    expect(defaultPreset(null, server('fast'), p)).toBe('fast')
+    expect(defaultPreset('accurate', server('fast'), p)).toBe('fast')
+    expect(defaultPreset(null, server('fast', false), p.map((x) => ({ ...x, installed: false })))).toBeNull()
   })
-  it('bevorzugt den Projektwert, dann „Ausgewogen“', () => {
+  it('behält ohne Projektwert das Servermodell, auch wenn weitere Modelle installiert sind', () => {
     const p = [preset('fast', true), preset('balanced', true), preset('accurate', true)]
-    expect(defaultPreset('accurate', p)).toBe('accurate')
-    expect(defaultPreset(null, p)).toBe('balanced')
+    expect(defaultPreset('accurate', server('fast'), p)).toBe('accurate')
+    expect(defaultPreset(null, server('fast'), p)).toBe('fast')
+    expect(defaultPreset(null, server(null), p)).toBeNull() // eigenes Modell ohne Stufe: nichts übermitteln
+  })
+  it('schlägt nur bei fehlendem Servermodell eine installierte Stufe vor', () => {
+    const p = [preset('fast', false), preset('balanced', true), preset('accurate', true)]
+    expect(defaultPreset(null, server('fast', false), p)).toBe('balanced')
   })
 })
 

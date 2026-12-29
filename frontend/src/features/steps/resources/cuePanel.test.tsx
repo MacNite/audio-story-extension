@@ -3,19 +3,28 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../../../api/client'
+import type * as Endpoints from '../../../api/endpoints'
 import type * as Resources from '../../../api/resources'
-import type { AudioResource, CueLayer, CueOverview, CueResult, LayerState } from '../../../api/resources'
+import type { AudioResource, CueLayer, CueOverview, CueResult, InsertEntry, LayerState } from '../../../api/resources'
 import { ToastProvider } from '../../../components/ui/Toast'
+import { SaveProvider } from '../../../hooks/useSave'
 import { ResourcesTab } from '../sources/ResourcesTab'
+import { BoundaryPreview } from './BoundaryPreview'
 import { CuePanel } from './CuePanel'
 
 const h = vi.hoisted(() => ({
   load: vi.fn(),
+  preview: vi.fn(),
   api: { list: vi.fn(), cues: vi.fn(), saveCues: vi.fn(), openUploads: vi.fn(), rights: vi.fn(), order: vi.fn(), remove: vi.fn(), patch: vi.fn() },
 }))
 vi.mock('../../../api/resources', async (orig) => {
   const real = await orig<typeof Resources>()
   return { ...real, resourceApi: { ...real.resourceApi, ...h.api } }
+})
+vi.mock('../../../api/endpoints', async (orig) => {
+  const real = await orig<typeof Endpoints>()
+  return { ...real, productionApi: { ...real.productionApi, preview: h.preview } }
 })
 vi.mock('../../../components/player/PlayerContext', () => ({
   usePlayer: () => ({ load: h.load, playAt: vi.fn(), pause: vi.fn(), isCurrent: () => false }),
@@ -74,11 +83,18 @@ function show(node: React.ReactNode) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(
     <QueryClientProvider client={qc}>
-      <ToastProvider>
-        <MemoryRouter>{node}</MemoryRouter>
-      </ToastProvider>
+      <SaveProvider>
+        <ToastProvider>
+          <MemoryRouter>{node}</MemoryRouter>
+        </ToastProvider>
+      </SaveProvider>
     </QueryClientProvider>,
   )
+}
+function gate() {
+  let open = () => {}
+  const wait = new Promise<void>((resolve) => (open = resolve))
+  return { wait, open: () => open() }
 }
 const lastSave = () => h.api.saveCues.mock.calls.at(-1) as [string, CueLayer, LayerState]
 
@@ -214,7 +230,110 @@ describe('Abspielreihenfolge (Schritt 7)', () => {
   })
 })
 
+describe('Fehlgeschlagene und laufende Platzierungen', () => {
+  const failFirst = () =>
+    h.api.saveCues.mockImplementationOnce(async () => {
+      throw new ApiError(409, 'Inzwischen geändert.', 'Prüfen.')
+    })
+  const excludeBoth = async (user: ReturnType<typeof userEvent.setup>) => {
+    const rows = await screen.findAllByTestId('cue-resource')
+    await user.click(within(rows[0]).getByLabelText('In dieser Produktion'))
+    await user.click(within(rows[1]).getByLabelText('In dieser Produktion'))
+    await waitFor(() => expect(h.api.saveCues).toHaveBeenCalledTimes(2))
+  }
+
+  it('ein späterer Erfolg verdeckt den Fehler nicht; Wiederholen baut auf dem neuen Stand auf', async () => {
+    failFirst()
+    const user = userEvent.setup()
+    show(<CuePanel projectId="p" versionId="v1" layer="production" />)
+    await excludeBoth(user)
+    await waitFor(() => expect(server.layers.production.rules).toEqual({ r2: { excluded: true } }))
+    expect(await screen.findByText(/Änderung nicht gespeichert: Inzwischen geändert/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Erneut versuchen' }))
+    await waitFor(() => expect(server.layers.production.rules).toEqual({ r1: { excluded: true }, r2: { excluded: true } }))
+    await waitFor(() => expect(screen.queryByText(/Änderung nicht gespeichert/)).toBeNull())
+  })
+
+  it('eine offene Änderung sperrt die Hörprobe, bis sie verworfen ist', async () => {
+    failFirst()
+    h.preview.mockResolvedValue({ id: 'j1', kind: 'preview', status: 'queued', project_id: 'p', result: {} })
+    const user = userEvent.setup()
+    show(<CuePanel projectId="p" versionId="v1" layer="production" />)
+    await excludeBoth(user)
+    await screen.findByText(/Änderung nicht gespeichert/)
+    await user.click(screen.getAllByTestId('boundary-preview')[0])
+    expect(await screen.findByText(/am Skript oder an den Audioressourcen ist nicht gespeichert/)).toBeInTheDocument()
+    expect(h.preview).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'Verwerfen' }))
+    await user.click(screen.getAllByTestId('boundary-preview')[0])
+    await waitFor(() => expect(h.preview).toHaveBeenCalledTimes(1))
+  })
+
+  it('die Hörprobe wartet auf eine laufende Speicherung', async () => {
+    const g = gate()
+    const ok = h.api.saveCues.getMockImplementation()!
+    h.api.saveCues.mockImplementation(async (...a: unknown[]) => {
+      await g.wait
+      return ok(...a)
+    })
+    h.preview.mockResolvedValue({ id: 'j1', kind: 'preview', status: 'queued', project_id: 'p', result: {} })
+    const entry = server.production.sequence[0].entries[0] as InsertEntry
+    const user = userEvent.setup()
+    show(
+      <>
+        <CuePanel projectId="p" versionId="v1" layer="script" />
+        <BoundaryPreview projectId="p" versionId="v1" entry={entry} scriptOnly={false} />
+      </>,
+    )
+    await user.click((await screen.findAllByRole('button', { name: 'Titelmusik früher abspielen', hidden: true }))[0])
+    await waitFor(() => expect(h.api.saveCues).toHaveBeenCalled())
+    await user.click(screen.getAllByTestId('boundary-preview').at(-1)!)
+    await new Promise((r) => setTimeout(r, 30))
+    expect(h.preview).not.toHaveBeenCalled()
+    g.open()
+    await waitFor(() => expect(h.preview).toHaveBeenCalledTimes(1))
+  })
+})
+
 describe('Bibliothek (Schritt 1)', () => {
+  it('schnelles Sortieren: nacheinander gespeichert, die letzte Reihenfolge gewinnt', async () => {
+    let order = ['r1', 'r2', 'r3']
+    const all = Object.fromEntries(order.map((id) => [id, resource(id, `Datei ${id}`)]))
+    const base = await h.api.list()
+    h.api.list.mockImplementation(async () => ({ ...base, resources: order.map((id) => all[id]) }))
+    const first = gate()
+    let running = 0
+    h.api.order.mockImplementation(async (_p: string, ids: string[], from: string[]) => {
+      expect(++running).toBe(1)
+      if (h.api.order.mock.calls.length === 1) await first.wait
+      running--
+      if (from.join() !== order.join()) throw new ApiError(409, 'veraltet')
+      order = ids
+      return { ok: true }
+    })
+    const user = userEvent.setup()
+    show(<ResourcesTab projectId="p" disk={undefined} />)
+    const shown = () => screen.getAllByTestId('resource-card').map((x) => x.getAttribute('aria-label')!.slice(-2))
+    await user.click(await screen.findByRole('button', { name: 'Datei r3 nach oben' }))
+    await user.click(screen.getByRole('button', { name: 'Datei r3 nach oben' }))
+    expect(shown()).toEqual(['r3', 'r1', 'r2'])
+    expect(h.api.order).toHaveBeenCalledTimes(1)
+    first.open()
+    await waitFor(() => expect(order).toEqual(['r3', 'r1', 'r2']))
+    expect(h.api.order.mock.calls.map((c) => c[2])).toEqual([
+      ['r1', 'r2', 'r3'],
+      ['r1', 'r3', 'r2'],
+    ])
+    expect(shown()).toEqual(['r3', 'r1', 'r2'])
+
+    // Zweite Person sortiert: Ablehnung, danach erscheint deren Reihenfolge statt der eigenen
+    await new Promise((r) => setTimeout(r, 20))
+    order = ['r2', 'r3', 'r1']
+    await user.click(screen.getByRole('button', { name: 'Datei r2 nach oben' }))
+    await waitFor(() => expect(shown()).toEqual(['r2', 'r3', 'r1']))
+    expect(order).toEqual(['r2', 'r3', 'r1'])
+  })
+
   it('bestätigt Rechte je Datei und spielt das Original', async () => {
     const r = resource('r1', 'Intro', { rights_confirmed_at: null })
     h.api.list.mockResolvedValue({ ...(await h.api.list()), resources: [r] })

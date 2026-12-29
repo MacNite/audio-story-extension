@@ -346,7 +346,10 @@ def confirmation_stamp(db: Session, project: Project, check: dict[str, Any]) -> 
 
 
 def confirmation_stale(db: Session, project: Project) -> bool:
-    """Wurde seit der Bestätigung etwas geändert? Ältere Bestätigungen ohne Prüfsumme gelten weiter."""
+    """Wurde seit der Bestätigung etwas geändert?
+
+    Bestätigungen aus älteren Fassungen haben ihre Prüfsumme mit Migration 0010 erhalten.
+    """
     known = (project.speakers_confirmation or {}).get("fingerprint")
     if not known or project.speakers_confirmed_at is None:
         return False

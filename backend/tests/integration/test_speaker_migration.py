@@ -122,6 +122,78 @@ def test_speaker_editor_revision_keeps_data_and_history(fresh_db: None) -> None:
             c.commit()
 
 
+def test_old_confirmations_get_a_baseline(fresh_db: None) -> None:
+    """0009 → 0010: Bestätigung bleibt gültig, danach macht eine Änderung sie veraltet."""
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy.orm import Session
+
+    from hoerwerk.db import get_engine
+    from hoerwerk.models import Project
+    from hoerwerk.services import assignments as asg
+
+    cfg = Config()
+    cfg.set_main_option("script_location", str(Path(hoerwerk.__file__).parent / "migrations"))
+    with get_engine().connect() as c:
+        c.execute(text("DROP SCHEMA IF EXISTS altbestand CASCADE"))
+        c.execute(text("CREATE SCHEMA altbestand"))
+        c.execute(text("SET search_path TO altbestand"))
+        c.commit()
+        cfg.attributes["connection"] = c
+        try:
+            command.upgrade(cfg, "0007")
+            _old_data(c)
+            _insert(c, "projects", id="p3", title="Neu bestätigt")
+            c.execute(text("UPDATE projects SET speakers_confirmed_at = now() WHERE id IN ('p1', 'p3')"))
+            c.execute(
+                text(
+                    "UPDATE sources SET transcript_status = 'approved', rights_confirmed_at = now(), "
+                    "use_text = true"
+                )
+            )
+            c.execute(text("UPDATE sources SET rights_confirmed_at = NULL WHERE id = 'q2'"))
+            c.execute(text("UPDATE segments SET role_id = 'r1' WHERE id = 'g2'"))
+            c.commit()
+            command.upgrade(cfg, "0009")
+            kept = '{"open": {"segments": 2}, "fingerprint": "abc"}'
+            c.execute(
+                text("UPDATE projects SET speakers_confirmation = CAST(:v AS jsonb) WHERE id = 'p3'"),
+                {"v": kept},
+            )
+            c.commit()
+            command.upgrade(cfg, "head")
+            stamps = dict(c.execute(text("SELECT id, speakers_confirmation FROM projects")).all())
+            assert stamps["p2"] is None, "nie bestätigt"
+            assert stamps["p3"] == {"open": {"segments": 2}, "fingerprint": "abc"}
+
+            def stale() -> bool:
+                with Session(bind=c, join_transaction_mode="create_savepoint") as db:
+                    p = db.get(Project, "p1")
+                    assert p is not None
+                    return asg.confirmation_stale(db, p)
+
+            # Gleiche Prüfsumme wie die Anwendung, über Folgen, Rollen am Abschnitt und Verknüpfungen
+            assert stamps["p1"]["fingerprint"] and not stale()
+            c.execute(text("UPDATE segments SET speaker_id = 's1' WHERE id = 'g3'"))
+            assert not stale(), "Folge ohne bestätigte Rechte zählt nicht"
+            c.execute(text("UPDATE segments SET speaker_id = 's2' WHERE id = 'g1'"))
+            assert stale()
+            c.execute(text("UPDATE segments SET speaker_id = 's1' WHERE id = 'g1'"))
+            assert not stale()
+            c.execute(text("""UPDATE roles SET speaker_ids = '["s1"]' WHERE id = 'r1'"""))
+            assert stale()
+            c.commit()
+            command.downgrade(cfg, "0009")
+            left = dict(c.execute(text("SELECT id, speakers_confirmation FROM projects")).all())
+            assert left["p1"] is None and left["p3"] == stamps["p3"]
+            command.upgrade(cfg, "head")
+        finally:
+            c.rollback()
+            c.execute(text("SET search_path TO public"))
+            c.execute(text("DROP SCHEMA altbestand CASCADE"))
+            c.commit()
+
+
 def _insert(c: Any, table: str, **values: Any) -> None:
     """Füllt übrige Pflichtspalten mit neutralen Werten (die alte Struktur ist hier maßgeblich)."""
     neutral = {

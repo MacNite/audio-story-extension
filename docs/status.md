@@ -1,6 +1,7 @@
 # Stand und offene Punkte
 
-Stand: 29.12.2026 · Zweig `claude/adoring-edison-nced7h` · Version 0.1.0 · Zusätzliche Audioressourcen
+Stand: 29.12.2026 · Zweig `claude/beautiful-heisenberg-3hto7h` · Version 0.1.0 · Korrekturen
+aus dem Code-Audit der PRs 9 bis 11 (AUD-001 bis AUD-010); davor Zusätzliche Audioressourcen
 ([audioressourcen.md](audioressourcen.md)); davor Manueller Sprecher- und Rollen-Editor
 ([manuelle-sprecherzuordnung.md](manuelle-sprecherzuordnung.md)); davor Sprechererkennung 2.0
 ([speaker-recognition-v2.md](speaker-recognition-v2.md)); davor „Externer Chat“: Schreibaufgaben
@@ -37,7 +38,28 @@ als geprüft steht, gilt als nicht geprüft.
 
 ## Geprüft
 
-### Zusätzliche Audioressourcen (dieser Zweig, ohne Docker-Stack)
+### Korrekturen aus dem Code-Audit AUD-001 bis AUD-010 (dieser Zweig, ohne Docker-Stack)
+
+Behoben: Freigabe geleerter Abschnitte nur für die angezeigte Vorschau; Bestätigungen aus der Zeit vor `0008`
+erhalten einen Vergleichsstand (Migration `0010`; der Stand beim Update gilt als bestätigt, frühere Änderungen
+sind nicht nachträglich erkennbar); Umschalten auf „ohne Audioressourcen“ und geänderte Lizenznachweise machen
+Produktionen veraltet; Platzierungen einzeln gespeichert mit „Erneut versuchen“/„Verwerfen“, Hörproben warten
+darauf; Sortieren nacheinander mit Prüfung des Ausgangsstands; Live-Abgleich von Sprechern und Audioressourcen
+zwischen Tabs; ohne Auswahl bleibt das auf dem Server eingestellte Sprechermodell.
+
+| Prüfung (29.12.2026, Entwicklungscontainer) | Ergebnis |
+| --- | --- |
+| Ruff (Lint + Format), Mypy | bestanden |
+| Pytest (Unit + Integration mit PostgreSQL 16 und Redis) | in Teilläufen bestanden |
+| Migration `0009` → `0010` mit Altdaten; `alembic check` | bestanden, keine Abweichung |
+| Frontend: ESLint, TypeScript, Vitest, Produktions-Build | bestanden (191 Unit-Tests) |
+| API-Gesamtablauf gegen `scripts/dev-local.sh` (Test-Engines) | 162 Prüfungen bestanden |
+| Playwright Desktop + Pixel 7 gegen `dev-local.sh` + Vite-Vorschau | 60 bestanden, in Teilläufen; neu: Umschalten auf „ohne“ in zwei Tabs |
+| `scripts/validate_compose.sh` | bestanden |
+
+Nicht geprüft: Migration `0010` mit einer echten Bestandsdatenbank, Firefox und Safari, Screenreader.
+
+### Zusätzliche Audioressourcen (früherer Zweig, ohne Docker-Stack)
 
 | Prüfung (29.12.2026, Entwicklungscontainer) | Ergebnis |
 | --- | --- |

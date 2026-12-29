@@ -8,6 +8,8 @@ import { usePlayer } from '../../../components/player/PlayerContext'
 import { Button } from '../../../components/ui/Button'
 import { ErrorBox } from '../../../components/ui/ErrorBox'
 import { isActive, upsertJob, useJob } from '../../../hooks/useJobs'
+import { useSaveActions } from '../../../hooks/useSave'
+import { flushForPreview } from './cueSaves'
 
 /** Hörprobe eines Übergangs: gesprochener Text davor, die Audioressource, gesprochener Text danach. */
 export function BoundaryPreview({
@@ -23,8 +25,12 @@ export function BoundaryPreview({
 }) {
   const qc = useQueryClient()
   const player = usePlayer()
+  const save = useSaveActions()
   const start = useMutation({
-    mutationFn: () => productionApi.preview(projectId, versionId, { insert: `${entry.key}@${entry.anchor}`, script_only: scriptOnly }),
+    mutationFn: async () => {
+      await flushForPreview(save, versionId)
+      return productionApi.preview(projectId, versionId, { insert: `${entry.key}@${entry.anchor}`, script_only: scriptOnly })
+    },
     onSuccess: (j) => upsertJob(qc, j),
   })
   const job = useJob(start.data?.id).data ?? start.data ?? null

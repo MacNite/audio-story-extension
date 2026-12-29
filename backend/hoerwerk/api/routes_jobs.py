@@ -17,12 +17,12 @@ from sqlalchemy import or_, select
 from .. import jobs
 from ..access import visible_ids
 from ..errors import Conflict, NotFound, UserFacingError
-from ..events import STREAM
+from ..events import STREAM, last_change
 from ..models import ACTIVE_JOB_STATES, Job
 from ..redis_client import get_async_redis
 from ..serializers import job_to_dict
 from ..textai.plan import is_text_job, start_text_job
-from .deps import DB, Auth, AuthDep
+from .deps import DB, Auth, AuthDep, get_project
 
 router = APIRouter(prefix="/api", tags=["Aufträge"])
 EVENT_ID_RE = re.compile(r"^\d{1,20}-\d{1,10}$")
@@ -144,6 +144,13 @@ def retry_job(job_id: str, auth: AuthDep, db: DB, body: RetryIn | None = None) -
         db, j.kind, j.project_id, jobs.user_params(j), dedupe=j.dedupe_key.split(":", 2)[2] or None
     )
     return job_to_dict(new)
+
+
+@router.get("/projects/{project_id}/changes")
+def project_changes(project_id: str, _: AuthDep, db: DB) -> dict[str, str]:
+    """Günstige Abfrage ohne Live-Verbindung: ein neuer Wert heißt „Projektdaten neu laden“."""
+    get_project(db, project_id)
+    return {"revision": last_change(project_id)}
 
 
 def _stream_access(user_id: str, session_id: str) -> set[str] | None:

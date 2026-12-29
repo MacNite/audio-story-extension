@@ -804,11 +804,14 @@ def freeze(items: list[Item]) -> list[dict[str, Any]]:
     ]
 
 
+# Eingefrorener Stand ``by``: „setting“ = Schalter „Ohne zusätzliche Audioressourcen“ in Schritt 7 galt, sein
+# Umlegen macht die Produktion veraltet. „request“ = beim Start ausdrücklich verlangt, Schalter egal.
+# Ältere Stände ohne diese Angabe: ohne Ressourcen gilt als verlangt, mit Ressourcen als Schalter.
 SKIPPED: dict[str, Any] = {"version": 1, "skipped": True, "items": []}
 
 
 def current(db: Session, v: ScriptVersion) -> dict[str, Any]:
-    """Wirksamer Stand ohne Prüfung (für den Vergleich mit bestehenden Produktionen)."""
+    """Abspielfolge ohne Prüfung und ohne „Ohne zusätzliche Audioressourcen“ (siehe ``changed_since``)."""
     if not library.listing(db, v.project_id):
         return {"version": 1, "skipped": False, "items": []}
     return {"version": 1, "skipped": False, "items": freeze(resolve(db, v, structure(db, v)).items)}
@@ -827,17 +830,18 @@ def ensure_playable(problems: list[dict[str, Any]]) -> None:
         )
 
 
-def snapshot(db: Session, v: ScriptVersion, *, skip: bool) -> dict[str, Any]:
-    """Geprüfter, unveränderlicher Stand für eine neue Produktion."""
-    if skip:
-        return dict(SKIPPED)
+def snapshot(db: Session, v: ScriptVersion, *, skip: bool | None) -> dict[str, Any]:
+    """Geprüfter, unveränderlicher Stand für eine neue Produktion (``skip=None``: Wahl aus Schritt 7)."""
+    by = "setting" if skip is None else "request"
+    if skip or (skip is None and load_layer(db, v.id, "production").skip_all):
+        return {**SKIPPED, "by": by}
     if not library.listing(db, v.project_id):
-        return {"version": 1, "skipped": False, "items": []}
+        return {"version": 1, "skipped": False, "by": by, "items": []}
     res = resolve(db, v, structure(db, v))
     ensure_playable(res.problems)
     items = freeze(res.items)
     verify_all(items)
-    return {"version": 1, "skipped": False, "items": items}
+    return {"version": 1, "skipped": False, "by": by, "items": items}
 
 
 def verify_all(items: list[dict[str, Any]]) -> None:
@@ -876,16 +880,20 @@ def signature(inserts: dict[str, Any] | None) -> list[list[Any]]:
             i.get("author"),
             i.get("source_url"),
             i.get("title") if i.get("license_code") != "own" or i.get("author") else "",
+            # Nur bei besonderen Lizenzen steht der Nachweis in den Credits (siehe attribution_items)
+            i.get("license_note") or "" if i.get("license_code") == "other" else "",
         ]
         for i in (inserts or {}).get("items", [])
     ]
 
 
 def changed_since(db: Session, v: ScriptVersion, inserts: dict[str, Any] | None) -> bool:
-    if (inserts or {}).get("skipped"):
-        return False  # ausdrücklich ohne Audioressourcen produziert
-    if load_layer(db, v.id, "production").skip_all and not (inserts or {}).get("items"):
-        return False
+    """Würde eine neue Produktion andere Audioressourcen, Reihenfolge oder Nachweise enthalten?"""
+    frozen = inserts or {}
+    if frozen.get("skipped") and frozen.get("by") != "setting":
+        return False  # beim Start ausdrücklich ohne Audioressourcen verlangt
+    if frozen.get("by") != "request" and load_layer(db, v.id, "production").skip_all:
+        return bool(frozen.get("items"))
     return signature(inserts) != signature(current(db, v))
 
 

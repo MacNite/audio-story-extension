@@ -74,7 +74,12 @@ als Bearbeitung gelten kann. Verwendete Dateien mit Nennungspflicht stehen in de
 ## Produzieren, aktualisieren, löschen
 
 * Beim Start wird die geprüfte Abspielfolge mit Prüfsummen **eingefroren**. Fortsetzen und Wiederholen nutzen
-  genau diesen Stand; spätere Änderungen markieren die Produktion als „nicht mehr aktuell“.
+  genau diesen Stand; spätere Änderungen markieren die Produktion als „nicht mehr aktuell“. Dazu gehören auch das
+  Umschalten von „Ohne zusätzliche Audioressourcen produzieren“ und ein geänderter Nachweis, der bei besonderen
+  Lizenzen in den Credits steht. Wer nur beim Start über die API `without_resources` angibt, trifft eine einmalige
+  Wahl – sie gilt unabhängig vom Schalter.
+* Ist eine Änderung an Platzierungen nicht gespeichert, bleibt der Hinweis stehen, bis du sie wiederholst oder
+  verwirfst. Bis dahin starten weder Produktion noch Hörprobe.
 * Ändert sich nur eine Platzierung, wird neu zusammengesetzt, aber nichts neu gesprochen.
 * Fehlt eine eingeplante Datei oder ist sie beschädigt, bricht die Produktion mit einer Meldung ab. Es entsteht
   kein scheinbar vollständiges Hörbuch ohne die Datei; der letzte gültige Export bleibt erhalten.

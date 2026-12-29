@@ -35,8 +35,12 @@ export interface SaveActions {
   run: <T>(key: string, fn: () => Promise<T>) => Promise<T | undefined>
   /** Wiederholt alle fehlgeschlagenen Speichervorgänge. */
   retryAll: () => void
+  /** Wiederholt nur die fehlgeschlagenen Speichervorgänge, deren Schlüssel passt. */
+  retryWhere: (match: (key: string) => boolean) => void
   /** Verwirft einen gemerkten Fehler, z. B. wenn die Eingabe auf den gespeicherten Stand zurückgesetzt wurde. */
   dismiss: (key: string) => void
+  /** Verwirft alle gemerkten Fehler, deren Schlüssel passt. */
+  dismissWhere: (match: (key: string) => boolean) => void
   /** Hinterlegt die Flush-Funktion eines Feldes; Rückgabe meldet es wieder ab. */
   register: (id: string, flush: () => unknown) => () => void
   /** Meldet, ob ein Feld Eingaben hat, deren verzögertes Speichern noch aussteht. */
@@ -101,8 +105,10 @@ export class SaveCoordinator implements SaveActions {
     }
   }
 
-  retryAll = (): void => {
-    for (const [key, f] of [...this.failed]) void this.run(key, f.fn)
+  retryAll = (): void => this.retryWhere(() => true)
+
+  retryWhere = (match: (key: string) => boolean): void => {
+    for (const [key, f] of [...this.failed]) if (match(key)) void this.run(key, f.fn)
   }
 
   dismiss = (key: string): void => {
@@ -111,6 +117,10 @@ export class SaveCoordinator implements SaveActions {
     // Noch laufende ältere Versuche dürfen den Fehler nicht wieder eintragen
     this.attempts.set(key, (this.attempts.get(key) ?? 0) + 1)
     this.emit()
+  }
+
+  dismissWhere = (match: (key: string) => boolean): void => {
+    for (const key of [...this.failed.keys()]) if (match(key)) this.dismiss(key)
   }
 
   register = (id: string, flush: () => unknown): (() => void) => {

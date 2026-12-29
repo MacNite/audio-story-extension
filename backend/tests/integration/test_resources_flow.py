@@ -364,6 +364,53 @@ def test_without_resources_and_frozen_choice(api: Any, book: dict[str, Any]) -> 
     assert order_of(view) == ["<kap1>", "<kap2>", "<kap3>"] and len(order_of(view, "script")) == 8
     with_res = start(api, pid, vid, without_resources=False)
     assert with_res["id"] != p["id"] and with_res["det"]["resources"]["count"] == 5
+    assert with_res["det"]["stale_reasons"] == [], "beim Start ausdrücklich mit Ressourcen verlangt"
+
+
+def test_switching_resources_off_or_on_marks_productions_stale(api: Any, book: dict[str, Any]) -> None:
+    pid, vid = book["pid"], book["vid"]
+    full = start(api, pid, vid)
+    assert full["det"]["stale_reasons"] == []
+    save(api, vid, "production", skip_all=True)
+    assert "Audioressourcen" in " ".join(_det(api, full["id"])["stale_reasons"])
+    step = api.get(f"/api/projects/{pid}")["steps"][6]
+    assert step["status"] == "veraltet" and step["stale"]
+    api.post(f"/api/productions/{full['id']}/update", expect=409)
+    bare = start(api, pid, vid)
+    assert bare["id"] != full["id"] and bare["det"]["resources"]["skipped"]
+    assert bare["det"]["stale_reasons"] == [] and bare["result"]["rendered"] == 0
+    # Schalter zurück: jetzt passt wieder die erste Produktion, nicht die ohne Ressourcen
+    save(api, vid, "production", skip_all=False)
+    assert _det(api, full["id"])["stale_reasons"] == []
+    assert "Audioressourcen" in " ".join(_det(api, bare["id"])["stale_reasons"])
+
+
+def test_changed_license_proof_marks_production_stale(api: Any, book: dict[str, Any]) -> None:
+    pid, vid, intro = book["pid"], book["vid"], book["ids"]["Intro"]
+    api.patch(f"/api/resources/{intro}", {"license_note": "Nur für mich"})
+    first = start(api, pid, vid)
+    api.patch(f"/api/resources/{intro}", {"license_note": "Andere Notiz"})
+    assert _det(api, first["id"])["stale_reasons"] == [], "Notiz zur eigenen Datei steht in keinem Export"
+    api.patch(f"/api/resources/{intro}", {"license_code": "other", "license_note": "Rechnung 17"})
+    second = start(api, pid, vid)
+    assert second["id"] != first["id"] and second["det"]["stale_reasons"] == []
+    api.patch(f"/api/resources/{intro}", {"license_note": "Rechnung 18"})
+    assert "Audioressourcen" in " ".join(_det(api, second["id"])["stale_reasons"])
+    third = start(api, pid, vid)
+    assert third["id"] != second["id"] and third["result"]["rendered"] == 0, "nichts neu gesprochen"
+
+
+def test_order_rejects_outdated_base(api: Any, book: dict[str, Any]) -> None:
+    pid = book["pid"]
+    url = f"/api/projects/{pid}/resources/order"
+    ids = [r["id"] for r in api.get(f"/api/projects/{pid}/resources")["resources"]]
+    first, second = ids[::-1], [*ids[1:], ids[0]]
+    api.post(url, {"ids": first, "base": ids})
+    err = api.post(url, {"ids": second, "base": ids}, expect=409)
+    assert "inzwischen" in err["message"]
+    assert [r["id"] for r in api.get(f"/api/projects/{pid}/resources")["resources"]] == first
+    api.post(url, {"ids": second, "base": first})
+    api.post(url, {"ids": ids})  # ältere Oberfläche ohne Ausgangsstand
 
 
 def test_single_chapter_and_no_resources(api: Any) -> None:

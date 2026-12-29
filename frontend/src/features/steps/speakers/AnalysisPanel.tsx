@@ -3,7 +3,7 @@ import { AlertTriangle, AudioLines, Play, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { speakerApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
-import type { DiarizeOptions, DiarizePreset, Source, SpeakerOverview, SpeakerSource } from '../../../api/types'
+import type { DiarizeOptions, DiarizePreset, DiarizePreview, Source, SpeakerOverview, SpeakerSource } from '../../../api/types'
 import { InlineJob } from '../../../components/jobs/JobCard'
 import { usePlayer } from '../../../components/player/PlayerContext'
 import { Badge } from '../../../components/ui/Badge'
@@ -20,19 +20,26 @@ import { useAnalysisForm } from './useAnalysisForm'
 export function AnalysisFields({ form, analysis }: { form: ReturnType<typeof useAnalysisForm>; analysis: SpeakerOverview['analysis'] }) {
   const info = analysis.presets.find((p) => p.key === form.preset)
   const missing = analysis.presets.filter((p) => !p.installed)
+  // Eigenes Modell in der Serverkonfiguration: bleibt wählbar, solange das Projekt keine Stufe gespeichert hat
+  const custom = !analysis.preset && !analysis.default.preset && analysis.default.installed ? analysis.default : null
+  const help = info
+    ? `${info.help} Modell: ${info.model}.`
+    : custom
+      ? `Auf dem Server eingestellt. Modell: ${custom.model}.`
+      : 'Noch kein Modell installiert – siehe Einrichtung.'
   return (
     <div className="w-full space-y-4 text-left text-fg">
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="Genauigkeit" help={info ? `${info.help} Modell: ${info.model}.` : 'Noch kein Modell installiert – siehe Einrichtung.'}>
+        <Field label="Genauigkeit" help={help}>
           {({ id, describedBy }) => (
             <Select
               id={id}
               aria-describedby={describedBy}
               value={form.preset ?? ''}
-              onChange={(e) => form.setPicked(e.target.value as DiarizePreset)}
+              onChange={(e) => form.setPicked((e.target.value || null) as DiarizePreset | null)}
               data-testid="diarize-preset"
             >
-              {form.preset ? null : <option value="">Kein Modell installiert</option>}
+              {custom ? <option value="">Servereinstellung</option> : form.preset ? null : <option value="">Kein Modell installiert</option>}
               {analysis.presets.map((p) => (
                 <option key={p.key} value={p.key} disabled={!p.installed}>
                   {p.label}
@@ -106,20 +113,27 @@ export function RediarizeDialog({
 }) {
   const form = useAnalysisForm(analysis)
   const [only, setOnly] = useState('')
-  const [reopen, setReopen] = useState(false)
+  // Freigabe zum Überschreiben geleerter Abschnitte: gilt nur für genau die Vorschau, zu der sie erteilt wurde
+  const [approved, setApproved] = useState<DiarizePreview | null>(null)
   const preview = useQuery({
     queryKey: qk.diarizePreview(projectId, only),
     queryFn: () => speakerApi.diarizePreview(projectId, only ? [only] : undefined),
     enabled: open,
   })
   const p = preview.data
+  const current = p && !preview.isFetching && !preview.error ? p : null
+  const reopen = !!p?.empty_segments && approved === p
+  const change = (o: boolean) => {
+    setApproved(null)
+    onOpenChange(o)
+  }
   return (
     <ConfirmDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={change}
       title={first ? 'Sprecher automatisch erkennen?' : 'Sprecher neu erkennen?'}
       confirmLabel={first ? 'Erkennen' : 'Neu erkennen'}
-      confirmDisabled={!form.options}
+      confirmDisabled={!form.options || !current}
       testId="rediarize-dialog"
       onConfirm={() => onStart({ ...form.options, reopen_empty: reopen, ...(only ? { source_ids: [only] } : {}) })}
     >
@@ -138,7 +152,7 @@ export function RediarizeDialog({
           {p.empty_segments ? (
             <Checkbox
               checked={reopen}
-              onCheckedChange={setReopen}
+              onCheckedChange={(on) => setApproved(on ? p : null)}
               testId="reopen-empty"
               label={`${plural(p.empty_segments, 'von Hand geleerten Abschnitt', 'von Hand geleerte Abschnitte')} wieder automatisch zuordnen (sonst bleiben sie leer)`}
             />
@@ -149,7 +163,10 @@ export function RediarizeDialog({
       {sources.length > 1 ? (
         <Field label="Welche Folgen?">
           {({ id }) => (
-            <Select id={id} value={only} onChange={(e) => setOnly(e.target.value)}>
+            <Select id={id} value={only} onChange={(e) => {
+                setApproved(null)
+                setOnly(e.target.value)
+              }}>
               <option value="">Alle Folgen</option>
               {sources.map((s) => (
                 <option key={s.id} value={s.id}>

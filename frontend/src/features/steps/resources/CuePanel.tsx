@@ -461,12 +461,15 @@ export function CuePanel({
   const navigate = useNavigate()
   const lib = useQuery({ queryKey: resourceKeys.list(projectId), queryFn: () => resourceApi.list(projectId) })
   const cues = useCueOverview(projectId, versionId)
-  const { change, error } = useCueLayer(projectId, versionId, layer)
+  const { change, error, retry, discard } = useCueLayer(projectId, versionId, layer)
   const [dialog, setDialog] = useState<DialogState | null>(null)
   const [reset, setReset] = useState(false)
   const data = cues.data
   const resources = lib.data?.resources ?? []
   const production = layer === 'production'
+  const saveError = error ? (
+    <ErrorBox compact message={`Änderung nicht gespeichert: ${error.message}`} hint={error.hint} onRetry={retry} onDiscard={discard} />
+  ) : null
   const heading = production ? 'Audioressourcen & Abspielreihenfolge' : 'Audioressourcen'
   const titleId = `cue-panel-${layer}`
 
@@ -571,7 +574,7 @@ export function CuePanel({
           <Music2 className="size-5 text-accent-text" aria-hidden /> {heading}
         </h2>
         <p className="text-sm text-muted">{intro}</p>
-        {error ? <ErrorBox compact message={error.message} hint={error.hint} /> : null}
+        {saveError}
         {body}
       </section>
     )
@@ -593,7 +596,7 @@ export function CuePanel({
         <div className="mt-3 space-y-3">
           <p className="text-sm text-muted">{intro}</p>
           {!editable ? <p className="text-sm text-muted">Diese Fassung ist schreibgeschützt. Für die Produktion lässt sich alles in Schritt 7 anpassen.</p> : null}
-          {error ? <ErrorBox compact message={error.message} hint={error.hint} /> : null}
+          {saveError}
           {body}
         </div>
       </details>

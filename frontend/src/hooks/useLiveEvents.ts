@@ -1,5 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
+import { CLIENT_ID } from '../api/client'
 import { jobApi } from '../api/endpoints'
 import { qk } from '../api/keys'
 import type { Job, LiveEvent } from '../api/types'
@@ -11,13 +12,14 @@ const GLOBAL_KINDS = new Set(['model_download_asr', 'model_download_tts', 'ollam
 /**
  * Live-Ereignisse (SSE) für ein Projekt oder global. Bei wiederholten Fehlern Rückfall auf
  * Abfragen alle 3 s. Abgeschlossene Aufträge und Projektänderungen laden die betroffenen
- * Daten neu (alle Abfragen mit Präfix ['p', projectId]).
+ * Daten neu (alle Abfragen mit Präfix ['p', projectId]). Eigene Änderungen dieses Tabs sind schon bekannt.
  */
 export function useLiveEvents(projectId: string | null): LiveMode {
   const qc = useQueryClient()
   const [mode, setMode] = useState<LiveMode>(() => (typeof EventSource === 'undefined' ? 'polling' : 'connecting'))
   const lastStatus = useRef(new Map<string, string>())
   const prevActive = useRef<Set<string> | null>(null)
+  const lastChange = useRef<string | null>(null)
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -52,16 +54,22 @@ export function useLiveEvents(projectId: string | null): LiveMode {
           if (GLOBAL_KINDS.has(job.kind)) invalidate(null)
         }
       } else if (ev.type === 'project') {
+        if ((ev.data as { origin?: string } | null)?.origin === CLIENT_ID) return
         invalidate(ev.project_id ?? projectId)
       }
     }
 
     const onPoll = async () => {
-      const active = await jobApi.list(projectId, { active: true, limit: 50 })
+      const [active, change] = await Promise.all([
+        jobApi.list(projectId, { active: true, limit: 50 }),
+        projectId ? jobApi.changes(projectId) : null,
+      ])
       for (const j of active) upsertJob(qc, j)
       const ids = new Set(active.map((j) => j.id))
       const prev = prevActive.current
-      const changed = !prev || prev.size !== ids.size || [...prev].some((id) => !ids.has(id))
+      const revision = change?.revision ?? ''
+      const changed = !prev || prev.size !== ids.size || [...prev].some((id) => !ids.has(id)) || revision !== lastChange.current
+      lastChange.current = revision
       prevActive.current = ids
       if (changed) {
         if (projectId) void qc.invalidateQueries({ queryKey: ['p', projectId] })

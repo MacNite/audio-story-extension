@@ -2,6 +2,7 @@ import { readCookie } from '../lib/cookies'
 
 export const CSRF_COOKIE = 'hoerwerk_csrf'
 export const CSRF_HEADER = 'X-CSRF-Token'
+export const CLIENT_HEADER = 'X-Client-Id'
 const UNSAFE = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 /** Fehler der API mit verständlicher Meldung und Abhilfe (Backend liefert `{message, hint}`). */
@@ -22,6 +23,9 @@ export class ApiError extends Error {
     return this.status === 0
   }
 }
+
+/** Zufällige Kennung dieses Tabs: Live-Ereignisse zu eigenen Änderungen lösen hier kein Neuladen aus. */
+export const CLIENT_ID = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('')
 
 let csrfFallback: string | null = null
 let unauthorizedHandler: (() => void) | null = null
@@ -68,6 +72,7 @@ export function buildHeaders(method: string, opts: RequestOptions): Record<strin
   if (UNSAFE.has(method)) {
     const token = csrfToken()
     if (token) headers[CSRF_HEADER] = token
+    headers[CLIENT_HEADER] = CLIENT_ID
   }
   return headers
 }

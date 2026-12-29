@@ -57,7 +57,8 @@ const library = async () => (await api.get<{ resources: Resource[] }>(`/api/proj
 const sequence = () => page.getByTestId('sequence-insert').locator('p.font-semibold').allTextContents()
 
 test.beforeAll(async ({ browser }) => {
-  page = await browser.newPage()
+  // Eigener Kontext statt browser.newPage(): nur so lässt sich ein zweiter Tab derselben Sitzung öffnen
+  page = await (await browser.newContext()).newPage()
   api = new Api(page)
   await login(page)
   await page.getByRole('button', { name: `Weiterarbeiten an ${PROJECT_TITLE}` }).click()
@@ -70,7 +71,7 @@ test.beforeAll(async ({ browser }) => {
 })
 
 test.afterAll(async () => {
-  await page?.close()
+  await page?.context().close()
 })
 
 test('Schritt 1: Audioressourcen hochladen, beschreiben und Rechte bestätigen', async () => {
@@ -207,4 +208,24 @@ test('Übergang anhören und vollständig produzieren', async () => {
   for (const kind of ['m4b', 'mp3_full', 'wav_master']) expect(full[0].exports.some((e) => e.kind === kind)).toBe(true)
   await expect(page.getByTestId('production-card').first()).toContainText(`mit ${planned} Einspielungen`)
   await shot(page, '23-produktion-mit-audioressourcen')
+})
+
+test('Umschalten auf „ohne“ macht die Produktion veraltet – auch in einem zweiten Tab', async () => {
+  const other = await page.context().newPage()
+  await other.goto(`/projekte/${projectId}/schritt/produktion`)
+  const card = other.getByTestId('production-card').first()
+  await expect(card).toBeVisible()
+  await expect(card.getByText('Nicht mehr aktuell')).toHaveCount(0)
+  await expect(other.getByTestId('without-resources')).not.toBeChecked()
+
+  await page.getByTestId('without-resources').click()
+  await expect(page.getByTestId('production-card').first().getByText('Nicht mehr aktuell')).toBeVisible()
+  // Ohne Neuladen und ohne Fokuswechsel, allein durch das Live-Ereignis
+  await expect(other.getByTestId('without-resources')).toBeChecked()
+  await expect(card.getByText('Nicht mehr aktuell')).toBeVisible()
+
+  await other.getByTestId('without-resources').click()
+  await expect(page.getByTestId('without-resources')).not.toBeChecked()
+  await expect(page.getByTestId('production-card').first().getByText('Nicht mehr aktuell')).toHaveCount(0)
+  await other.close()
 })
