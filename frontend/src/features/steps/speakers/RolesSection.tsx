@@ -12,11 +12,13 @@ import { Button, IconButton } from '../../../components/ui/Button'
 import { ConfirmDialog } from '../../../components/ui/ConfirmDialog'
 import { Dialog } from '../../../components/ui/Dialog'
 import { ErrorBox } from '../../../components/ui/ErrorBox'
-import { Checkbox, Field, Input, Segmented, Textarea } from '../../../components/ui/Field'
+import { Field, Input, Segmented, Textarea } from '../../../components/ui/Field'
 import { isActive } from '../../../hooks/useJobs'
 import { useSave } from '../../../hooks/useSave'
 import { cn } from '../../../lib/cn'
+import { SpeakerPicker } from './SpeakerPicker'
 import { EVIDENCE_LABEL, supportLabel } from './speakerLogic'
+import { useRoleSpeakers } from './useRoleSpeakers'
 
 const KIND_OPTIONS = [
   { value: 'character' as const, label: 'Figur' },
@@ -59,6 +61,7 @@ function RoleCard({ projectId, role, speakers }: { projectId: string; role: Role
       void qc.invalidateQueries({ queryKey: qk.steps(projectId) })
     })
   }
+  const selection = useRoleSpeakers(projectId, role)
   const name = useAutosaveText(role.name, (v) => patch({ name: v }, 'name'))
   const desc = useAutosaveText(role.description, (v) => patch({ description: v }, 'desc'))
   const confirm = useMutation({
@@ -116,30 +119,18 @@ function RoleCard({ projectId, role, speakers }: { projectId: string; role: Role
         aria-label={`Beschreibung der Rolle ${role.name}`}
         className="min-h-[3rem] text-sm"
       />
-      <fieldset>
-        <legend className="hw-label">Gesprochen von (Sprecher)</legend>
-        <div className="flex flex-wrap gap-x-4 gap-y-2">
-          {speakers.map((s) => (
-            <Checkbox
-              key={s.id}
-              checked={role.speaker_ids.includes(s.id)}
-              onCheckedChange={(v) =>
-                void patch(
-                  { speaker_ids: v ? [...role.speaker_ids, s.id] : role.speaker_ids.filter((x) => x !== s.id) },
-                  'speakers',
-                )
-              }
-              label={
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="size-2.5 rounded-full" style={{ backgroundColor: s.color }} aria-hidden />
-                  {s.name} <span className="text-xs text-subtle">({s.source_name})</span>
-                </span>
-              }
-            />
-          ))}
-          {!speakers.length ? <p className="text-sm text-muted">Noch keine Sprecher erkannt.</p> : null}
+      <SpeakerPicker speakers={speakers} value={selection.ids} onToggle={selection.toggle} />
+      {selection.error ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-danger" data-testid="role-speakers-error">
+          <span className="min-w-0 flex-1">Sprecher nicht gespeichert: {selection.error.message}</span>
+          <Button size="sm" variant="secondary" onClick={selection.retry}>
+            Erneut speichern
+          </Button>
+          <Button size="sm" variant="ghost" onClick={selection.discard}>
+            Verwerfen
+          </Button>
         </div>
-      </fieldset>
+      ) : null}
       {role.evidence.length ? (
         <div className="rounded-lg border border-line bg-surface-2 p-3">
           <p className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-muted">
@@ -250,19 +241,11 @@ function NewRoleDialog({ projectId, speakers, open, onOpenChange }: { projectId:
           <Segmented label="Art der Rolle" value={kind} options={KIND_OPTIONS} onChange={setKind} />
         </div>
         <Field label="Beschreibung (optional)">{({ id }) => <Textarea id={id} value={desc} onChange={(e) => setDesc(e.target.value)} rows={2} />}</Field>
-        <fieldset>
-          <legend className="hw-label">Gesprochen von</legend>
-          <div className="flex flex-wrap gap-x-4 gap-y-2">
-            {speakers.map((s) => (
-              <Checkbox
-                key={s.id}
-                checked={ids.includes(s.id)}
-                onCheckedChange={(v) => setIds((prev) => (v ? [...prev, s.id] : prev.filter((x) => x !== s.id)))}
-                label={`${s.name} (${s.source_name})`}
-              />
-            ))}
-          </div>
-        </fieldset>
+        <SpeakerPicker
+          speakers={speakers}
+          value={ids}
+          onToggle={(id, v) => setIds((prev) => (v ? [...prev.filter((x) => x !== id), id] : prev.filter((x) => x !== id)))}
+        />
         {create.error ? <ErrorBox error={create.error} compact /> : null}
         <button type="submit" className="hidden" />
       </form>

@@ -391,14 +391,58 @@ def run(api: Api) -> None:
         "attachment" not in au.headers.get("content-disposition", ""),
     )
 
+    def reference_voice(role: dict[str, Any]) -> dict[str, Any]:
+        """Referenzstimme aus der empfohlenen Hörprobe der Rolle (Einwilligung, Version, Bestätigung)."""
+        basis = api.get(f"/api/projects/{pid}/voices")["role_basis"][role["id"]]
+        chosen = next(x for x in basis["clips"] if x["id"] == basis["suggested_clip_id"])
+        voice = api.post(
+            f"/api/projects/{pid}/voices",
+            {"name": f"{role['name']} (Referenz)", "kind": "reference", "role_id": role["id"]},
+        )
+        api.post(
+            f"/api/voices/{voice['id']}/consent",
+            {
+                "statement": consent_statement,
+                "scope": "Nur dieses Projekt",
+                "speaker_id": chosen["speaker_id"],
+            },
+        )
+        made = api.post(f"/api/voices/{voice['id']}/versions", {"clip_id": chosen["id"]})
+        api.post(f"/api/voice-versions/{made['version_id']}/confirm")
+        version = next(x for x in made["voice"]["versions"] if x["id"] == made["version_id"])
+        return {"origin": version["origin"], "clip": chosen, "basis": version["basis"]}
+
     lena = by_name["Lena"]
+    # Lena hat Hörproben aus Schritt 3: kein Stimmdesign, auch nicht direkt über die API
+    r = api.c.post(
+        f"/api/projects/{pid}/voices",
+        json={"name": "Lena (Design)", "kind": "design", "role_id": lena["id"]},
+        headers={"X-CSRF-Token": api.csrf},
+    )
+    ok(
+        "Stimmdesign trotz Hörprobe abgelehnt",
+        r.status_code == 409 and r.json().get("code") == "reference_required",
+        r.text,
+    )
+    made = reference_voice(lena)
+    ok(
+        "Referenzstimme stammt nachvollziehbar aus der Hörprobe der Rolle",
+        made["origin"]["clip_id"] == made["clip"]["id"]
+        and made["clip"]["speaker_id"] in lena["speaker_ids"]
+        and made["basis"]["status"] == "current",
+        made,
+    )
+
+    # Stimmdesign bleibt für Rollen ohne Hörprobe möglich (Rolle nur für diese Prüfung)
+    extra_role = api.post(f"/api/projects/{pid}/roles", {"name": "Fischerin", "kind": "character"})
     v_des = api.post(
-        f"/api/projects/{pid}/voices", {"name": "Lena (neu)", "kind": "design", "role_id": lena["id"]}
+        f"/api/projects/{pid}/voices",
+        {"name": "Fischerin (neu)", "kind": "design", "role_id": extra_role["id"]},
     )
     d = api.wait(
         api.post(
             f"/api/voices/{v_des['id']}/design",
-            {"instruct": "Junge Frau, warm, klar", "text": "Hallo, ich bin Lena.", "count": 2},
+            {"instruct": "Junge Frau, warm, klar", "text": "Hallo, ich bin die Fischerin.", "count": 2},
         ),
         "Stimmdesign",
     )
@@ -414,13 +458,19 @@ def run(api: Api) -> None:
     dv = next(x for x in sel["voice"]["versions"] if x["id"] == sel["version_id"])
     ok(
         "Design wird als Referenz mit exaktem Text übernommen",
-        dv.get("ref_text") == "Hallo, ich bin Lena.",
+        dv.get("ref_text") == "Hallo, ich bin die Fischerin.",
         dv,
     )
     api.post(f"/api/voice-versions/{dv['id']}/confirm")
+    api.req("DELETE", f"/api/voices/{v_des['id']}")
+    api.req("DELETE", f"/api/roles/{extra_role['id']}")
 
     others = [r for r in roles if r["name"] not in ("Erzähler", "Lena")]
+    role_basis = api.get(f"/api/projects/{pid}/voices")["role_basis"]
     for r_ in others:
+        if role_basis[r_["id"]]["required"]:
+            reference_voice(r_)
+            continue
         v_std = api.post(
             f"/api/projects/{pid}/voices",
             {"name": f"{r_['name']} (Standard)", "kind": "standard", "role_id": r_["id"]},

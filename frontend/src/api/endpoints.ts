@@ -142,7 +142,7 @@ export const projectApi = {
   ) => api.post<Project>('/api/projects', { title, description, visibility, kind, ...(sound ? { sound } : {}) }),
   patch: (
     id: string,
-    body: Partial<Pick<Project, 'title' | 'description' | 'last_step' | 'visibility' | 'kind'>> & {
+    body: Partial<Pick<Project, 'title' | 'description' | 'last_step' | 'visibility' | 'kind' | 'source_mode' | 'existing_roles_only'>> & {
       meta?: Record<string, string>
     },
   ) =>

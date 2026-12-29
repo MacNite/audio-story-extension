@@ -76,6 +76,7 @@ PROJECT_VISIBILITY = ("private", "shared")
 # Hörbuch: bisheriger Ablauf (Soundstudio standardmäßig aus); Hörspiel: Szenen, Geräusche, Atmosphäre
 PROJECT_KINDS = ("audiobook", "radio_play")
 SPEAKER_MODES = ("one_to_one", "separate")
+SOURCE_MODES = ("separate_books", "same_book_chapters")
 
 
 class AuthSession(Base):
@@ -115,6 +116,13 @@ class Project(Base):
     visibility: Mapped[str] = mapped_column(String(16), default="private", server_default="private")
     # "audiobook" | "radio_play" – Altprojekte sind Hörbücher
     kind: Mapped[str] = mapped_column(String(16), default="audiobook", server_default="audiobook")
+    # Quellenart: "separate_books" (jede Datei ein eigenes Werk) | "same_book_chapters" (alle Dateien sind
+    # Kapitel eines Werks in der festgelegten Reihenfolge). Nur Textkontext, kein Beleg für gleiche Stimmen.
+    source_mode: Mapped[str] = mapped_column(
+        String(24), default="separate_books", server_default="separate_books"
+    )
+    # Schritt 5: Text-KI, externer Chat und Importe dürfen nur bestätigte vorhandene Rollen verwenden
+    existing_roles_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     # Altwert „Höchstzahl erkannter Sprecher“: nur noch Richtwert, führt nie zu Zusammenlegungen
     max_speakers: Mapped[int | None] = mapped_column(Integer)
     # Erwartete Sprecherzahl je Quelle (Hinweis bei Abweichung); None = keine Angabe

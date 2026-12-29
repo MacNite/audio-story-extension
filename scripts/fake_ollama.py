@@ -44,6 +44,12 @@ PATHS: dict[str, int] = {}
 KNOWN_NAMES = ["Lena", "Johann", "Kapitän", "Möwe"]
 
 
+def _allowed(system: str) -> list[str] | None:
+    """Abschließende Rollenliste („Nur vorhandene Rollen verwenden“) – sonst None."""
+    m = re.search(r"Zulässige Rollen \(abschließend\): (.*?)\. (?:Es gibt|Nur diese)", system)
+    return [r.strip() for r in m.group(1).split(";")] if m else None
+
+
 def _data(text: str) -> str:
     m = re.findall(r"<<<QUELLE>>>\n(.*?)\n<<<ENDE>>>", text, re.S)
     return "\n".join(m) if m else text
@@ -100,7 +106,8 @@ def notes(system: str, user: str) -> dict[str, Any]:
     src = ref.group(1) if ref else ""
     data = _data(user)
     sents = _sentences(data)
-    names = [n for n in KNOWN_NAMES if n in data]
+    limit = _allowed(system)
+    names = [n for n in KNOWN_NAMES if n in data and (limit is None or n in limit)]
 
     # Wie ein echtes Modell: zusammenfassen statt wörtlich zitieren (nur kurze Anfänge übernehmen)
     def gist(s: str) -> str:
@@ -121,16 +128,18 @@ def notes(system: str, user: str) -> dict[str, Any]:
     }
 
 
-def bible(user: str) -> dict[str, Any]:
+def bible(system: str, user: str) -> dict[str, Any]:
     data = _data(user)
-    names = [n for n in KNOWN_NAMES if n in data] or ["Erzähler"]
+    limit = _allowed(system)
+    names = [n for n in KNOWN_NAMES if n in data and (limit is None or n in limit)]
+    names = names or (limit[:1] if limit else ["Erzähler"])
     return {
         "premise": "Eine Familiengeschichte rund um einen rätselhaften Leuchtturm an der Küste.",
         "setting": "Das Küstendorf Sandvik mit Hafen, Fähre und altem Leuchtturm.",
         "tone": "ruhig, geheimnisvoll",
         "characters": [{"name": n, "description": "Figur aus den Quellen."} for n in names],
         "relationships": [{"a": "Lena", "b": "Johann", "relation": "Enkelin und Großvater"}]
-        if "Lena" in names
+        if "Lena" in names and (limit is None or "Johann" in limit)
         else [],
         "events": [{"description": "Lena findet das Logbuch ihres Großvaters.", "source_ref": "Buch 1"}],
         "open_threads": [
@@ -175,7 +184,8 @@ def outline(system: str, user: str) -> dict[str, Any]:
         "logline": "Lena folgt der Spur des erloschenen Lichts.",
         "chapters": chapters,
     }
-    # Nur wenn die Vorlage es verlangt: eine neue Figur (Rückkopplung zur Besetzung testen)
+    # Nur wenn die Vorlage es verlangt: eine neue Figur (Rückkopplung zur Besetzung testen). Das geschieht
+    # auch entgegen einer Rollenbegrenzung – so prüfen Tests, dass der Server die Antwort ablehnt.
     if "neue figur" in user.lower() and "Greta Holm" not in names:
         result["new_characters"] = [
             {"name": "Greta Holm", "description": "Hafenmeisterin, um die sechzig, resolut, raue Stimme."}
@@ -337,7 +347,7 @@ def answer(title: str, system: str, user: str) -> str:
     if title == "KapitelNotizen":
         return json.dumps(notes(system, user), ensure_ascii=False)
     if title == "Serienbibel":
-        return json.dumps(bible(user), ensure_ascii=False)
+        return json.dumps(bible(system, user), ensure_ascii=False)
     if title == "Handlungsplan":
         return json.dumps(outline(system, user), ensure_ascii=False)
     if title == "Szene":

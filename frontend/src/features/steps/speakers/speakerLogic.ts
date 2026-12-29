@@ -91,3 +91,20 @@ export function rangeSelect(segs: TimelineSegment[], anchorId: string, targetId:
   const lane = segs[j].speaker_id
   return segs.slice(Math.min(i, j), Math.max(i, j) + 1).filter((s) => s.speaker_id === lane).map((s) => s.id)
 }
+
+/** Kurzfassung einer Sprecherauswahl für den eingeklappten Zustand. */
+export function speakerSummary(names: string[]): string {
+  if (!names.length) return 'Keine Sprecher zugeordnet'
+  return names.length === 1 ? names[0] : `${names[0]} · +${names.length - 1}`
+}
+
+/** Alle Suchwörter müssen im Namen oder in der Quelle vorkommen. */
+export function filterSpeakers<T extends { name: string; source_name: string }>(speakers: T[], query: string): T[] {
+  const words = query.toLocaleLowerCase('de').split(/\s+/).filter(Boolean)
+  return words.length
+    ? speakers.filter((s) => {
+        const hay = `${s.name} ${s.source_name}`.toLocaleLowerCase('de')
+        return words.every((w) => hay.includes(w))
+      })
+    : speakers
+}

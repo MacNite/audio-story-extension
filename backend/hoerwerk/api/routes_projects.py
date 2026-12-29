@@ -9,7 +9,7 @@ from fastapi import APIRouter, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
-from .. import storage
+from .. import events, storage
 from ..access import allow_project, can_manage, require_manage, visible_clause
 from ..config import get_settings
 from ..errors import Conflict, UserFacingError
@@ -26,6 +26,7 @@ COVER_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
 Visibility = Literal["private", "shared"]
 ProjectKind = Literal["audiobook", "radio_play"]
+SourceMode = Literal["separate_books", "same_book_chapters"]
 
 
 class SoundOptionsIn(BaseModel):
@@ -46,6 +47,8 @@ class ProjectIn(BaseModel):
     description: str = Field(default="", max_length=4000)
     visibility: Visibility = "private"
     kind: ProjectKind = "audiobook"
+    source_mode: SourceMode = "separate_books"
+    existing_roles_only: bool = False
     sound: SoundOptionsIn | None = None
 
 
@@ -57,6 +60,8 @@ class ProjectPatch(BaseModel):
     # Nur Eigentümer oder Administration
     visibility: Visibility | None = None
     kind: ProjectKind | None = None
+    source_mode: SourceMode | None = None
+    existing_roles_only: bool | None = None
 
 
 def project_to_dict(
@@ -82,6 +87,8 @@ def project_to_dict(
         "speaker_mode": p.speaker_mode or "separate",
         "visibility": p.visibility,
         "kind": p.kind,
+        "source_mode": p.source_mode,
+        "existing_roles_only": p.existing_roles_only,
         "sound_enabled": bool(sound.enabled) if (sound := db.get(SoundSettings, p.id)) else False,
         "owner": _owner(db, p.owner_id),
         "is_owner": bool(viewer and p.owner_id == viewer.id),
@@ -130,6 +137,8 @@ def create_project(body: ProjectIn, auth: AuthDep, db: DB) -> dict[str, Any]:
         owner_id=auth.user.id,
         visibility=body.visibility,
         kind=body.kind,
+        source_mode=body.source_mode,
+        existing_roles_only=body.existing_roles_only,
     )
     db.add(p)
     db.flush()
@@ -186,7 +195,16 @@ def patch(project_id: str, body: ProjectPatch, auth: AuthDep, db: DB) -> dict[st
             ss.enabled = True
             ss.use_sfx = ss.use_ambience = True
             ss.auto_plan = ss.auto_search = True
+    # Beide Einstellungen ändern keine vorhandenen Inhalte: Serienbibel und Entwürfe werden nur als
+    # veraltet gekennzeichnet, laufende Aufträge verwerfen Ergebnisse mit altem Rollenstand.
+    context_changed = False
+    if body.source_mode is not None and body.source_mode != p.source_mode:
+        p.source_mode, context_changed = body.source_mode, True
+    if body.existing_roles_only is not None and body.existing_roles_only != p.existing_roles_only:
+        p.existing_roles_only, context_changed = body.existing_roles_only, True
     p.updated_at = utcnow()
+    if context_changed:
+        events.project_changed(db, p.id, "script")
     return project_to_dict(db, p, with_steps=True, viewer=auth.user)
 
 

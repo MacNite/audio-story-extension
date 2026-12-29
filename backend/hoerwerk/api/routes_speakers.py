@@ -26,7 +26,7 @@ from ..models import (
 )
 from ..serializers import job_to_dict
 from ..services import assignments as asg
-from ..services import casting, isolation, review
+from ..services import casting, isolation, review, voice_basis
 from ..services import identities as idn
 from ..services import roles as role_svc
 from ..services import speakers as spk
@@ -645,6 +645,8 @@ def patch_role(role_id: str, body: RolePatch, _: AuthDep, db: DB) -> dict[str, A
             v = db.get(VoiceProfile, data["voice_id"])
             if v is None or v.project_id != r.project_id:
                 raise UserFacingError("Stimme gehört nicht zu diesem Projekt.")
+            if v.id != r.voice_id:
+                voice_basis.ensure_role_voice(db, r, v)
         r.voice_id = data["voice_id"] or None
     project_changed(db, r.project_id, "roles")
     return role_to_dict(r)

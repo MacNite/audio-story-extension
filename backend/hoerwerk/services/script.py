@@ -17,6 +17,7 @@ from ..models import (
     ScriptChapter,
     ScriptVersion,
     Segment,
+    SeriesBible,
     Source,
     SourceChapter,
     VoiceProfile,
@@ -283,6 +284,28 @@ SERVER_OUTLINE_KEYS = ("running_summary", "scene_summaries", "chapter_ids", "rem
 GENERATED_ORIGINS = ("llm", "external")
 
 
+def version_stale_reasons(db: Session, v: ScriptVersion) -> list[str]:
+    """Warum eine Fassung auf überholter Grundlage steht. Sie bleibt unverändert: Entwürfe lassen sich neu
+    erzeugen, freigegebene Fassungen als Kopie."""
+    from . import role_policy
+    from .source_context import bible_fingerprint
+
+    outline = v.outline or {}
+    if v.status not in ("draft", "approved") or not outline.get("chapters"):
+        return []
+    out = []
+    bible = db.scalar(select(SeriesBible).where(SeriesBible.project_id == v.project_id))
+    basis = (outline.get("provenance") or {}).get("source_context")
+    if basis is None and bible is not None and v.bible_version == bible.version:
+        basis = bible.input_fingerprint  # Altbestand ohne eigenen Stand
+    if basis and basis != bible_fingerprint(db, v.project_id):
+        out.append("Quellen, Quellenart oder Reihenfolge wurden seit dem Handlungsplan geändert")
+    problem = role_policy.outline_problem(db, v)
+    if problem:
+        out.append(problem)
+    return out
+
+
 def role_ids_by_name(db: Session, project_id: str) -> dict[str, str]:
     return {r.name: r.id for r in db.scalars(select(Role).where(Role.project_id == project_id))}
 
@@ -294,7 +317,21 @@ def apply_outline(
     bible_version: int | None,
     provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Übernimmt einen geprüften Handlungsplan (Modell oder externer Chat) samt Kapiteln."""
+    """Übernimmt einen geprüften Handlungsplan (Modell oder externer Chat) samt Kapiteln.
+
+    Mit „Nur vorhandene Rollen verwenden“ wird unabhängig vom Aufrufer vor jeder Änderung erneut geprüft;
+    es entstehen dann nie Rollen.
+    """
+    from . import casting, role_policy, writing
+
+    policy = role_policy.resolve(db, v.project_id, dict(v.settings or {}))
+    if policy.limit is not None:
+        problems = writing.outline_role_problems(outline_d, policy.limit)
+        if problems:
+            raise role_policy.RoleLimit(
+                "Der Handlungsplan wurde nicht übernommen: " + problems[0] + ".",
+                "Verwende nur vorhandene Rollen oder ergänze sie bewusst in Schritt 3.",
+            )
     vid = v.id
     existing = chapters(db, vid)
     used_scene_ids = set(
@@ -326,20 +363,28 @@ def apply_outline(
         db.add(ch)
         db.flush()
         chapter_ids.append(ch.id)
+    # Stand der Quellen, auf dem die verwendete Serienbibel beruht
+    basis = db.scalar(select(SeriesBible.input_fingerprint).where(SeriesBible.project_id == v.project_id))
     v.outline = {
         **outline_d,
         "chapter_ids": chapter_ids,
         "scene_summaries": {},
         "running_summary": {},
-        "provenance": provenance or {},
+        "provenance": {
+            **(provenance or {}),
+            **({"source_context": basis} if basis else {}),
+            **({role_policy.STAMP: policy.stamp()} if policy.strict else {}),
+        },
     }
     v.bible_version = bible_version
     v.title = str(outline_d.get("title") or v.title)[:200]
     v.updated_at = utcnow()
     # Rückkopplung zur Besetzung: neue Figuren werden Rollen (ohne Stimme → Besetzungsabgleich)
-    from . import casting
-
-    new_roles = casting.ensure_outline_roles(db, v.project_id, outline_d.get("new_characters") or [])
+    new_roles = (
+        []
+        if policy.strict
+        else casting.ensure_outline_roles(db, v.project_id, outline_d.get("new_characters") or [])
+    )
     casting.apply_rule_briefs(db, v.project_id, [r.id for r in new_roles], overwrite=False, only_empty=True)
     return {
         "chapters": len(chapter_ids),
@@ -348,6 +393,22 @@ def apply_outline(
         # nur IDs, keine Namen im Auftragsergebnis
         "new_role_ids": [r.id for r in new_roles],
     }
+
+
+def _scene_roles(db: Session, v: ScriptVersion, scene: Any) -> dict[str, str]:
+    """Rollen-IDs für die Blöcke einer Szene; mit Rollenbegrenzung vor jeder Änderung vollständig geprüft."""
+    from . import role_policy, writing
+
+    policy = role_policy.resolve(db, v.project_id, dict(v.settings or {}))
+    if policy.limit is not None:
+        problems = writing.block_problems(scene.blocks, policy.names, limits=policy.limit)
+        if problems:
+            raise role_policy.RoleLimit(
+                "Die Szene wurde nicht übernommen: " + problems[0] + ".",
+                "Verwende nur vorhandene Rollen oder ergänze sie bewusst in Schritt 3.",
+            )
+        writing.canonical_roles(scene.blocks, policy.names)
+    return policy.ids
 
 
 def new_scene_block(
@@ -400,8 +461,8 @@ def outline_chapter(db: Session, v: ScriptVersion, ci: int) -> ScriptChapter:
 
 def append_scene(db: Session, v: ScriptVersion, ci: int, scene_id: str, scene: Any, origin: str) -> int:
     """Hängt eine neue Szene (``writing.Scene``) an ihr Kapitel an und speichert die Zusammenfassung."""
+    role_ids = _scene_roles(db, v, scene)
     chapter = outline_chapter(db, v, ci)
-    role_ids = role_ids_by_name(db, v.project_id)
     rows = ordered_blocks(db, chapter.id)
     rows += [new_scene_block(v, chapter, scene_id, b, role_ids, origin) for b in scene.blocks]
     for r in rows:
@@ -419,7 +480,7 @@ def replace_scene_text(db: Session, v: ScriptVersion, scene_id: str, scene: Any,
         raise UserFacingError("Szene nicht gefunden.")
     chapter = db.get(ScriptChapter, bl[0].chapter_id)
     assert chapter is not None
-    role_ids = role_ids_by_name(db, v.project_id)
+    role_ids = _scene_roles(db, v, scene)
     new_rows = [new_scene_block(v, chapter, scene_id, b, role_ids, origin) for b in scene.blocks]
     for r in new_rows:
         db.add(r)
@@ -507,8 +568,15 @@ def _role_by_name(db: Session, project_id: str) -> dict[str, Role]:
 
 
 def ensure_narrator(db: Session, project_id: str) -> Role:
+    """Erzählerrolle des Projekts; fehlt sie, wird sie angelegt – außer mit Rollenbegrenzung."""
+    from . import role_policy
     from .speakers import color_for
 
+    if role_policy.is_strict(db, project_id):
+        policy = role_policy.resolve(db, project_id, narrator=True)
+        found = db.get(Role, policy.narrator_id)
+        assert found is not None
+        return found
     r = db.scalar(select(Role).where(Role.project_id == project_id, Role.kind == "narrator"))
     if r:
         return r
@@ -526,6 +594,51 @@ def ensure_narrator(db: Session, project_id: str) -> Role:
     return r
 
 
+def _speaker_name(line: str) -> tuple[str, str] | None:
+    """(Rollenname, Text) einer Zeile „ROLLE: Text“."""
+    m = LINE_ROLE.match(line)
+    return (m.group(1).strip(), m.group(2)) if m and len(m.group(1).split()) <= 3 else None
+
+
+def _import_roles(db: Session, v: ScriptVersion, text: str) -> tuple[Role | None, dict[str, Role]]:
+    """Rollen für einen Manuskriptimport. Mit Rollenbegrenzung wird das ganze Manuskript vorab geprüft:
+    Unbekannte Namen (auch unbestätigte Rollen) lehnen den Import ab, bevor irgendetwas geändert wird."""
+    from . import role_policy, writing
+
+    if not role_policy.is_strict(db, v.project_id):
+        roles = _role_by_name(db, v.project_id)
+        narrator = ensure_narrator(db, v.project_id)
+        roles.setdefault(narrator.name.lower(), narrator)
+        return narrator, roles
+    names: dict[str, str] = {}
+    prose = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or HEADING.match(line) or DIRECTION_LINE.match(line):
+            continue
+        hit = _speaker_name(line)
+        if hit:
+            names.setdefault(writing._norm(hit[0]), hit[0])
+        else:
+            prose = True
+    policy = role_policy.resolve(db, v.project_id, dict(v.settings or {}), narrator=prose)
+    canon = {writing._norm(n): rid for n, rid in policy.ids.items()}
+    unknown = [n for key, n in names.items() if key not in canon]
+    if unknown:
+        raise role_policy.RoleLimit(
+            "Das Manuskript enthält Namen, die keine bestätigte vorhandene Rolle sind: "
+            + ", ".join(unknown[:5])
+            + (" …" if len(unknown) > 5 else ""),
+            "Benenne sie im Manuskript um, lege die Rollen bewusst in Schritt 3 an oder schalte „Nur "
+            "vorhandene Rollen verwenden“ aus. Es wurde nichts übernommen.",
+        )
+    found = {name.lower(): db.get(Role, canon[key]) for key, name in names.items()}
+    return (
+        db.get(Role, policy.narrator_id) if policy.narrator_id else None,
+        {k: r for k, r in found.items() if r is not None},
+    )
+
+
 def import_manuscript(db: Session, v: ScriptVersion, text: str) -> dict[str, int]:
     """Importiert ein Manuskript (TXT/Markdown). Zeilen `ROLLE: Text` werden Rollen zugeordnet,
     `[Regie]` bzw. `(Regie: …)` werden zu Regieanweisungen. Der Inhalt gilt als Daten."""
@@ -534,9 +647,7 @@ def import_manuscript(db: Session, v: ScriptVersion, text: str) -> dict[str, int
     ensure_editable(v)
     if len(text) > 2_000_000:
         raise UserFacingError("Das Manuskript ist zu groß (max. 2 MB Text).")
-    roles = _role_by_name(db, v.project_id)
-    narrator = ensure_narrator(db, v.project_id)
-    roles.setdefault(narrator.name.lower(), narrator)
+    narrator, roles = _import_roles(db, v, text)
     chapter: ScriptChapter | None = None
     created_roles = 0
     n_blocks = 0
@@ -549,6 +660,7 @@ def import_manuscript(db: Session, v: ScriptVersion, text: str) -> dict[str, int
             return
         if chapter is None:
             chapter = add_chapter(db, v, "Kapitel 1")
+        assert narrator is not None  # Fließtext verlangt vorab eine Erzählerrolle
         add_block(
             db,
             v,
@@ -576,10 +688,10 @@ def import_manuscript(db: Session, v: ScriptVersion, text: str) -> dict[str, int
             flush_para()
             pending_direction = (pending_direction + " " + d.group(1)).strip()
             continue
-        m = LINE_ROLE.match(line)
-        if m and len(m.group(1).split()) <= 3:
+        hit = _speaker_name(line)
+        if hit:
             flush_para()
-            name = m.group(1).strip()
+            name, body = hit
             role = roles.get(name.lower())
             if role is None:
                 role = Role(
@@ -596,7 +708,6 @@ def import_manuscript(db: Session, v: ScriptVersion, text: str) -> dict[str, int
                 created_roles += 1
             if chapter is None:
                 chapter = add_chapter(db, v, "Kapitel 1")
-            body = m.group(2)
             inline_dir = " ".join(x.strip("[]") for x in BRACKET_RE.findall(body))
             add_block(
                 db,
@@ -627,11 +738,11 @@ def import_transcripts(db: Session, v: ScriptVersion, *, unclear_to_narrator: bo
     Die Rolle am Abschnitt hat immer Vorrang. Fehlt sie, gilt die Rolle des Sprechers – aber nur, wenn sie
     eindeutig ist. Sonst bricht der Import ab, außer der Nutzer gibt diese Passagen bewusst dem Erzähler.
     """
+    from . import role_policy
     from .assignments import RoleMap
     from .steps import import_fingerprint
 
     ensure_editable(v)
-    narrator = ensure_narrator(db, v.project_id)
     sources = db.scalars(
         select(Source)
         .where(
@@ -662,6 +773,24 @@ def import_transcripts(db: Session, v: ScriptVersion, *, unclear_to_narrator: bo
             "Ordne die Rollen in Schritt 3 „Zeitleiste & Editor“ zu oder gib diese Passagen bewusst dem "
             "Erzähler.",
         )
+    strict = role_policy.is_strict(db, v.project_id)
+    if strict:
+        # Vor jeder Änderung: nur bestätigte Rollen; ohne Erzähler dürfen keine Passagen auf ihn zurückfallen
+        assigned = {
+            roles.of(s.speaker_id, s.role_id, s.role_manual)
+            for s in db.scalars(select(Segment).where(Segment.source_id.in_([x.id for x in sources])))
+        }
+        policy = role_policy.resolve(db, v.project_id, narrator=not assigned <= known)
+        open_roles = (assigned & known) - set(policy.ids.values())
+        if open_roles:
+            names = db.scalars(select(Role.name).where(Role.id.in_(open_roles)).order_by(Role.name)).all()
+            raise role_policy.RoleLimit(
+                "Noch nicht bestätigte Rollen in den Transkripten: " + ", ".join(names[:5]),
+                role_policy.STEP3,
+            )
+        narrator_id = policy.narrator_id
+    else:
+        narrator_id = ensure_narrator(db, v.project_id).id
     n = 0
     for src in sources:
         titles = {
@@ -683,7 +812,7 @@ def import_transcripts(db: Session, v: ScriptVersion, *, unclear_to_narrator: bo
             assert chapter is not None
             role_id = roles.of(s.speaker_id, s.role_id, s.role_manual)
             if role_id not in known:
-                role_id = narrator.id
+                role_id = narrator_id
             if last is not None and last.role_id == role_id and len(last.text) < 600:
                 last.text = f"{last.text} {s.text}"
             else:
@@ -869,10 +998,45 @@ def diff(db: Session, a: ScriptVersion, b: ScriptVersion) -> list[dict[str, Any]
     return out
 
 
+def role_conflicts(db: Session, v: ScriptVersion, bl: list[ScriptBlock]) -> list[dict[str, Any]]:
+    """Gesprochene Blöcke außerhalb der Rollenbegrenzung (leer ohne „Nur vorhandene Rollen verwenden“).
+
+    Für erzeugten Text gilt die Rollenauswahl der Fassung; von Hand gesetzte Blöcke dürfen jede bestätigte
+    Rolle verwenden.
+    """
+    from . import role_policy
+
+    if not role_policy.is_strict(db, v.project_id):
+        return []
+    roles = {r.id: r for r in db.scalars(select(Role).where(Role.project_id == v.project_id))}
+    confirmed = {r.id for r in roles.values() if r.confirmed}
+    try:
+        chosen = set(role_policy.resolve(db, v.project_id, dict(v.settings or {})).ids.values())
+    except role_policy.RoleLimit:
+        chosen = confirmed
+    out = []
+    for b in bl:
+        generated = b.origin in GENERATED_ORIGINS and not b.manual
+        if not spoken_text(b.text) or b.role_id in (chosen if generated else confirmed):
+            continue
+        name = roles[b.role_id].name if b.role_id in roles else "Ohne Rolle"
+        out.append(
+            {
+                "reason": "role_conflict",
+                "block_id": b.id,
+                "role_id": b.role_id if b.role_id in roles else None,
+                "role_name": name,
+                "message": f"„{name}“ gehört nicht zu den erlaubten vorhandenen Rollen.",
+            }
+        )
+    return out
+
+
 def approval_problems(db: Session, v: ScriptVersion) -> list[dict[str, Any]]:
     """Gründe gegen eine Freigabe – dieselbe Liste nutzt die Oberfläche (eine Quelle der Wahrheit).
 
-    Jeder Eintrag: ``reason`` (no_text|empty_block|bracket_direction|missing_casting), ``message`` und je
+    Jeder Eintrag: ``reason`` (no_text|empty_block|bracket_direction|role_conflict|
+    missing_casting), ``message`` und je
     nach Grund ``block_id``, ``role_id``, ``role_name`` und ``blocks`` (Anzahl).
     """
     bl = blocks(db, v.id)
@@ -892,6 +1056,7 @@ def approval_problems(db: Session, v: ScriptVersion) -> list[dict[str, Any]]:
             out.append(
                 {"reason": "empty_block", "block_id": b.id, "message": "Block ohne gesprochenen Text."}
             )
+    out += role_conflicts(db, v, bl)
     for m in stats(db, v)["missing_casting_roles"]:
         out.append(
             {
@@ -920,6 +1085,9 @@ def approve(db: Session, v: ScriptVersion) -> ScriptVersion:
             parts.append(f"{counts['empty_block']} leere Blöcke")
         if counts.get("bracket_direction"):
             parts.append(f"{counts['bracket_direction']} Blöcke mit Klammerregie")
+        if counts.get("role_conflict"):
+            wrong = sorted({p["role_name"] for p in problems if p["reason"] == "role_conflict"})
+            parts.append("nicht erlaubte Rollen: " + ", ".join(wrong))
         missing = [p for p in problems if p["reason"] == "missing_casting"]
         if missing:
             parts.append(

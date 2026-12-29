@@ -30,8 +30,8 @@ from ..models import (
     TextAIProfile,
     utcnow,
 )
+from ..services import role_policy, source_context, writing
 from ..services import script as script_svc
-from ..services import writing
 from . import costs
 from .catalog import CATEGORY_LABEL, JOB_TASKS, PROMPT_VERSION, TASKS
 from .errors import ProviderError
@@ -49,6 +49,8 @@ from .runtime import TEXTAI_PARAM
 from .store import effective, fallback_for, get_profile
 
 PLAN_TTL = timedelta(hours=2)
+# Aufgaben, deren Ergebnis von den erlaubten Rollen abhängt
+ROLE_TASKS = frozenset({"chapter_notes", "series_bible", "outline", "scenes", "rewrite_scene"})
 
 
 # ---------------------------------------------------------------------------
@@ -69,21 +71,43 @@ def task_source_fp(db: Session, project_id: str, task: str) -> str:
             .order_by(ScriptBlock.version_id, ScriptBlock.chapter_id, ScriptBlock.position)
         ).all()
         return writing.fingerprint([list(r) for r in rows])
+    limits = role_policy.project_fingerprint(db, project_id) if task in ROLE_TASKS else ""
     if TASKS[task].level >= 2 or task == "series_bible":
-        return sources_fp(text_sources(db, project_id, require_approved=True))
-    rb = release_bible(db, project_id)
-    return writing.fingerprint([rb.content if rb else None])
+        base = sources_fp(
+            text_sources(db, project_id, require_approved=True), source_context.source_mode(db, project_id)
+        )
+    else:
+        rb = release_bible(db, project_id)
+        base = writing.fingerprint([rb.content if rb else None])
+    # Mit „Nur vorhandene Rollen verwenden“ gehört der Rollenstand zum freigegebenen Umfang
+    return writing.fingerprint([base, limits]) if limits else base
 
 
 def schema_hash() -> str:
     return writing.fingerprint(writing.ChapterNotes.model_json_schema())[:16]
 
 
+def notes_scope(db: Session, project_id: str, it: dict[str, Any]) -> list[str]:
+    """Kontext, der die Kapitelnotiz prägt: fortlaufendes Kapitel und Rollenbegrenzung.
+
+    Leer im bisherigen Ablauf (eigene Werke, keine Begrenzung) – vorhandene Notizen bleiben dort gültig."""
+    parts = [str(it.get("context") or ""), role_policy.project_fingerprint(db, project_id)]
+    return parts if any(parts) else []
+
+
 def chapter_cache_key(
-    project_id: str, text: str, *, profile_id: str, target_fp: str | None, model: str, context_tokens: int
+    project_id: str,
+    text: str,
+    *,
+    profile_id: str,
+    target_fp: str | None,
+    model: str,
+    context_tokens: int,
+    scope: list[str] | None = None,
 ) -> str:
     return writing.fingerprint(
         [
+            *([scope] if scope else []),
             project_id,
             text,
             profile_id,
@@ -97,7 +121,7 @@ def chapter_cache_key(
 
 
 def cached_note(
-    db: Session, it: dict[str, Any], keys: list[str], legacy_model: str | None
+    db: Session, it: dict[str, Any], keys: list[str], legacy_model: str | None, scope: list[str]
 ) -> ChapterNote | None:
     row = db.scalar(
         select(ChapterNote).where(
@@ -110,7 +134,8 @@ def cached_note(
         return row
     # Altbestand (vor dem Update): nur mit dem übernommenen lokalen Profil und gleichem Modell
     if (
-        not row.cache_key
+        not scope
+        and not row.cache_key
         and legacy_model
         and row.fingerprint == writing.fingerprint([it["text"], legacy_model])
     ):
@@ -164,6 +189,10 @@ def writing_bible(db: Session, project_id: str, *, external: bool) -> tuple[dict
             status_code=409,
         )
     return rb.content, b.version
+
+
+def _note_allowed(row: ChapterNote, limits: writing.RoleLimits) -> bool:
+    return not writing.character_problems(row.content, limits)
 
 
 def _estimate(
@@ -243,14 +272,16 @@ def _estimate(
                 target_fp=st.get("target_fp"),
                 model=st["model"],
                 context_tokens=num_ctx,
+                scope=notes_scope(db, project_id, it),
             )
         ]
+        limits = role_policy.resolve(db, project_id).limit
         if task == "chapter_notes":
             budget = max(1000, num_ctx - writing.NOTES_RESERVE - 1700)
             first: dict[str, Any] | None = None
             cached = 0
             for it in bi.items:
-                if cached_note(db, it, keys_for(it), legacy_model):
+                if cached_note(db, it, keys_for(it), legacy_model, notes_scope(db, project_id, it)):
                     cached += 1
                     continue
                 pieces = writing.split_for_context(it["text"], budget)
@@ -260,7 +291,12 @@ def _estimate(
                 first = first or it
             if first is not None:
                 f = first
-                cap = capture(lambda c: writing.chapter_notes(c, f["title"], f["text"], f["ref"]), num_ctx)
+                cap = capture(
+                    lambda c: writing.chapter_notes(
+                        c, f["title"], f["text"], f["ref"], context=f["context"], limits=limits
+                    ),
+                    num_ctx,
+                )
                 if cap:
                     out["preview"] = preview_text(cap[0], cap[1])
             if cached:
@@ -281,7 +317,7 @@ def _estimate(
                         ChapterNote.source_id == it["source_id"], ChapterNote.chapter_idx == it["chapter_idx"]
                     )
                 )
-                if row is None:
+                if row is None or (limits is not None and not _note_allowed(row, limits)):
                     missing += 1
                     notes_tokens += 600
                     continue
@@ -300,7 +336,11 @@ def _estimate(
                 output_tokens=2600 + writing.NOTES_RESERVE * condense,
             )
             if not missing and notes:
-                cap = capture(lambda c: writing.reduce_bible(c, notes), num_ctx)
+                labels = [it["label"] for it in bi.items]
+                cap = capture(
+                    lambda c: writing.reduce_bible(c, notes, labels=labels, works=bi.works, limits=limits),
+                    num_ctx,
+                )
                 if cap:
                     out["preview"] = preview_text(cap[0], cap[1])
             else:
@@ -382,14 +422,13 @@ def _estimate(
             out["note"] = "Übertragen wird die Freigabefassung der Serienbibel" + (
                 " (von dir bearbeitet)." if rb.edited else " (automatisch ohne Quellenbezüge abgeleitet)."
             )
-        from ..models import Role
-
-        names = [r.name for r in db.scalars(select(Role).where(Role.project_id == project_id))]
         settings = dict(v.settings or {})
+        policy = role_policy.resolve(db, project_id, settings, narrator=role_policy.needs_narrator(settings))
+        names, limits = policy.names or ["Erzähler"], policy.limit
+        if limits is not None:
+            out["rules"].append("Nur vorhandene Rollen: " + ", ".join(names) + ".")
         if task == "outline":
-            cap = capture(
-                lambda c: writing.make_outline(c, bible_c, settings, names or ["Erzähler"]), num_ctx
-            )
+            cap = capture(lambda c: writing.make_outline(c, bible_c, settings, names, limits), num_ctx)
             out["requests"] = 1
             out["rules"].append("Eine Anfrage: Freigabefassung der Bibel (gekürzt), Vorlage, Rollennamen.")
         else:
@@ -422,8 +461,9 @@ def _estimate(
                     chapter_title=ch.get("title", ""),
                     scene=sc,
                     running_summary=script_svc.summary_before(outline_c, sc["id"]),
-                    role_names=names or ["Erzähler"],
+                    role_names=names,
                     settings=settings,
+                    limits=limits,
                     instruction=str(params.get("instruction") or "")[:500],
                 ),
                 num_ctx,
@@ -537,11 +577,23 @@ def compute_plan(
         | {"fallback": st.get("fallback")}
         for st in subtasks
     ]
-    plan_hash = writing.fingerprint([project_id, job_kind, user_params, essentials])
+    # Rollenstand inkl. Teilmenge der Fassung; ohne Begrenzung leer (Prüfsumme wie bisher)
+    limited = ""
+    if job_kind in role_policy.ROLE_JOBS and role_policy.is_strict(db, project_id):
+        try:
+            limited = role_policy.for_job(db, project_id, job_kind, user_params).fingerprint
+        except UserFacingError as exc:  # keine erlaubte Rolle, kein Erzähler, ungültige Auswahl
+            limited = "blocked"
+            for st in subtasks:
+                st["usable"], st["blocked_reason"], st["blocked_hint"] = False, exc.message, exc.hint
+                st["blocked_code"], st["consent_required"] = "role_limit", False
+    parts = [project_id, job_kind, user_params, essentials]
+    plan_hash = writing.fingerprint([*parts, limited] if limited else parts)
     return {
         "job_kind": job_kind,
         "params": user_params,
         "hash": plan_hash,
+        "role_limit": limited,
         "subtasks": subtasks,
         "consent_required": any(st["consent_required"] and not st["consent_valid"] for st in subtasks),
         "external": any(st.get("locality") == "external" for st in subtasks if st.get("usable")),
@@ -767,6 +819,11 @@ def start_text_job(
             "consents": {t: c.id for t, c in consents.items()},
             "plan_id": plan_id,
         },
+        **(
+            {role_policy.ROLES_PARAM: {"fingerprint": plan["role_limit"]}}
+            if kind in role_policy.ROLE_JOBS
+            else {}
+        ),
         **(extra or {}),
     }
 

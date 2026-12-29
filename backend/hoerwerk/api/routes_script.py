@@ -14,9 +14,10 @@ from .. import audio, jobs, storage
 from ..errors import Conflict, NotFound, UserFacingError
 from ..models import Asset, Role, ScriptBlock, ScriptChapter, ScriptVersion, SeriesBible, utcnow
 from ..serializers import job_to_dict
+from ..services import role_policy, voice_basis
 from ..services import script as ss
 from ..services.production import latest_benchmarks
-from ..services.steps import bible_fingerprint
+from ..services.source_context import bible_fingerprint, bible_stale_reasons, context_stamp
 from ..textai.plan import start_text_job
 from .deps import DB, AuthDep, get_project
 
@@ -38,6 +39,9 @@ def get_bible(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
         "version": b.version,
         "edited": b.edited,
         "stale": bool(b.content) and b.input_fingerprint != current_fp,
+        "stale_reasons": bible_stale_reasons(db, project_id, b),
+        # mit „Nur vorhandene Rollen verwenden“: warum diese Bibel keine Schreibgrundlage ist
+        "role_problem": role_policy.bible_problem(db, project_id, b),
         "updated_at": b.updated_at.isoformat(),
         "provenance": b.provenance or {},
         "candidate": b.candidate,
@@ -71,11 +75,13 @@ def put_bible(project_id: str, body: BibleIn, _: AuthDep, db: DB) -> dict[str, A
     b = db.scalar(select(SeriesBible).where(SeriesBible.project_id == project_id))
     if b is None:
         b = SeriesBible(project_id=project_id, input_fingerprint=bible_fingerprint(db, project_id))
+        b.provenance = {"sources": context_stamp(db, project_id)}
         db.add(b)
+    stamp = role_policy.check_manual(db, project_id, dict(b.content or {}), body.content)
     b.content = body.content
     b.version = (b.version or 0) + 1
     b.edited = True
-    b.provenance = {**(b.provenance or {}), "manual": True}
+    b.provenance = role_policy.with_stamp({**(b.provenance or {}), "manual": True}, stamp)
     b.updated_at = utcnow()
     return {"ok": True, "version": b.version}
 
@@ -99,9 +105,10 @@ def bible_candidate(project_id: str, body: CandidateIn, _: AuthDep, db: DB) -> d
     if body.action == "accept":
         b.content = dict(b.candidate.get("content") or {})
         b.provenance = dict(b.candidate.get("provenance") or {})
+        role_policy.require_bible_content(db, project_id, b)
         b.version = (b.version or 0) + 1
         b.edited = False
-        b.input_fingerprint = bible_fingerprint(db, project_id)
+        b.input_fingerprint = str(b.candidate.get("input_fingerprint") or bible_fingerprint(db, project_id))
         b.updated_at = utcnow()
     b.candidate = None
     return {"ok": True, "version": b.version}
@@ -152,6 +159,7 @@ def version_detail(db: Any, v: ScriptVersion) -> dict[str, Any]:
         "blocks": [ss.block_to_dict(b) for b in bl],
         "stats": ss.stats(db, v, _cps_by_voice(db, v.project_id)),
         # dieselbe Prüfung wie bei der Freigabe – die Oberfläche zeigt genau diese Liste
+        "stale_reasons": ss.version_stale_reasons(db, v),
         "approval_problems": ss.approval_problems(db, v) if v.status == "draft" else [],
     }
 
@@ -169,6 +177,7 @@ def list_versions(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
         "versions": [version_summary(v) for v in rows],
         "draft_id": draft.id if draft else None,
         "approved_ids": [v.id for v in rows if v.status == "approved"],
+        "role_policy": role_policy.summary(db, project_id),
     }
 
 
@@ -213,14 +222,15 @@ def _clean_settings(d: dict[str, Any]) -> dict[str, Any]:
 @router.post("/projects/{project_id}/script/versions")
 def create_version(project_id: str, body: VersionIn, _: AuthDep, db: DB) -> dict[str, Any]:
     p = get_project(db, project_id)
-    v = ss.create_version(db, project_id, body.mode, _clean_settings(body.settings), body.title)
+    settings = role_policy.bind_selection(db, project_id, _clean_settings(body.settings))
+    v = ss.create_version(db, project_id, body.mode, settings, body.title)
     if body.mode == "import":
         if not body.text:
             raise UserFacingError("Bitte ein Manuskript einfügen oder hochladen.")
         ss.import_manuscript(db, v, body.text)
     elif body.mode == "transcript":
         ss.import_transcripts(db, v, unclear_to_narrator=body.unclear_to_narrator)
-    else:
+    elif not role_policy.is_strict(db, project_id):
         ss.ensure_narrator(db, project_id)
     p.last_step = max(p.last_step, 5)
     return version_detail(db, v)
@@ -247,7 +257,8 @@ def patch_version(version_id: str, body: VersionPatch, _: AuthDep, db: DB) -> di
         if body.title is not None:
             v.title = body.title
         if body.settings is not None:
-            v.settings = {**(v.settings or {}), **_clean_settings(body.settings)}
+            changes = role_policy.bind_selection(db, v.project_id, _clean_settings(body.settings))
+            v.settings = {**(v.settings or {}), **changes}
     v.updated_at = utcnow()
     return version_summary(v)
 
@@ -297,6 +308,8 @@ def put_outline(version_id: str, body: OutlineIn, _: AuthDep, db: DB) -> dict[st
     if len(ids) != len(set(ids)):
         raise UserFacingError("Jede Szene braucht eine eindeutige Kennung.", "Doppelte Szenen-ID umbenennen.")
     keep = {k: (v.outline or {}).get(k) for k in ss.SERVER_OUTLINE_KEYS if k in (v.outline or {})}
+    stamp = role_policy.check_manual(db, v.project_id, dict(v.outline or {}), clean, dict(v.settings or {}))
+    keep["provenance"] = role_policy.with_stamp(keep.get("provenance"), stamp)
     v.outline = {**clean, **keep}
     v.updated_at = utcnow()
     return {"ok": True}
@@ -446,18 +459,25 @@ def _block(db: Any, bid: str) -> tuple[ScriptBlock, ScriptVersion]:
     return b, v
 
 
-def _check_refs(db: Any, project_id: str, role_id: str | None, voice_id: str | None) -> None:
-    """Rollen und Stimmen müssen zum Projekt der Fassung gehören."""
+def _check_refs(
+    db: Any, project_id: str, role_id: str | None, voice_id: str | None, voice_role_id: str | None = None
+) -> None:
+    """Rollen und Stimmen müssen zum Projekt der Fassung gehören (Rollen ggf. bestätigt sein)."""
     from ..models import VoiceProfile
 
     if role_id:
         r = db.get(Role, role_id)
         if r is None or r.project_id != project_id:
             raise UserFacingError("Rolle nicht gefunden.")
+        if not r.confirmed and role_policy.is_strict(db, project_id):
+            raise role_policy.RoleLimit(f"Die Rolle „{r.name}“ ist nicht bestätigt.", role_policy.STEP3)
     if voice_id:
         vp = db.get(VoiceProfile, voice_id)
         if vp is None or vp.project_id != project_id:
             raise UserFacingError("Stimme nicht gefunden.")
+        speaker_role = db.get(Role, voice_role_id or role_id or "")
+        if speaker_role is not None:
+            voice_basis.ensure_role_voice(db, speaker_role, vp)
 
 
 EDITORIAL_FIELDS = (
@@ -517,7 +537,9 @@ def patch_block(block_id: str, body: BlockPatch, _: AuthDep, db: DB) -> dict[str
     b, v = _block(db, block_id)
     data = body.model_dump(exclude_unset=True)
     _validate_media(db, v.project_id, data.get("sfx"), data.get("music"))
-    _check_refs(db, v.project_id, data.get("role_id"), data.get("voice_id"))
+    new_role = data.get("role_id") if data.get("role_id") != b.role_id else None
+    new_voice = data.get("voice_id") if data.get("voice_id") != b.voice_id else None
+    _check_refs(db, v.project_id, new_role, new_voice, new_role or b.role_id)
     if data.get("role_id"):
         b.role_id = data["role_id"]
     if data.get("clear_voice"):

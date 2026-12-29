@@ -57,6 +57,19 @@ describe('Besetzungsabgleich', () => {
     expect([...defaultSelection(ps)].sort()).toEqual(['bible:mimi', 'r1'])
   })
 
+  it('entwirft keine Stimme für Rollen mit Hörproben und legt eingeschränkt keine Rollen an', () => {
+    const ps = [
+      person({ name: 'Mimi', bible_name: 'Mimi', key: 'bible:mimi' }),
+      person({ name: 'Ole', key: 'outline:ole' }),
+      person({ name: 'Lena', role_id: 'r1', status: 'voice_missing', reference_required: true }),
+      person({ name: 'Jonte', role_id: 'r2', status: 'voice_missing' }),
+    ]
+    expect(canDesign(ps[2])).toBe(false)
+    expect([...defaultSelection(ps, true)]).toEqual(['r2'])
+    const plan = planSelection(ps, new Set(ps.map((p) => p.key)), true)
+    expect(plan).toMatchObject({ createFromBible: [], createManual: [], designRoles: ['r2'] })
+  })
+
   it('teilt die Auswahl in Rollen anlegen, Vorgaben und Stimmdesign', () => {
     const ps = [
       person({ name: 'Mimi', bible_name: 'Hafenkatze Mimi', key: 'bible:mimi' }),

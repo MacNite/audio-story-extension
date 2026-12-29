@@ -26,7 +26,7 @@ from ..models import (
     VoiceProfile,
     VoiceVersion,
 )
-from ..services import role_evidence, writing
+from ..services import role_evidence, source_context, writing
 from ..services.purpose import source_allows
 from . import secrets as sec
 from .privacy import PayloadGuard
@@ -46,17 +46,21 @@ def text_sources(db: Session, project_id: str, *, require_approved: bool) -> lis
     return out
 
 
-def sources_fp(sources: list[Source]) -> str:
+def sources_fp(sources: list[Source], mode: str = source_context.SEPARATE) -> str:
+    """Quellenstand für Pläne und Freigaben – mit Quellenart und Reihenfolge (sie prägen den Textkontext)."""
     return writing.fingerprint(
-        sorted(
-            (
-                s.id,
-                s.transcript_rev,
-                bool(s.use_text),
-                s.rights_confirmed_at.isoformat() if s.rights_confirmed_at else "",
-            )
-            for s in sources
-        )
+        [
+            mode,
+            [
+                (
+                    s.id,
+                    s.transcript_rev,
+                    bool(s.use_text),
+                    s.rights_confirmed_at.isoformat() if s.rights_confirmed_at else "",
+                )
+                for s in sources
+            ],
+        ]
     )
 
 
@@ -117,7 +121,7 @@ def roles_input(db: Session, project_id: str, *, external: bool) -> RolesInput:
         .order_by(Segment.source_id, Segment.chapter_idx, Segment.position)
     ):
         grouped[seg.source_id].append(seg)
-    by_source = list(grouped.values())
+    by_source = [grouped[s.id] for s in srcs if s.id in grouped]  # Erzählreihenfolge aus Schritt 1
     for i, sp in enumerate(speakers):
         label = f"P{i + 1}"
         # zusammengeführte Sprecher (auch aus anderen Büchern) gelten mit – aber nur aus erlaubten Quellen
@@ -159,13 +163,21 @@ class BibleInput:
     items: list[dict[str, Any]] = field(default_factory=list)
     fingerprint: str = ""
     sources: list[Source] = field(default_factory=list)
+    works: writing.WorkContext = field(default_factory=writing.WorkContext)
 
 
 def bible_input(db: Session, project_id: str) -> BibleInput:
+    """Kapitel der freigegebenen Textquellen in Erzählreihenfolge, mit Werk- und Kapitelkontext.
+
+    ``label`` ordnet die Notiz beim Zusammenführen ein, ``context`` dem Modell das einzelne Kapitel. Beide
+    enthalten nur neutrale Angaben (Werk 1, Kapitel 3), nie Datei- oder Anzeigenamen.
+    """
     sources = text_sources(db, project_id, require_approved=True)
     refs = neutral_refs(db, project_id)
-    items = []
-    for src in sources:
+    mode = source_context.source_mode(db, project_id)
+    same_book = mode == source_context.SAME_BOOK
+    items: list[dict[str, Any]] = []
+    for work, src in enumerate(sources, start=1):
         titles = {
             c.idx: c.title for c in db.scalars(select(SourceChapter).where(SourceChapter.source_id == src.id))
         }
@@ -184,10 +196,17 @@ def bible_input(db: Session, project_id: str) -> BibleInput:
                     "title": titles.get(idx, f"Kapitel {idx + 1}"),
                     "ref": f"{refs[src.id]}-K{idx + 1}",
                     "text": " ".join(texts),
+                    "label": "" if len(sources) == 1 else f"Werk {work}, Kapitel {idx + 1}",
+                    "context": "",
                 }
             )
-    fp = writing.fingerprint([(s.id, s.transcript_rev) for s in sources])
-    return BibleInput(items, fp, list(sources))
+    if same_book:
+        # Ein Werk: Dateien und ihre internen Kapitel zählen gemeinsam fortlaufend
+        for n, it in enumerate(items, start=1):
+            it["label"] = f"Werk 1, Kapitel {n} von {len(items)}"
+            it["context"] = f"fortlaufendes Kapitel {n} von {len(items)} desselben Hörbuchs"
+    works = writing.WorkContext(same_book, 1 if same_book else len(sources))
+    return BibleInput(items, source_context.context_fingerprint(mode, sources), list(sources), works)
 
 
 def neutral_notes(content: dict[str, Any], ref: str) -> dict[str, Any]:

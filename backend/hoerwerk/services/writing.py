@@ -14,6 +14,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
 from pydantic import BaseModel, Field
@@ -153,6 +154,103 @@ def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", s)).strip()
 
 
+@dataclass(frozen=True)
+class RoleLimits:
+    """Abschließende Rollenliste (Einstellung „Nur vorhandene Rollen verwenden“)."""
+
+    names: tuple[str, ...]
+    # im Projekt bekannte, hier aber nicht zugelassene Rollen (unbestätigt oder abgewählt)
+    excluded: tuple[str, ...] = ()
+
+    @property
+    def keys(self) -> set[str]:
+        return {_norm(n) for n in self.names}
+
+    def rule(self) -> str:
+        return (
+            f" Zulässige Rollen (abschließend): {'; '.join(self.names)}. Es gibt keine weiteren handelnden "
+            "oder sprechenden Figuren: Erfinde keine und führe auch im Fließtext keine ein. Verteile "
+            "Nebenaufgaben auf die zulässigen Rollen und passe die Handlung daran an. "
+            "Schreibe die Namen exakt so."
+        )
+
+
+_NAME = r"[A-ZÄÖÜ][\w.'\-]*(?: [A-ZÄÖÜ][\w.'\-]*){0,2}"
+# Skriptform im Fließtext: „Greta: „Halt!““ oder eine eigene Zeile „Greta: Halt!“ nach anderem Text.
+# „Achtung: Boot voraus!“ am Blockanfang ist gewöhnliche Rede und zählt nicht.
+_INLINE_SPEECH = re.compile(rf"(?:(?:^|\n)\s*({_NAME}):\s*[„“\"»‚]|\n\s*({_NAME}):\s+\S)")
+_SPEECH_VERB = (
+    r"(?:sagt|sagte|ruft|rief|fragt|fragte|antwortet|antwortete|flüstert|flüsterte|erwidert|erwiderte)"
+)
+
+
+def smuggled_speaker(text: str, limits: RoleLimits, *, unknown: bool = True) -> str | None:
+    """Erkennt eine nicht zugelassene sprechende Figur im Fließtext.
+
+    Bewusst eng: Skriptform mit wörtlicher Rede (``unknown``) sowie Redebegleitung zu Rollen, die das Projekt
+    kennt, hier aber nicht zugelassen hat. Orte, Dinge und bloße Erwähnungen gelten nie als Rolle.
+    """
+    for m in _INLINE_SPEECH.finditer(text or "") if unknown else ():
+        name = m.group(1) or m.group(2)
+        if _norm(name) not in limits.keys:
+            return name
+    for name in limits.excluded:
+        n = re.escape(name)
+        if re.search(
+            rf"(?:^|\n)\s*{n}:|\b(?:{n}\s+{_SPEECH_VERB}|{_SPEECH_VERB}\s+{n})\b", text or "", re.IGNORECASE
+        ):
+            return name
+    return None
+
+
+def _thing(x: Any, key: str) -> str:
+    return str((x.get(key) if isinstance(x, dict) else getattr(x, key, "")) or "")
+
+
+def character_problems(content: dict[str, Any] | BaseModel, limits: RoleLimits) -> list[str]:
+    """Rollentragende Felder von Kapitelnotizen und Serienbibel: Figuren und Beziehungen."""
+    data = content.model_dump() if isinstance(content, BaseModel) else content
+    allowed = "zulässig: " + ", ".join(limits.names)
+    out = []
+    for c in data.get("characters") or []:
+        name = _thing(c, "name")
+        if _norm(name) not in limits.keys:
+            out.append(f"characters: {name!r} ist keine vorhandene Rolle ({allowed})")
+    for r in data.get("relationships") or []:
+        for side in ("a", "b"):
+            name = _thing(r, side)
+            if _norm(name) not in limits.keys:
+                out.append(f"relationships: {name!r} ist keine vorhandene Rolle ({allowed})")
+    return list(dict.fromkeys(out))
+
+
+def canonical_characters(content: ChapterNotes | Bible, limits: RoleLimits | None) -> None:
+    """Namen nach erfolgreicher Prüfung in exakter Schreibweise der Rolle."""
+    if limits is None:
+        return
+    canon = {_norm(n): n for n in limits.names}
+    for c in content.characters:
+        c.name = canon.get(_norm(c.name), c.name)
+    for r in content.relationships:
+        r.a, r.b = canon.get(_norm(r.a), r.a), canon.get(_norm(r.b), r.b)
+
+
+def limited_bible(content: dict[str, Any], limits: RoleLimits | None) -> dict[str, Any]:
+    """Schreibgrundlage ohne Figuren außerhalb der zulässigen Rollen (z. B. abgewählte Rollen)."""
+    if limits is None:
+        return content
+    keys = limits.keys
+    return {
+        **content,
+        "characters": [c for c in content.get("characters") or [] if _norm(_thing(c, "name")) in keys],
+        "relationships": [
+            r
+            for r in content.get("relationships") or []
+            if _norm(_thing(r, "a")) in keys and _norm(_thing(r, "b")) in keys
+        ],
+    }
+
+
 def data_block(text: str) -> str:
     clean = text.replace("<<<", "‹‹‹").replace(">>>", "›››")
     return f"<<<QUELLE>>>\n{clean}\n<<<ENDE>>>"
@@ -286,7 +384,32 @@ def suggest_roles(client: TextClient, speakers: list[dict[str, Any]]) -> RoleSug
 NOTES_RESERVE = 1800
 
 
-def chapter_notes(client: TextClient, title: str, text: str, ref: str) -> ChapterNotes:
+def _bible_validator(limits: RoleLimits | None) -> Callable[[Any], list[str]] | None:
+    return (lambda n: character_problems(n, limits)) if limits is not None else None
+
+
+def _bible_rule(limits: RoleLimits | None) -> str:
+    if limits is None:
+        return ""
+    return (
+        f" Zulässige Rollen (abschließend): {'; '.join(limits.names)}. Nur diese Namen dürfen in characters "
+        "und relationships stehen, exakt so geschrieben. Weitere Personen der Vorlage fasst du in summary, "
+        "premise, events und open_threads neutral und ohne Namen zusammen (z. B. „eine Bekannte“) – gib "
+        "sie nie als eine der zulässigen Rollen aus und erfinde keine Figuren. Orte und Gegenstände "
+        "sind keine Rollen."
+    )
+
+
+def chapter_notes(
+    client: TextClient,
+    title: str,
+    text: str,
+    ref: str,
+    *,
+    context: str = "",
+    limits: RoleLimits | None = None,
+) -> ChapterNotes:
+    """``context``: Einordnung des Kapitels in sein Werk (fortlaufende Kapitel desselben Hörbuchs)."""
     # Anweisungen + Schema (~700) + bisherige Notizen (bis ~950) + Antwortreserve
     budget = max(1000, client.num_ctx - NOTES_RESERVE - 1700)
     pieces = split_for_context(text, budget)
@@ -296,46 +419,112 @@ def chapter_notes(client: TextClient, title: str, text: str, ref: str) -> Chapte
         system = (
             "Du analysierst deutschsprachige Hörbuchkapitel für eine Serienbibel. Erfasse Figuren, "
             "Beziehungen, Ereignisse und offene Handlungsstränge sachlich und knapp. "
-            f"Setze source_ref auf {ref!r}."
+            f"Setze source_ref auf {ref!r}." + _bible_rule(limits)
         )
-        user = f"Kapitel: {title} (Teil {i + 1}/{len(pieces)}){prev}\n{data_block(piece)}"
+        where = f"Einordnung: {context}\n" if context else ""
+        user = f"{where}Kapitel: {title} (Teil {i + 1}/{len(pieces)}){prev}\n{data_block(piece)}"
         notes = client.chat_json(
-            system, user, ChapterNotes, temperature=0.2, seed=11, output_reserve=NOTES_RESERVE
+            system,
+            user,
+            ChapterNotes,
+            validate=_bible_validator(limits),
+            temperature=0.2,
+            seed=11,
+            output_reserve=NOTES_RESERVE,
         )
+        canonical_characters(notes, limits)
     assert notes is not None
     return notes
 
 
-def reduce_bible(client: TextClient, notes: list[tuple[str, ChapterNotes]]) -> Bible:
-    budget = max(1500, client.num_ctx - 2600 - 900)  # Antwortreserve + Anweisungen/Schema
-    serialized = [f"[{ref}] {n.model_dump_json()}" for ref, n in notes]
-    # Bei langen Werken stufenweise verdichten
-    while estimate_tokens("\n".join(serialized)) > budget and len(serialized) > 1:
-        merged = []
-        for i in range(0, len(serialized), 2):
-            chunk = serialized[i : i + 2]
-            if len(chunk) == 1:
-                merged.append(chunk[0])
-                continue
-            n = client.chat_json(
-                "Fasse die Kapitelnotizen zu einer gemeinsamen Notiz zusammen. Behalte "
-                "Quellenbezüge (source_ref) bei.",
-                data_block("\n".join(chunk)),
-                ChapterNotes,
-                temperature=0.2,
-                seed=13,
-                output_reserve=NOTES_RESERVE,
+@dataclass(frozen=True)
+class WorkContext:
+    """Quellenart für die Zusammenführung: ein Werk in Kapiteln oder mehrere eigenständige Werke."""
+
+    same_book: bool = False
+    works: int = 1
+
+    def rule(self) -> str:
+        if self.same_book:
+            return (
+                " Alle Notizen stammen aus aufeinanderfolgenden Kapiteln EINES Hörbuchs, in "
+                "Erzählreihenfolge und fortlaufend gezählt. Behandle sie als durchgehende Handlung: Späteres "
+                "baut auf Früherem auf."
             )
-            merged.append(f"[zusammengefasst] {n.model_dump_json()}")
-        serialized = merged
+        if self.works > 1:
+            return (
+                f" Die Notizen stammen aus {self.works} eigenständigen Hörbüchern (Werk 1, Werk 2 …) mit "
+                "jeweils eigener Kapitelzählung. Halte die Werke auseinander: Kapitelnummern verschiedener "
+                "Werke bilden keine durchgehende Reihe."
+            )
+        return ""
+
+
+def reduce_bible(
+    client: TextClient,
+    notes: list[tuple[str, ChapterNotes]],
+    *,
+    labels: list[str] | None = None,
+    works: WorkContext | None = None,
+    limits: RoleLimits | None = None,
+) -> Bible:
+    """``labels``: Werk bzw. fortlaufendes Kapitel je Notiz (gleiche Reihenfolge wie ``notes``)."""
+    budget = max(1500, client.num_ctx - 2600 - 900)  # Antwortreserve + Anweisungen/Schema
+    # (Werk, Zeile): Zwischenverdichtung vermischt zwei Werke erst, wenn je Werk nur noch eine Notiz übrig ist
+    entries: list[tuple[str, str]] = []
+    for i, (ref, n) in enumerate(notes):
+        label = labels[i] if labels else ""
+        work = label.split(",")[0]
+        entries.append((work, f"[{ref}{' · ' + label if label else ''}] {n.model_dump_json()}"))
+    order = works.rule() if works else ""
+
+    def condense(chunk: list[tuple[str, str]]) -> tuple[str, str]:
+        n = client.chat_json(
+            "Fasse die Kapitelnotizen zu einer gemeinsamen Notiz zusammen. Behalte "
+            "Quellenbezüge (source_ref) bei." + order + _bible_rule(limits),
+            data_block("\n".join(line for _, line in chunk)),
+            ChapterNotes,
+            validate=_bible_validator(limits),
+            temperature=0.2,
+            seed=13,
+            output_reserve=NOTES_RESERVE,
+        )
+        canonical_characters(n, limits)
+        work = " + ".join(dict.fromkeys(w for w, _ in chunk if w))
+        return work, f"[zusammengefasst{' · ' + work if work else ''}] {n.model_dump_json()}"
+
+    # Bei langen Werken stufenweise verdichten
+    while estimate_tokens("\n".join(line for _, line in entries)) > budget and len(entries) > 1:
+        across = len({w for w, _ in entries}) == len(entries)
+        merged: list[tuple[str, str]] = []
+        i = 0
+        while i < len(entries):
+            pair = entries[i : i + 2]
+            if len(pair) == 2 and (across or pair[0][0] == pair[1][0]):
+                merged.append(condense(pair))
+                i += 2
+            else:
+                merged.append(pair[0])
+                i += 1
+        entries = merged
     system = (
         "Erstelle aus den Kapitelnotizen eine Serienbibel für eine Fortsetzung: Prämisse, Schauplatz, "
         "Ton, Figuren mit Beschreibung, Beziehungen, wichtige Ereignisse und offene Handlungsstränge. "
         "Behalte Quellenbezüge (source_ref) bei Ereignissen und offenen Strängen bei."
+        + order
+        + _bible_rule(limits)
     )
-    return client.chat_json(
-        system, data_block("\n".join(serialized)), Bible, temperature=0.2, seed=17, output_reserve=2600
+    bible = client.chat_json(
+        system,
+        data_block("\n".join(line for _, line in entries)),
+        Bible,
+        validate=_bible_validator(limits),
+        temperature=0.2,
+        seed=17,
+        output_reserve=2600,
     )
+    canonical_characters(bible, limits)
+    return bible
 
 
 # ---------------------------------------------------------------------------
@@ -361,7 +550,12 @@ def template_text(settings: dict[str, Any], role_names: list[str]) -> str:
 
 
 def outline_prompt(
-    bible: dict[str, Any], settings: dict[str, Any], role_names: list[str], *, bible_chars: int | None = None
+    bible: dict[str, Any],
+    settings: dict[str, Any],
+    role_names: list[str],
+    *,
+    bible_chars: int | None = None,
+    limits: RoleLimits | None = None,
 ) -> tuple[str, str, int]:
     """(system, user, Antwortreserve) für den Handlungsplan. ``bible_chars=None``: Bibel ungekürzt."""
     chapters = int(settings.get("chapters") or 2)
@@ -370,11 +564,18 @@ def outline_prompt(
     system = (
         "Du bist Autor deutschsprachiger Hörspiele. Plane eine Fortsetzung auf Basis der Serienbibel "
         f"und der Vorlage. Plane genau {chapters} Kapitel mit insgesamt etwa {words_total} gesprochenen "
-        "Wörtern. Nutze die verfügbaren Rollen (Rollennamen exakt übernehmen). Braucht die Handlung eine "
-        "sprechende Figur, die es noch nicht als Rolle gibt (z. B. eine Figur der Serienbibel oder eine "
-        "neue Figur), trage sie mit kurzer Beschreibung (Alter, Art, Sprechweise) in new_characters ein "
-        "und verwende genau diesen Namen in den Szenen – höchstens 8, nur wenn nötig."
+        "Wörtern. "
     )
+    if limits is not None:
+        system += "Die Besetzung steht fest; new_characters bleibt leer." + limits.rule()
+        bible = limited_bible(bible, limits) if bible else bible
+    else:
+        system += (
+            "Nutze die verfügbaren Rollen (Rollennamen exakt übernehmen). Braucht die Handlung eine "
+            "sprechende Figur, die es noch nicht als Rolle gibt (z. B. eine Figur der Serienbibel oder eine "
+            "neue Figur), trage sie mit kurzer Beschreibung (Alter, Art, Sprechweise) in new_characters ein "
+            "und verwende genau diesen Namen in den Szenen – höchstens 8, nur wenn nötig."
+        )
     reserve = 500 + 700 * chapters
     template = data_block(template_text(settings, role_names))
     if bible_chars is None:
@@ -385,7 +586,32 @@ def outline_prompt(
     return system, user, reserve
 
 
-def outline_problems(o: Outline, settings: dict[str, Any], role_names: list[str]) -> list[str]:
+def outline_role_problems(outline: dict[str, Any] | Outline, limits: RoleLimits) -> list[str]:
+    """Rollenbegrenzung im Handlungsplan: keine neuen Figuren, nur zulässige Rollen je Szene."""
+    data = outline.model_dump() if isinstance(outline, Outline) else outline
+    allowed = "zulässig: " + ", ".join(limits.names)
+    problems = []
+    if data.get("new_characters"):
+        problems.append(f"new_characters muss leer sein – nur vorhandene Rollen verwenden ({allowed})")
+    for ch in data.get("chapters") or []:
+        texts = [str(ch.get("summary") or "")]
+        for sc in ch.get("scenes") or []:
+            texts.append(str(sc.get("summary") or ""))
+            for r in sc.get("roles") or []:
+                if _norm(str(r)) not in limits.keys:
+                    problems.append(f"Szene {sc.get('id')}: {r!r} ist keine zulässige Rolle ({allowed})")
+        for t in texts:
+            name = smuggled_speaker(t, limits, unknown=False)
+            if name:
+                problems.append(
+                    f"Zusammenfassung lässt {name!r} sprechen – keine zulässige Rolle ({allowed})"
+                )
+    return problems
+
+
+def outline_problems(
+    o: Outline, settings: dict[str, Any], role_names: list[str], limits: RoleLimits | None = None
+) -> list[str]:
     """Fachregeln für den Handlungsplan – gleich für Modell, externe Anbieter und den externen Chat."""
     chapters = int(settings.get("chapters") or 2)
     names = {_norm(n) for n in role_names}
@@ -401,12 +627,14 @@ def outline_problems(o: Outline, settings: dict[str, Any], role_names: list[str]
             if sc.id in seen:
                 problems.append(f"Szenen-ID {sc.id} doppelt")
             seen.add(sc.id)
-            for r in sc.roles:
+            for r in sc.roles if limits is None else []:
                 if _norm(r) not in names and _norm(r) not in new:
                     problems.append(
                         f"Unbekannte Rolle {r!r} in Szene {sc.id} (verfügbare Rolle verwenden oder in "
                         "new_characters anlegen)"
                     )
+    if limits is not None:
+        problems += outline_role_problems(o, limits)
     return problems
 
 
@@ -425,18 +653,24 @@ def finalize_outline(o: Outline, role_names: list[str]) -> Outline:
 
 
 def make_outline(
-    client: TextClient, bible: dict[str, Any], settings: dict[str, Any], role_names: list[str]
+    client: TextClient,
+    bible: dict[str, Any],
+    settings: dict[str, Any],
+    role_names: list[str],
+    limits: RoleLimits | None = None,
 ) -> Outline:
     # Budget für die Bibel: Kontextfenster abzüglich Antwortreserve, Anweisungen, Vorlage und Schema
-    system, user0, reserve = outline_prompt({}, settings, role_names, bible_chars=0)
+    system, user0, reserve = outline_prompt({}, settings, role_names, bible_chars=0, limits=limits)
     overhead = estimate_tokens(system + user0) + 900  # Anweisungen + Antwortschema
     bible_chars = int(max(800, client.num_ctx - reserve - overhead) * 3.2)
-    system, user, reserve = outline_prompt(bible, settings, role_names, bible_chars=bible_chars)
+    system, user, reserve = outline_prompt(
+        bible, settings, role_names, bible_chars=bible_chars, limits=limits
+    )
     o = client.chat_json(
         system,
         user,
         Outline,
-        validate=lambda o: outline_problems(o, settings, role_names),
+        validate=lambda o: outline_problems(o, settings, role_names, limits),
         temperature=0.6,
         seed=23,
         output_reserve=reserve,
@@ -444,8 +678,8 @@ def make_outline(
     return finalize_outline(o, role_names)
 
 
-def scene_system(settings: dict[str, Any]) -> str:
-    return (
+def scene_system(settings: dict[str, Any], limits: RoleLimits | None = None) -> str:
+    base = (
         "Du schreibst eine Szene eines deutschsprachigen Hörspiels. Gib die Szene als Folge von Blöcken aus: "
         "role = exakter Rollenname, text = nur der gesprochene Text, direction = Regieanweisung (wird NIE "
         "vorgelesen; keine Regie in text, keine eckigen Klammern in text), pause_ms = Pause danach. "
@@ -453,9 +687,12 @@ def scene_system(settings: dict[str, Any]) -> str:
         f"Perspektive: {settings.get('perspective') or 'frei'}. "
         f"Zielgruppe: {settings.get('audience') or 'allgemein'}."
     )
+    return base + limits.rule() if limits is not None else base
 
 
-def block_problems(blocks: list[SceneBlock], role_names: list[str], prefix: str = "") -> list[str]:
+def block_problems(
+    blocks: list[SceneBlock], role_names: list[str], prefix: str = "", limits: RoleLimits | None = None
+) -> list[str]:
     """Fachregeln je Block – gleich für lokales Modell, externe Anbieter und den externen Chat."""
     names = {_norm(n) for n in role_names}
     problems = []
@@ -464,6 +701,11 @@ def block_problems(blocks: list[SceneBlock], role_names: list[str], prefix: str 
             problems.append(f"{prefix}Block {i}: unbekannte Rolle {b.role!r}")
         if "[" in b.text or "]" in b.text:
             problems.append(f"{prefix}Block {i}: Regie gehört in direction, nicht in text")
+        if limits is not None and (name := smuggled_speaker(b.text, limits)):
+            problems.append(
+                f"{prefix}Block {i}: {name!r} spricht im Text, ist aber keine zulässige Rolle "
+                f"(zulässig: {', '.join(limits.names)})"
+            )
     return problems
 
 
@@ -487,12 +729,14 @@ def scene_request(
     removed_texts: list[str] | None = None,
     instruction: str = "",
     num_ctx: int | None = None,
+    limits: RoleLimits | None = None,
 ) -> tuple[str, str, int]:
     """(system, user, Antwortreserve) für eine Szene. ``num_ctx=None``: Bibel ungekürzt (externer Chat)."""
     target = int(scene.get("target_words", 250) or 250)
     # Antwort: Wörter → Tokens plus JSON-Gerüst je Block
     reserve = int(target * 2.2) + 600
-    system = scene_system(settings)
+    system = scene_system(settings, limits)
+    bible = limited_bible(bible, limits)
     fixed = ""
     if fixed_blocks:
         fixed = (
@@ -538,6 +782,7 @@ def write_scene(
     fixed_blocks: list[dict[str, Any]] | None = None,
     removed_texts: list[str] | None = None,
     instruction: str = "",
+    limits: RoleLimits | None = None,
 ) -> Scene:
     system, user, reserve = scene_request(
         bible=bible,
@@ -551,12 +796,13 @@ def write_scene(
         removed_texts=removed_texts,
         instruction=instruction,
         num_ctx=client.num_ctx,
+        limits=limits,
     )
     result = client.chat_json(
         system,
         user,
         Scene,
-        validate=lambda sc: block_problems(sc.blocks, role_names),
+        validate=lambda sc: block_problems(sc.blocks, role_names, limits=limits),
         temperature=0.75,
         seed=29,
         output_reserve=reserve,

@@ -16,6 +16,7 @@ from ..errors import NotFound, UserFacingError
 from ..models import (
     Role,
     Source,
+    Speaker,
     SpeakerClip,
     VoiceConsent,
     VoiceDesignCandidate,
@@ -24,6 +25,7 @@ from ..models import (
     utcnow,
 )
 from ..serializers import job_to_dict
+from ..services import voice_basis
 from ..services import voices as vs
 from ..services.purpose import require_source
 from .deps import DB, AuthDep, get_project
@@ -44,7 +46,8 @@ def consent_to_dict(c: VoiceConsent) -> dict[str, Any]:
     }
 
 
-def voice_to_dict(db: Any, v: VoiceProfile) -> dict[str, Any]:
+def voice_to_dict(db: Any, v: VoiceProfile, index: voice_basis.Index | None = None) -> dict[str, Any]:
+    index = index or voice_basis.Index.load(db, v.project_id)
     versions = db.scalars(
         select(VoiceVersion).where(VoiceVersion.voice_id == v.id).order_by(VoiceVersion.version)
     ).all()
@@ -65,7 +68,9 @@ def voice_to_dict(db: Any, v: VoiceProfile) -> dict[str, Any]:
         "locked": v.locked,
         "current_version_id": v.current_version_id,
         "roles": [r.id for r in roles],
-        "versions": [vs.version_to_dict(x) for x in versions],
+        "versions": [
+            {**vs.version_to_dict(x), "basis": voice_basis.version_basis(db, v, x, index)} for x in versions
+        ],
         "candidates": [vs.candidate_to_dict(c) for c in cands],
         "consents": [consent_to_dict(c) for c in consents],
         "consent_active": any(c.revoked_at is None for c in consents),
@@ -79,14 +84,30 @@ def clone_engine() -> tuple[str, str, str]:
     return "qwen3-tts", s.tts_clone_model, hf_revision(hf_snapshot_path(s.tts_clone_model))
 
 
+def clone_status() -> dict[str, Any]:
+    """Ob Referenzstimmen erzeugt werden können – sonst Grund und nächster Schritt (kein Ersatz)."""
+    engine, model, _ = clone_engine()
+    if engine == "test-tts" or hf_snapshot_path(model) is not None:
+        return {"ready": True, "message": None}
+    return {
+        "ready": False,
+        "message": "Das Modell für Referenzstimmen ist nicht geladen. Lade es unter „Einrichtung“ und "
+        "erzeuge die Stimme danach – es wird keine andere Stimme ersatzweise verwendet.",
+    }
+
+
 @router.get("/projects/{project_id}/voices")
 def list_voices(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
     get_project(db, project_id)
     voices = db.scalars(
         select(VoiceProfile).where(VoiceProfile.project_id == project_id).order_by(VoiceProfile.created_at)
     ).all()
+    index = voice_basis.Index.load(db, project_id)
     return {
-        "voices": [voice_to_dict(db, v) for v in voices],
+        "voices": [voice_to_dict(db, v, index) for v in voices],
+        # Stimmgrundlage aus Schritt 3 je Rolle (Hörproben, Empfehlung, Hindernisse)
+        "role_basis": voice_basis.role_basis(db, project_id),
+        "clone_engine": clone_status(),
         "consent_statement": vs.CONSENT_STATEMENT,
         "test_mode": test_mode(),
     }
@@ -104,6 +125,7 @@ def create_voice(project_id: str, body: VoiceIn, _: AuthDep, db: DB) -> dict[str
     r = db.get(Role, body.role_id) if body.role_id else None
     if body.role_id and (r is None or r.project_id != project_id):
         raise UserFacingError("Rolle nicht gefunden.")
+    voice_basis.ensure_kind_allowed(db, r, body.kind)
     v = VoiceProfile(project_id=project_id, name=body.name.strip(), kind=body.kind, role_id=body.role_id)
     db.add(v)
     db.flush()
@@ -146,6 +168,7 @@ def design(voice_id: str, body: DesignIn, _: AuthDep, db: DB) -> dict[str, Any]:
     v = vs.get_voice(db, voice_id)
     if v.kind != "design":
         raise UserFacingError("Stimmdesign ist nur für Design-Stimmen möglich.")
+    voice_basis.ensure_generation_allowed(db, v)
     engine = "test-tts" if test_mode() else "qwen3-tts"
     return job_to_dict(
         jobs.create_job(
@@ -165,6 +188,7 @@ def select_candidate(voice_id: str, candidate_id: str, _: AuthDep, db: DB) -> di
     c = db.get(VoiceDesignCandidate, candidate_id)
     if c is None or c.voice_id != v.id:
         raise NotFound("Hörprobe")
+    voice_basis.ensure_generation_allowed(db, v)
     for other in db.scalars(select(VoiceDesignCandidate).where(VoiceDesignCandidate.voice_id == v.id)).all():
         other.selected = other.id == c.id
     engine, model, rev = clone_engine()
@@ -213,7 +237,10 @@ def consent(voice_id: str, body: ConsentIn, auth: AuthDep, db: DB) -> dict[str, 
     for vv in db.scalars(
         select(VoiceVersion).where(VoiceVersion.voice_id == v.id, VoiceVersion.confirmed_at.is_(None))
     ).all():
-        if vs.origin_scope_problem(db, v, vv.origin, c) is None:
+        if (
+            vs.origin_scope_problem(db, v, vv.origin, c) is None
+            and voice_basis.origin_role_problem(db, v, vv.origin) is None
+        ):
             vv.consent_id = c.id
     # Nach erneuter Bestätigung: aktuelle Version als neue, nachvollziehbare Version an die neue
     # Berechtigung binden (gleiche Referenz, gleiche Parameter) – nur wenn ihre Herkunft gedeckt ist.
@@ -225,6 +252,7 @@ def consent(voice_id: str, body: ConsentIn, auth: AuthDep, db: DB) -> dict[str, 
         and cur.consent_id != c.id
         and cur.ref_audio_path
         and vs.origin_scope_problem(db, v, cur.origin, c) is None
+        and voice_basis.origin_role_problem(db, v, cur.origin) is None
     ):
         renewed = vs.new_version(
             db,
@@ -266,6 +294,7 @@ class VersionIn(BaseModel):
 @router.post("/voices/{voice_id}/versions")
 def create_version(voice_id: str, body: VersionIn, _: AuthDep, db: DB) -> dict[str, Any]:
     v = vs.get_voice(db, voice_id)
+    voice_basis.ensure_generation_allowed(db, v)
     params = {"seed": 1234, **body.params}
     if body.from_version_id:
         base = db.get(VoiceVersion, body.from_version_id)
@@ -281,6 +310,7 @@ def create_version(voice_id: str, body: VersionIn, _: AuthDep, db: DB) -> dict[s
             problem = vs.origin_scope_problem(db, v, base.origin, active)
             if problem:
                 raise UserFacingError(problem, "Bestätige die Berechtigung für diese Herkunft neu.", 403)
+            voice_basis.ensure_origin_fits(db, v, base.origin)
             consent_id = active.id
         vv = vs.new_version(
             db,
@@ -321,12 +351,21 @@ def create_version(voice_id: str, body: VersionIn, _: AuthDep, db: DB) -> dict[s
         if src is None or src.project_id != v.project_id:
             raise NotFound("Hörprobe")
         require_source(src, "voice")
+        unusable = voice_basis.clip_problem(clip, src)
+        if unusable:
+            raise UserFacingError(
+                f"Diese Hörprobe ist nicht als Referenz geeignet: {unusable}.",
+                "Wähle eine andere Hörprobe oder korrigiere sie in Schritt 3.",
+            )
+        speaker = db.get(Speaker, vs.resolve_speaker(db, clip.speaker_id) or "")
         # Herkunft serverseitig aus dem Clip ermitteln (nie aus der Eingabe übernehmen)
         origin = {
             "type": "reference",
             "clip_id": clip.id,
             "speaker_id": vs.resolve_speaker(db, clip.speaker_id),
+            "speaker_name": speaker.name if speaker else "",
             "source_id": clip.source_id,
+            "source_name": src.display_name,
             "start": clip.start_s,
             "end": clip.end_s,
             "clip_sha256": storage.sha256_file(storage.resolve(clip.path)) if clip.path else None,
@@ -336,6 +375,7 @@ def create_version(voice_id: str, body: VersionIn, _: AuthDep, db: DB) -> dict[s
             raise UserFacingError(
                 problem, "Wähle eine Hörprobe der berechtigten Person oder erneuere die Berechtigung.", 403
             )
+        voice_basis.ensure_origin_fits(db, v, origin)
         engine, model, rev = clone_engine()
         vv = vs.new_version(
             db,
@@ -424,6 +464,9 @@ def adopt(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
             vv = db.get(VoiceVersion, v.current_version_id)
             assert vv is not None
             vs.ensure_synthesis_allowed(db, vv)
+            mismatch = voice_basis.origin_role_problem(db, v, vv.origin)
+            if mismatch:
+                problems.append(f"{r.name}: {mismatch}")
     if problems:
         raise UserFacingError("Noch nicht alle Rollen sind besetzt: " + "; ".join(problems))
     p.voices_adopted_at = utcnow()

@@ -29,6 +29,7 @@ from ..models import (
     VoiceVersion,
     utcnow,
 )
+from . import voice_basis
 from .purpose import source_allows
 
 CONSENT_STATEMENT = (
@@ -101,6 +102,7 @@ def ensure_synthesis_allowed(db: Session, version: VoiceVersion) -> VoiceProfile
             "Wähle eine andere Stimme oder bestätige die Berechtigung neu.",
             403,
         )
+    voice_basis.ensure_new_use(db, voice, version)
     if voice.kind == "reference":
         consent = db.get(VoiceConsent, version.consent_id) if version.consent_id else None
         if consent is None or consent.revoked_at is not None or consent.voice_id != voice.id:
@@ -298,6 +300,10 @@ def new_version(
             shutil.copyfile(storage.resolve(ref_audio_src), tmp)
         vv.ref_audio_path = storage.rel(target)
         vv.ref_audio_sha256 = storage.sha256_file(target)
+        want = (origin or {}).get("clip_sha256") if not (origin or {}).get("derived_from") else None
+        if want and want != vv.ref_audio_sha256:
+            # Hörprobe während der Übernahme neu zugeschnitten: Herkunft und Audio müssen zusammenpassen
+            raise Conflict("Die Hörprobe wurde gerade geändert.", "Wähle die Hörprobe erneut.")
     return vv
 
 

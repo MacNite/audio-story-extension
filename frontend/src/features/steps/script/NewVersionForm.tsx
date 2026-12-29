@@ -3,11 +3,12 @@ import { FileText, FileUp, LayoutTemplate, ScrollText } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { errorCode } from '../../../api/client'
 import { scriptApi } from '../../../api/endpoints'
-import type { Role, ScriptVersionDetail, TemplateSettings } from '../../../api/types'
+import type { Role, RolePolicySummary, ScriptVersionDetail, TemplateSettings } from '../../../api/types'
 import { Button } from '../../../components/ui/Button'
 import { ErrorBox, Notice } from '../../../components/ui/ErrorBox'
 import { Checkbox, Field, Input, Segmented, Textarea } from '../../../components/ui/Field'
 import { formatNumber } from '../../../lib/format'
+import { RoleLimitNote } from './RoleLimit'
 
 type Mode = 'template' | 'import' | 'transcript'
 
@@ -16,15 +17,20 @@ const MAX_IMPORT = 2_000_000
 export function NewVersionForm({
   projectId,
   roles,
+  policy,
   onCreated,
   onCancel,
 }: {
   projectId: string
   roles: Role[]
+  policy?: RolePolicySummary
   onCreated: (v: ScriptVersionDetail) => void
   onCancel?: () => void
 }) {
   const qc = useQueryClient()
+  const strict = !!policy?.existing_roles_only
+  // Eingeschränkt sind nur bestätigte Rollen wählbar
+  const choices = strict ? roles.filter((r) => policy.allowed.some((a) => a.id === r.id)) : roles
   const [mode, setMode] = useState<Mode>('template')
   const [title, setTitle] = useState('Fortsetzung')
   const [s, setS] = useState<TemplateSettings>({
@@ -40,12 +46,17 @@ export function NewVersionForm({
   const [text, setText] = useState('')
   const [fileError, setFileError] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  const chosenRoles = () => {
+    const picked = choices.map((r) => r.name).filter((n) => (s.roles ?? []).includes(n))
+    // Alle gewählt = keine Einschränkung der Auswahl: später bestätigte Rollen gehören dann automatisch dazu
+    return strict && picked.length === choices.length ? [] : picked
+  }
   const create = useMutation({
     mutationFn: (unclearToNarrator: boolean) =>
       scriptApi.create(projectId, {
         mode,
         title: title.trim() || 'Fortsetzung',
-        settings: mode === 'template' ? s : {},
+        settings: mode === 'template' ? { ...s, roles: chosenRoles() } : {},
         text: mode === 'import' ? text : undefined,
         ...(unclearToNarrator ? { unclear_to_narrator: true } : {}),
       }),
@@ -80,6 +91,7 @@ export function NewVersionForm({
         </h2>
         <p className="text-sm text-muted">Wähle, wie die Fassung entsteht. Du kannst danach jeden Block bearbeiten.</p>
       </div>
+      <RoleLimitNote projectId={projectId} />
       <Segmented<Mode>
         label="Art der neuen Fassung"
         value={mode}
@@ -121,11 +133,11 @@ export function NewVersionForm({
               {({ id }) => <Input id={id} type="number" min={1} max={60} value={s.chapters ?? ''} onChange={(e) => set('chapters', Number(e.target.value) || undefined)} />}
             </Field>
           </div>
-          {roles.length ? (
-            <fieldset>
-              <legend className="hw-label">Rollen, die vorkommen sollen</legend>
+          {choices.length ? (
+            <fieldset data-testid="template-roles">
+              <legend className="hw-label">{strict ? 'Zugelassene Rollen dieser Fassung' : 'Rollen, die vorkommen sollen'}</legend>
               <div className="flex flex-wrap gap-x-4 gap-y-2">
-                {roles.map((r) => (
+                {choices.map((r) => (
                   <Checkbox
                     key={r.id}
                     checked={(s.roles ?? []).includes(r.name)}
@@ -134,6 +146,7 @@ export function NewVersionForm({
                   />
                 ))}
               </div>
+              {strict ? <p className="mt-1.5 text-xs text-muted">Nicht gewählte Rollen kommen nicht vor. Ohne Auswahl sind alle bestätigten Rollen zugelassen.</p> : null}
             </fieldset>
           ) : null}
         </div>
@@ -143,8 +156,8 @@ export function NewVersionForm({
         <div className="space-y-3">
           <p className="flex items-start gap-2 text-sm text-muted">
             <FileText className="mt-0.5 size-4 shrink-0" aria-hidden /> Format: „Name: gesprochener Text“ je Zeile, Absätze ohne Namen spricht
-            der Erzähler, Kapitel beginnen mit „# Titel“, Regieanweisungen stehen in [eckigen Klammern] oder als „(Regie: …)“. Unbekannte
-            Namen werden als neue Rollen angelegt.
+            der Erzähler, Kapitel beginnen mit „# Titel“, Regieanweisungen stehen in [eckigen Klammern] oder als „(Regie: …)“.{' '}
+            {strict ? 'Unbekannte Namen werden abgelehnt – lege fehlende Rollen vorher in Schritt 3 an.' : 'Unbekannte Namen werden als neue Rollen angelegt.'}
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" icon={<FileUp className="size-3.5" aria-hidden />} onClick={() => fileRef.current?.click()}>

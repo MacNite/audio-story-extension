@@ -15,7 +15,7 @@ import { Fragment, useMemo, useState } from 'react'
 import { scriptApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
 import { resourceApi, resourceKeys } from '../../../api/resources'
-import type { Asset, Job, Role, ScriptBlock, ScriptChapter, ScriptVersionDetail, Voice } from '../../../api/types'
+import type { Asset, Job, Role, RolePolicySummary, ScriptBlock, ScriptChapter, ScriptVersionDetail, Voice } from '../../../api/types'
 import { InlineJob } from '../../../components/jobs/JobCard'
 import { AiTargetLine } from '../../../components/textai/AiStart'
 import { useAiStart } from '../../../components/textai/useAiStart'
@@ -30,13 +30,14 @@ import { isActive } from '../../../hooks/useJobs'
 import { useSave } from '../../../hooks/useSave'
 import { useSynced } from '../../../hooks/useSynced'
 import { cn } from '../../../lib/cn'
-import { formatDuration, formatNumber } from '../../../lib/format'
+import { formatDuration, formatNumber, sentences } from '../../../lib/format'
 import { CueMarkers } from '../resources/CueMarkers'
 import { PlacementDialog } from '../resources/PlacementDialog'
 import { addCues, chapterMarkers } from '../resources/cueLogic'
 import { useCueLayer, useCueOverview } from '../resources/useCues'
 import { BlockCard } from './BlockCard'
 import { ExternalChatDialog } from './ExternalChatDialog'
+import { RoleLimitNote, VersionRolesEditor } from './RoleLimit'
 
 
 function StatsBar({ version, roles }: { version: ScriptVersionDetail; roles: Role[] }) {
@@ -204,7 +205,7 @@ function RewriteDialog({
   busy,
   manualCount,
   projectId,
-  versionId,
+  version,
   sceneId,
 }: {
   open: boolean
@@ -213,7 +214,7 @@ function RewriteDialog({
   busy: boolean
   manualCount: number
   projectId: string
-  versionId: string
+  version: ScriptVersionDetail
   sceneId: string
 }) {
   const [text, setText] = useState('')
@@ -245,12 +246,13 @@ function RewriteDialog({
         <Field label="Anweisung" help="Z. B. „spannender, mehr Dialog zwischen Lena und dem Kapitän, kürzer“.">
           {({ id, describedBy }) => <Textarea id={id} aria-describedby={describedBy} value={text} onChange={(e) => setText(e.target.value)} rows={3} />}
         </Field>
+        <RoleLimitNote projectId={projectId} version={version} />
         {manualCount ? (
           <Notice tone="info">
             {manualCount} manuell bearbeitete{manualCount === 1 ? 'r Block bleibt' : ' Blöcke bleiben'} erhalten.
           </Notice>
         ) : null}
-        {open ? <AiTargetLine projectId={projectId} kind="rewrite_scene" params={{ version_id: versionId, scene_id: sceneId, instruction: '' }} /> : null}
+        {open ? <AiTargetLine projectId={projectId} kind="rewrite_scene" params={{ version_id: version.id, scene_id: sceneId, instruction: '' }} /> : null}
       </div>
     </Dialog>
   )
@@ -326,7 +328,7 @@ function SceneGroup({
         manualCount={blocks.filter((b) => b.manual).length}
         onSubmit={rewrite}
         projectId={projectId}
-        versionId={version.id}
+        version={version}
         sceneId={sceneId}
       />
       {external ? (
@@ -504,6 +506,7 @@ export function VersionHeader({
   projectId,
   version,
   roles = [],
+  policy,
   outlineJob,
   scenesJob,
   onFork,
@@ -512,6 +515,7 @@ export function VersionHeader({
   projectId: string
   version: ScriptVersionDetail
   roles?: Role[]
+  policy?: RolePolicySummary
   outlineJob: Job | null
   scenesJob: Job | null
   onFork: () => void
@@ -596,6 +600,17 @@ export function VersionHeader({
         )}
       </div>
       <StatsBar version={version} roles={roles} />
+      {version.stale_reasons?.length ? (
+        <Notice tone="warning" title={editable ? 'Dieser Entwurf ist veraltet' : 'Seit dieser Fassung hat sich etwas geändert'} testId="version-stale">
+          {sentences(version.stale_reasons)}{' '}
+          {editable
+            ? version.mode === 'template'
+              ? 'Erzeuge den Handlungsplan und die Szenen neu. Vorhandener Text bleibt bis dahin erhalten.'
+              : ''
+            : 'Die Fassung bleibt unverändert. Mit „Neue Version bearbeiten“ entsteht eine Kopie, die du neu erzeugen kannst.'}
+        </Notice>
+      ) : null}
+      {editable && version.mode === 'template' && policy ? <VersionRolesEditor projectId={projectId} version={version} roles={roles} policy={policy} /> : null}
       {editable && version.mode === 'template' ? (
         <div className="flex flex-wrap items-center gap-2">
           <Button

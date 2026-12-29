@@ -188,6 +188,9 @@ function PersonRow({
           <p className="text-xs text-subtle">Noch keine Stimmvorgabe – entsteht beim Entwerfen automatisch aus der Beschreibung.</p>
         )
       ) : null}
+      {p.reference_required && p.status === 'voice_missing' ? (
+        <p className="text-xs text-info">Hat Hörproben aus Schritt 3 – die Stimme entsteht unten in der Rollenkarte als Referenzstimme.</p>
+      ) : null}
       {editing ? <BriefEditor projectId={projectId} person={p} bibleNames={bibleNames} onDone={() => setEditing(false)} /> : null}
       <div className="flex flex-wrap gap-1.5">
         {p.role_id && !editing ? (
@@ -251,12 +254,13 @@ export function CastingPanel({ projectId }: { projectId: string }) {
   const briefJob = useJobsOfKind(projectId, 'voice_briefs')
   const designJobs = useJobsOfKind(projectId, 'voice_design')
   const persons = useMemo(() => sortPersons(q.data?.persons ?? []), [q.data])
+  const existingOnly = !!q.data?.existing_roles_only
   const selected = useMemo(() => {
-    const base = picked ?? defaultSelection(persons)
+    const base = picked ?? defaultSelection(persons, existingOnly)
     // nur, was noch auswählbar ist (Status kann sich durch Live-Ereignisse ändern)
     return new Set(persons.filter((p) => base.has(p.key) && !p.ignored && p.status !== 'ready' && p.status !== 'locked').map((p) => p.key))
-  }, [picked, persons])
-  const plan = useMemo(() => planSelection(persons, selected), [persons, selected])
+  }, [picked, persons, existingOnly])
+  const plan = useMemo(() => planSelection(persons, selected, existingOnly), [persons, selected, existingOnly])
   const freeBibleNames = useMemo(() => persons.filter((p) => !p.role_id && p.bible_name).map((p) => p.bible_name as string), [persons])
 
   const setOverview = (ov: Partial<CastingOverview>) => {
@@ -388,6 +392,12 @@ export function CastingPanel({ projectId }: { projectId: string }) {
             Stimme. Ohne sie lässt sich das Skript nicht freigeben.
           </Notice>
         ) : null}
+        {existingOnly && ov.summary.role_missing ? (
+          <Notice tone="info" title="Nur vorhandene Rollen" testId="casting-existing-only">
+            In Schritt 5 ist „Nur vorhandene Rollen verwenden“ eingeschaltet. Aus Serienbibel und Handlungsplan entstehen deshalb keine neuen Rollen.
+            Lege sie bei Bedarf selbst in Schritt 3 an.
+          </Notice>
+        ) : null}
         {!hint ? (
           <Notice tone="success" title="Alle Personen sind besetzt" testId="casting-complete">
             Jede Rolle hat eine bestätigte Stimme.
@@ -450,7 +460,7 @@ export function CastingPanel({ projectId }: { projectId: string }) {
             {plan.briefRoles.length ? <AiTargetLine projectId={projectId} kind="voice_briefs" params={{ role_ids: plan.briefRoles, overwrite }} /> : null}
             {plan.designRoles.length < plan.briefRoles.length ? (
               <p className="text-xs text-subtle">
-                Rollen mit Standard- oder Referenzstimme bzw. schon bestätigter Stimme werden beim Entwerfen übersprungen.
+                Rollen mit Hörproben (Referenzstimme in der Rollenkarte), mit Standardstimme bzw. schon bestätigter Stimme werden beim Entwerfen übersprungen.
               </p>
             ) : null}
             {runningDesigns ? (

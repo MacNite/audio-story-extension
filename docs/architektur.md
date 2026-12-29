@@ -112,6 +112,14 @@ Anleitung in [besetzung.md](besetzung.md).
 * **Rückkopplung:** `Outline.new_characters` → `ensure_outline_roles` (+ Regelvorgabe) im Auftrag
   `outline`; Live-Ereignis `roles` lädt Abgleich und Hinweise in Schritt 4 und 5 neu.
 
+## Quellenart, Stimmgrundlage und Rollenvorgabe
+
+Anleitung und Regeln in [quellen-stimmen-rollen.md](quellen-stimmen-rollen.md).
+
+* `services/source_context.py`: Quellenart als Kontext und Prüfsumme der Serienbibel (Reihenfolge, Modus).
+* `services/voice_basis.py`: Hörproben je Rolle, Vorauswahl, Pflicht zur Referenzstimme, Abgleich der Herkunft.
+* `services/role_policy.py`: erlaubte Rollen für alle Textwege; Rollenstand als Prüfsumme an Auftrag und Ergebnis.
+
 ## Hörspiel-Soundstudio
 
 Paket `backend/hoerwerk/sound/`, Anleitung in [soundstudio.md](soundstudio.md).

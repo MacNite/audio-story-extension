@@ -71,6 +71,7 @@ import type { StepProps } from '../../project/stepProps'
 import { stepPath } from '../../project/steps'
 import { sourceTrack, usageOf, usageToFlags } from '../common'
 import { ResourcesTab } from './ResourcesTab'
+import { SourceModeCard } from './SourceModeCard'
 import { DropZone, InterruptedUploads, UploadList } from './UploadParts'
 
 const LOW_SPACE = 5 * 1000 * 1000 * 1000
@@ -404,7 +405,7 @@ function SourceCard({
 // ---------------------------------------------------------------------------- Schritt
 type Tab = 'quellen' | 'ressourcen'
 
-export default function SourcesStep({ projectId, step }: StepProps) {
+export default function SourcesStep({ projectId, project, step }: StepProps) {
   const qc = useQueryClient()
   const toast = useToast()
   const navigate = useNavigate()
@@ -440,6 +441,8 @@ export default function SourcesStep({ projectId, step }: StepProps) {
         await sourceApi.order(projectId, ids)
       } finally {
         void qc.invalidateQueries({ queryKey: qk.sources(projectId) })
+        // Die Reihenfolge ist Teil der Grundlage von Serienbibel und Fassungen
+        void qc.invalidateQueries({ queryKey: qk.bible(projectId) })
       }
     })
   }
@@ -550,6 +553,7 @@ export default function SourcesStep({ projectId, step }: StepProps) {
             Ziehe deine Hörbuchdateien in das Feld oben oder wähle sie aus.
           </EmptyState>
         ) : null}
+        <SourceModeCard projectId={projectId} mode={project.source_mode ?? 'separate_books'} />
         <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
           <SortableContext items={sources.map((s) => s.id)} strategy={verticalListSortingStrategy}>
             <ol className="space-y-4" aria-label="Quellen in Reihenfolge">

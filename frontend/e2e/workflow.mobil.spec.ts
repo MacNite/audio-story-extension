@@ -127,6 +127,50 @@ test('Sprecherprüfung mobil: alle Ansichten ohne Querscrollen', async () => {
   }
 })
 
+test('Sprecherauswahl mit 20 Sprechern, Quellenart, Stimmgrundlage und Rollenvorgabe bei 360 px', async () => {
+  const size = page.viewportSize()!
+  await page.setViewportSize({ width: 360, height: 740 })
+  // Viele Sprecher und lange Quellennamen nur in der Antwort ergänzen – der Server bleibt unverändert
+  const url = `**/api/projects/${projectId}/speakers`
+  await page.route(url, async (route) => {
+    const r = await route.fetch()
+    const body = (await r.json()) as { speakers: Array<Record<string, unknown>> }
+    const first = body.speakers[0]
+    for (let i = body.speakers.length; i < 20; i++) {
+      body.speakers.push({ ...first, id: `zusatz-${i}`, name: `Zusatzstimme ${i}`, clips: [], source_name: `Eine_sehr_lange_Quellenbezeichnung_ohne_Leerzeichen_Teil_${i}_ungekürzt.mp3` })
+    }
+    await route.fulfill({ response: r, json: body })
+  })
+  await page.goto(`/projekte/${projectId}/schritt/sprecher`)
+  const cards = page.getByTestId('role-card')
+  await expect(cards.first()).toBeVisible()
+  await expect(page.locator('[data-testid="speaker-picker-toggle"][aria-expanded="true"]')).toHaveCount(0)
+  const card = cards.last()
+  await card.getByTestId('speaker-picker-toggle').click()
+  await expect(card.getByRole('checkbox')).toHaveCount(20)
+  await expectNoHorizontalOverflow(page)
+  await shot(page, 'mobil-03-sprecherauswahl')
+  await card.getByRole('searchbox', { name: 'Sprecher suchen' }).fill('Teil_19')
+  await expect(card.getByRole('checkbox')).toHaveCount(1)
+  await card.getByRole('checkbox').click({ trial: true }) // erreichbar, nicht vom Player verdeckt
+  await card.getByTestId('speaker-picker-toggle').click()
+  await expect(card.getByRole('checkbox')).toHaveCount(0)
+  await page.unroute(url)
+
+  for (const [step, probe] of [
+    ['quellen', 'source-mode'],
+    ['stimmen', 'voice-basis'],
+    ['skript', 'role-limit'],
+  ]) {
+    await page.goto(`/projekte/${projectId}/schritt/${step}`)
+    await page.getByTestId(probe).first().scrollIntoViewIfNeeded()
+    await expect(page.getByTestId(probe).first()).toBeVisible()
+    await expectNoHorizontalOverflow(page)
+    await shot(page, `mobil-10-${probe}`)
+  }
+  await page.setViewportSize(size)
+})
+
 test('Text-KI-Einrichtung mobil: Anbieter, Aufgaben als beschriftete Formulare', async () => {
   await page.goto('/einrichtung#ki-anbieter')
   await expect(page.getByTestId('textai-mode')).toBeVisible()
