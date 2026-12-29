@@ -1,5 +1,5 @@
 import { ApiError, errorMessage } from '../api/client'
-import type { Source, UploadInfo } from '../api/types'
+import type { UploadInfo } from '../api/types'
 import { crc32OfSlice } from './crc32'
 
 /**
@@ -30,12 +30,15 @@ export interface UploadItem {
   state: UploadState
   speed: number
   error: { message: string; hint: string | null } | null
+  /** Kennung der entstandenen Quelle bzw. Audioressource */
   sourceId: string | null
   resumed: boolean
+  /** Zusätzliche Audioressource: beim Hochladen gewählter Typ */
+  resourceType: string | null
 }
 
 export interface UploadTransport {
-  create(projectId: string, filename: string, size: number): Promise<UploadInfo>
+  create(projectId: string, filename: string, size: number, resourceType: string | null): Promise<UploadInfo>
   get(uploadId: string): Promise<UploadInfo>
   sendChunk(
     uploadId: string,
@@ -44,7 +47,7 @@ export interface UploadTransport {
     onProgress: (loaded: number) => void,
     signal: AbortSignal,
   ): Promise<UploadInfo>
-  complete(uploadId: string): Promise<Source>
+  complete(uploadId: string): Promise<{ id: string }>
   abort(uploadId: string): Promise<void>
 }
 
@@ -68,7 +71,9 @@ export interface UploadManagerOptions {
   chunkSize?: number
   now?: () => number
   sleep?: (ms: number) => Promise<void>
-  onSourceCreated?: (source: Source) => void
+  onSourceCreated?: (created: { id: string }) => void
+  /** Bereich der gespeicherten Uploads – Quellen und Audioressourcen setzen nie gegenseitig fort */
+  storeScope?: string
 }
 
 export const MAX_CHUNK = 8 * 1024 * 1024
@@ -109,8 +114,8 @@ export class UploadManager {
   private readonly listeners = new Set<Listener>()
   private readonly controllers = new Map<string, AbortController>()
   private active: string | null = null
-  private readonly opts: Required<Omit<UploadManagerOptions, 'onSourceCreated'>> &
-    Pick<UploadManagerOptions, 'onSourceCreated'>
+  private readonly opts: Required<Omit<UploadManagerOptions, 'onSourceCreated' | 'storeScope'>> &
+    Pick<UploadManagerOptions, 'onSourceCreated' | 'storeScope'>
   private lastProgress = new Map<string, { t: number; bytes: number }>()
 
   constructor(
@@ -156,10 +161,10 @@ export class UploadManager {
   }
 
   /** Dateien einreihen. Bereits laufende identische Dateien werden nicht doppelt angelegt. */
-  add(files: File[]): UploadItem[] {
+  add(files: File[], resourceType: string | null = null): UploadItem[] {
     const added: UploadItem[] = []
     for (const file of files) {
-      const key = uploadStoreKey(this.projectId, file)
+      const key = uploadStoreKey(`${this.opts.storeScope ?? ''}${this.projectId}`, file)
       const existing = this.find(key)
       if (existing && !['done', 'cancelled', 'error'].includes(existing.state)) continue
       if (existing) this.items = this.items.filter((i) => i.key !== key)
@@ -176,6 +181,7 @@ export class UploadManager {
         error: null,
         sourceId: null,
         resumed: false,
+        resourceType,
       }
       this.items.push(item)
       added.push(item)
@@ -302,7 +308,7 @@ export class UploadManager {
       if (!this.stillActive(key)) return
       if (!info) {
         this.store.removeItem(key)
-        info = await this.transport.create(this.projectId, item.name, item.size)
+        info = await this.transport.create(this.projectId, item.name, item.size, item.resourceType)
         item = this.find(key)
         if (!item) return
         this.save(item, info.id)

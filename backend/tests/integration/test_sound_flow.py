@@ -11,7 +11,6 @@ import io
 import math
 import struct
 import wave
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -20,7 +19,6 @@ from sqlalchemy import select
 from hoerwerk.config import get_settings
 from hoerwerk.db import session_scope
 from hoerwerk.models import (
-    AppSetting,
     Role,
     ScriptBlock,
     ScriptChapter,
@@ -30,8 +28,6 @@ from hoerwerk.models import (
 )
 
 from .conftest import create_user, user_client
-
-MASTER = "pytest-master-schluessel-0123456789abcdef"
 
 
 def _wav(seconds: float = 0.6, freq: float = 330.0) -> bytes:
@@ -47,48 +43,6 @@ def _wav(seconds: float = 0.6, freq: float = 330.0) -> bytes:
         w.setframerate(rate)
         w.writeframes(frames)
     return buf.getvalue()
-
-
-@pytest.fixture()
-def api(authed: tuple[Any, dict[str, str]], monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
-    c, h = authed
-    monkeypatch.setenv("HOERWERK_TEXTAI_MASTER_KEY", MASTER)
-    get_settings.cache_clear()
-
-    class A:
-        client = c
-        headers = h
-
-        def req(self, method: str, url: str, expect: int | tuple[int, ...] = 200, **kw: Any) -> Any:
-            r = c.request(method, url, headers=h, **kw)
-            exp = expect if isinstance(expect, tuple) else (expect,)
-            assert r.status_code in exp, f"{method} {url} → {r.status_code}: {r.text[:800]}"
-            return r.json() if r.headers.get("content-type", "").startswith("application/json") else r
-
-        def get(self, url: str, **kw: Any) -> Any:
-            return self.req("GET", url, **kw)
-
-        def post(self, url: str, body: Any = None, **kw: Any) -> Any:
-            return self.req("POST", url, json=body, **kw)
-
-        def put(self, url: str, body: Any = None, **kw: Any) -> Any:
-            return self.req("PUT", url, json=body, **kw)
-
-        def patch(self, url: str, body: Any = None, **kw: Any) -> Any:
-            return self.req("PATCH", url, json=body, **kw)
-
-    yield A()
-    with session_scope() as db:  # globale Sound-Einstellungen zurücksetzen
-        row = db.get(AppSetting, "sound")
-        if row is not None:
-            db.delete(row)
-        for s in db.scalars(select(SoundSecret)).all():
-            db.delete(s)
-    from hoerwerk.redis_client import get_redis
-
-    for k in get_redis().scan_iter("sound:*"):
-        get_redis().delete(k)
-    get_settings.cache_clear()
 
 
 BLOCKS = [
@@ -141,7 +95,7 @@ def _project(api: Any, kind: str = "radio_play", **extra: Any) -> str:
 
 def _job(api: Any, job: dict[str, Any], status: str = "succeeded") -> dict[str, Any]:
     j = api.get(f"/api/jobs/{job['id']}")
-    assert j["status"] == status, j
+    assert j["status"] == status, (j.get("error"), j.get("error_hint"), j)
     return dict(j)
 
 

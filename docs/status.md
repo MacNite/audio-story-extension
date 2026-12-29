@@ -1,6 +1,7 @@
 # Stand und offene Punkte
 
-Stand: 28.12.2026 · Zweig `claude/gifted-gates-c364m8` · Version 0.1.0 · Manueller Sprecher- und Rollen-Editor
+Stand: 29.12.2026 · Zweig `claude/adoring-edison-nced7h` · Version 0.1.0 · Zusätzliche Audioressourcen
+([audioressourcen.md](audioressourcen.md)); davor Manueller Sprecher- und Rollen-Editor
 ([manuelle-sprecherzuordnung.md](manuelle-sprecherzuordnung.md)); davor Sprechererkennung 2.0
 ([speaker-recognition-v2.md](speaker-recognition-v2.md)); davor „Externer Chat“: Schreibaufgaben
 ohne API über ein Markdown-Paket und geprüften JSON-Import ([text-ki.md](text-ki.md#ohne-api-externer-chat-kopieren-und-einfügen)); davor Besetzungsabgleich mit
@@ -17,6 +18,7 @@ als geprüft steht, gilt als nicht geprüft.
 | Bereich | Inhalt |
 | --- | --- |
 | Schritt 1 – Quellen | Fortsetzbare Uploads in Teilen (bis 20 GiB), Formatprüfung per ffprobe, Abweisung von DRM-Codecs, Duplikaterkennung, Kapitel aus M4B, Wellenform, Reihenfolge, Verwendung (Text/Stimme/beides), Rechtebestätigung je Datei (serverseitig erzwungen) |
+| Audioressourcen (Schritte 1, 5, 7) | Fertige Dateien (Intro, Titelmusik, Trenner, Outro …) unverändert einfügen, unabhängig vom Soundstudio und ohne jede Auswertung: eigener Reiter mit fortsetzbaren Uploads, Typ, Standardplatzierung, Rechten und Lizenz; Platzierung an Buch, Kapiteln, Szenen und Blöcken mit Vorrang Projekt → Skript → Produktion, Herkunft, Reihenfolge, Ausschluss, veralteten Zielen; Abspielfolge mit geschätzten Zeiten, Übergangs-Hörprobe, eingefrorener Stand mit Prüfsummen, samplegenaue Montage in WAV, M4B und MP3; Migration `0009` |
 | Schritt 2 – Transkript | faster-whisper (small, INT8), Wortzeiten, unsichere Stellen, Bearbeiten mit Autospeichern, Teilen/Zusammenfügen, Rückgängig, Suche über alle Transkripte, Nahtstellenprüfung, Export TXT/SRT/JSON, Freigabe |
 | Schritt 3 – Sprecher | sherpa-onnx (Segmentierung + Sprecher-Embeddings), Stufen Schnell/Ausgewogen/Maximale Genauigkeit, erwartete Stimmenzahl nur als Richtwert, mehrere Stimmproben je Person, dauerhafte Entscheidungen „gleich/verschieden/geprüft“, Prüfliste, A/B-Vergleich, Vorschlag zum Aufteilen, Zeitleiste mit Mehrfachauswahl, Besetzung der Serie, Vorschau vor Neuanalyse, Rückgängig, experimentelle Dialogspur, Hörproben mit Eignungsbewertung, Rollenvorschläge mit geprüften Belegen (mehrere Rollen je Sprecher, bestätigte Rollen bleiben unberührt); Migration `0007` |
 | Schritt 3 – Manueller Editor | Zuordnen ganz ohne Erkennung: drei zeitgleiche Spuren (Audio, Transkript, Zuordnung), Bereichs- und Mehrfachauswahl, Teilen an Wortgrenzen bzw. mit bestätigter Zeit, „Auswahl hören“ mit Wiederholung, Schnellwahl 1–9, Fortschritt, Filter, Suche; Modi 1:1 und getrennt mit serverseitiger Prüfung; jede Aktion atomar mit Revision und als ein Schritt rücknehmbar; Handarbeit bleibt bei Erkennung und neuer Transkription; Abschluss mit bewusst offenen Stellen; Skriptimport rät keine Rolle; Migration `0008` |
@@ -34,6 +36,21 @@ als geprüft steht, gilt als nicht geprüft.
 | Benutzerverwaltung | Rollen Administration/Bearbeitung, Berechtigung „Externe Text-KI“ je Konto, eigenes Passwort beim ersten Anmelden, Sperren (beendet Sitzungen und Live-Verbindungen), Passwort zurücksetzen, Löschen mit Übertragung der Projekte, immer mindestens ein aktives Admin-Konto; Projekte privat (Standard für neue) oder geteilt, Verwalten durch Eigentum oder Administration; zentrale Sichtbarkeitsprüfung je geladener Zeile (`access.py`), Einrichtung/KI-Anbieter/Benutzer nur für Administration; Migration `0003` (bestehende Konten → Administration, bestehende Projekte → geteilt); `reset-password --admin` |
 
 ## Geprüft
+
+### Zusätzliche Audioressourcen (dieser Zweig, ohne Docker-Stack)
+
+| Prüfung (29.12.2026, Entwicklungscontainer) | Ergebnis |
+| --- | --- |
+| Ruff (Lint + Format), Mypy | bestanden |
+| Pytest (Unit + Integration mit PostgreSQL 16 und Redis) | 390 bestanden, davon neu: Abspielfolge mit drei Kapiteln am Ton erkannt, Einfügungen im WAV-Master samplegleich, Original-Prüfsummen unverändert, Platzierungsänderung ohne neue Synthese, fehlendes Original lässt den letzten Export stehen, gemeinsam mit freigegebenem Vertonungsplan |
+| Migration `0008` → `0009`, zurück und erneut; `alembic check` | bestanden, keine Abweichung |
+| Frontend: ESLint, TypeScript, Vitest, Produktions-Build | bestanden (181 Unit-Tests) |
+| API-Gesamtablauf gegen `scripts/dev-local.sh` (Test-Engines) | 162 Prüfungen bestanden |
+| Playwright Desktop + Pixel 7 gegen `dev-local.sh` + Vite-Vorschau | 59 bestanden, neu `workflow.zressourcen.desktop` und mobile Prüfung |
+| `scripts/validate_compose.sh` | bestanden |
+
+Nicht geprüft: echte Hörbücher und Musikdateien, lange Bücher auf dem Zielserver, Firefox und Safari, Screenreader.
+Bewusst nicht umgesetzt: KI-Vorschläge für Platzierungen.
 
 ### Manueller Sprecher- und Rollen-Editor (dieser Zweig, ohne Docker-Stack)
 

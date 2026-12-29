@@ -9,11 +9,12 @@ import {
 } from '@dnd-kit/core'
 import { missingCasting, SCRIPT_STATUS_LABEL } from './scriptLogic'
 import { SortableContext, arrayMove, sortableKeyboardCoordinates, verticalListSortingStrategy } from '@dnd-kit/sortable'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Clock, FileText, ListTree, MessagesSquare, Pencil, Plus, Sparkles, Trash2, Wand2 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { Fragment, useMemo, useState } from 'react'
 import { scriptApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
+import { resourceApi, resourceKeys } from '../../../api/resources'
 import type { Asset, Job, Role, ScriptBlock, ScriptChapter, ScriptVersionDetail, Voice } from '../../../api/types'
 import { InlineJob } from '../../../components/jobs/JobCard'
 import { AiTargetLine } from '../../../components/textai/AiStart'
@@ -30,6 +31,10 @@ import { useSave } from '../../../hooks/useSave'
 import { useSynced } from '../../../hooks/useSynced'
 import { cn } from '../../../lib/cn'
 import { formatDuration, formatNumber } from '../../../lib/format'
+import { CueMarkers } from '../resources/CueMarkers'
+import { PlacementDialog } from '../resources/PlacementDialog'
+import { addCues, chapterMarkers } from '../resources/cueLogic'
+import { useCueLayer, useCueOverview } from '../resources/useCues'
 import { BlockCard } from './BlockCard'
 import { ExternalChatDialog } from './ExternalChatDialog'
 
@@ -407,6 +412,13 @@ export function ChapterEditor({
     })
   }
   const per = version.stats.per_chapter[chapter.id]
+  // Audioressourcen: nicht gesprochene Einspielungen, zwischen den Blöcken sichtbar
+  const library = useQuery({ queryKey: resourceKeys.list(projectId), queryFn: () => resourceApi.list(projectId) })
+  const hasResources = !!library.data?.resources.length
+  const cues = useCueOverview(projectId, hasResources ? version.id : null)
+  const { change } = useCueLayer(projectId, version.id, 'script')
+  const [insertAt, setInsertAt] = useState<{ scope: 'block_before' | 'block_after'; sid: string } | null>(null)
+  const markers = useMemo(() => (cues.data ? chapterMarkers(cues.data, chapter.stable_id) : null), [cues.data, chapter.stable_id])
 
   return (
     <div className="space-y-3" data-testid="chapter-editor">
@@ -421,6 +433,7 @@ export function ChapterEditor({
           {editable ? 'Lass Szenen schreiben oder füge selbst Blöcke hinzu.' : 'Dieses Kapitel ist leer.'}
         </EmptyState>
       ) : null}
+      <CueMarkers entries={markers?.start} />
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
         <SortableContext items={blocks.map((b) => b.id)} strategy={verticalListSortingStrategy}>
           {groups.map((g, gi) => (
@@ -436,24 +449,39 @@ export function ChapterEditor({
             >
               <ol className="space-y-2">
                 {g.blocks.map((b) => (
-                  <BlockCard
-                    key={b.id}
-                    projectId={projectId}
-                    version={version}
-                    block={b}
-                    roles={roles}
-                    voices={voices}
-                    assets={assets}
-                    chapters={version.chapters}
-                    editable={editable}
-                    dragDisabled={false}
-                  />
+                  <Fragment key={b.id}>
+                    <CueMarkers entries={markers?.before.get(b.stable_id)} as="li" />
+                    <BlockCard
+                      projectId={projectId}
+                      version={version}
+                      block={b}
+                      roles={roles}
+                      voices={voices}
+                      assets={assets}
+                      chapters={version.chapters}
+                      editable={editable}
+                      dragDisabled={false}
+                      onInsertAudio={editable && cues.data ? (scope, sid) => setInsertAt({ scope, sid }) : undefined}
+                    />
+                    <CueMarkers entries={markers?.after.get(b.stable_id)} as="li" />
+                  </Fragment>
                 ))}
               </ol>
             </SceneGroup>
           ))}
         </SortableContext>
       </DndContext>
+      <CueMarkers entries={markers?.end} />
+      {insertAt && cues.data && library.data ? (
+        <PlacementDialog
+          open
+          onOpenChange={(o) => !o && setInsertAt(null)}
+          data={cues.data}
+          resources={library.data.resources}
+          initial={{ scope: insertAt.scope, targets: [insertAt.sid] }}
+          onSubmit={(d) => void change((l) => addCues(l, d.resourceId, d.scope, d.targets))}
+        />
+      ) : null}
       {editable ? (
         <Button size="sm" variant="secondary" icon={<Plus className="size-3.5" aria-hidden />} loading={addBlock.isPending} onClick={() => addBlock.mutate()}>
           Block am Kapitelende hinzufügen

@@ -24,6 +24,9 @@ Produktion. Übertragen werden dabei nur Geräuschsuchbegriffe. Siehe [docs/soun
 1. **Quellen** – Hörbücher hochladen (fortsetzbar, auch sehr große Dateien), Analyse mit
    FFmpeg, Kapitel, Wellenform, Duplikaterkennung, Speicherplatzanzeige, Rechtebestätigung
    (M4B, M4A, MP3, WAV, FLAC, OGG; kopiergeschützte Dateien werden erkannt und abgelehnt).
+   Im zweiten Reiter optional fertige **Audioressourcen** (Intro, Titelmusik, Trenner, Outro), die unverändert
+   ins Hörbuch eingefügt werden – ohne Auswertung und unabhängig vom Soundstudio
+   ([docs/audioressourcen.md](docs/audioressourcen.md)).
 2. **Transkript** – Transkription (faster-whisper, Deutsch, Wortzeitstempel), Wort-für-Wort-Mitlesen,
    unsichere Wörter markiert, Korrigieren, Teilen, Zusammenführen, Rückgängig, Suche, Export als TXT/SRT/JSON,
    Freigabe.
@@ -95,6 +98,7 @@ Standardmäßig ist die Oberfläche nur über Loopback erreichbar (`HOERWERK_HTT
 | Installation auf TrueNAS SCALE, Updates, Rollback, Diagnose | [docs/truenas.md](docs/truenas.md) |
 | Text-KI lokal, hybrid oder extern: Anbieter, Schlüssel, Freigaben, Kosten | [docs/text-ki.md](docs/text-ki.md) |
 | Hörspiel-Soundstudio: Geräusche, Freesound, Openverse, Lizenzen, Mischung | [docs/soundstudio.md](docs/soundstudio.md) |
+| Intro, Titelmusik, Trenner, Outro: fertige Audiodateien unverändert einfügen | [docs/audioressourcen.md](docs/audioressourcen.md) |
 | Benutzer, Rollen, private und geteilte Projekte | [docs/benutzer.md](docs/benutzer.md) |
 | Architektur, Aufträge, Datenhaltung, Sicherheit | [docs/architektur.md](docs/architektur.md) |
 | Modelle, Quellen, Lizenzen | [docs/modelle-und-lizenzen.md](docs/modelle-und-lizenzen.md) |

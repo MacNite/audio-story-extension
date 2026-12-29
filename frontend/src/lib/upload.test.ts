@@ -161,4 +161,30 @@ describe('UploadManager', () => {
     const items = await waitFor(m, (it) => it[0]?.state === 'error')
     expect(items[0].error?.message).toBeTruthy()
   })
+
+  it('trennt gespeicherte Uploads von Quellen und Audioressourcen', async () => {
+    const server = new FakeServer()
+    const store = new MemoryStore()
+    const f = file('intro.mp3', 'ABCDEFGH')
+    const info = await server.create('p1', f.name, f.size)
+    store.setItem(uploadStoreKey('p1', f), JSON.stringify({ uploadId: info.id, name: f.name, size: f.size, lastModified: 1, savedAt: 0 }))
+    const types: (string | null)[] = []
+    const transport: UploadTransport = {
+      create: (p, n, size, type) => {
+        types.push(type)
+        return server.create(p, n, size)
+      },
+      get: (id) => server.get(id),
+      sendChunk: (id, o, c, cb) => server.sendChunk(id, o, c, cb),
+      complete: (id) => server.complete(id),
+      abort: (id) => server.abort(id),
+    }
+    const m = new UploadManager('p1', transport, store, { sleep: async () => {}, chunkSize: 4, storeScope: 'ressource:' })
+    m.add([f], 'theme')
+    const items = await waitFor(m, (it) => it[0]?.state === 'done')
+    // Dieselbe Datei als Quelle begonnen: Die Ressource setzt diesen Upload nicht fort
+    expect(items[0]).toMatchObject({ resumed: false, sourceId: 's-u2' })
+    expect(types).toEqual(['theme'])
+    expect(listStoredUploads(store, 'p1')).toHaveLength(1)
+  })
 })

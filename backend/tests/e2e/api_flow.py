@@ -4,7 +4,7 @@
 Prüft den ganzen Datenfluss bis zum abspielbaren Export: Upload (fortsetzbar), Analyse, Transkription,
 Korrektur, Sprecher, Rollen (Ollama-Schnittstelle), Stimmen inkl. Einwilligung/Widerruf, Skript,
 Freigabe, Vorschau, Produktion, Exportprüfung, Range-Anfragen, Cache-Wiederverwendung, Satzkorrektur
-sowie das Hörspiel-Soundstudio (KI-Vertonung, Freigaben, Mock-Freesound/Openverse mit Ausweichen,
+zusätzliche Audioressourcen (samplegenauer Nachweis im Master) sowie das Hörspiel-Soundstudio (KI-Vertonung, Freigaben, Mock-Freesound/Openverse mit Ausweichen,
 Mehrspur-Mischung mit echtem FFmpeg, Credits/Lizenzen).
 
 Optional für Anbieter-Statistiken (nur Testserver): ``E2E_SOUND_FAKE_URL`` (direkt erreichbar) oder
@@ -21,6 +21,7 @@ import io
 import json
 import math
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -633,6 +634,9 @@ def run(api: Api) -> None:
             res3["result"],
         )
 
+    # ---- Zusätzliche Audioressourcen: unverändert eingefügt, unabhängig vom Soundstudio ----------
+    extra_resources(api, pid, fork["id"], tmp)
+
     # ---- Schritt 6 (Hörspiel): Soundstudio -----------------------------------------------------
     radio_play(api, pid)
 
@@ -643,6 +647,76 @@ def run(api: Api) -> None:
     r = api.c.get(f"/api/projects/{pid}")
     ok("Projekt gelöscht", r.status_code == 404)
     print(f"\nAlle {len(REPORT['checks'])} Prüfungen bestanden.")
+
+
+def _stereo(seed: int, seconds: float) -> bytes:
+    """Unverwechselbare Rauschfolge im Exportformat (44,1 kHz, Stereo, 16 Bit), selbst erzeugt."""
+    rng = random.Random(seed)
+    frames = b"".join(struct.pack("<h", rng.randint(-8000, 8000)) for _ in range(int(44100 * seconds) * 2))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(44100)
+        w.writeframes(frames)
+    return buf.getvalue()
+
+
+def extra_resources(api: Api, pid: str, vid: str, tmp: Path) -> None:
+    """Intro, Titelmusik, Trenner und Outro hochladen, platzieren und im fertigen Master nachweisen."""
+    sources = len(api.get(f"/api/projects/{pid}/sources")["sources"])
+    clips = {}
+    for n, kind in enumerate(("theme", "intro", "transition", "outro")):
+        data = _stereo(100 + n, 0.5 + n / 10)
+        up = api.post(
+            f"/api/projects/{pid}/uploads",
+            {"filename": f"{kind}.wav", "size": len(data), "purpose": "resource", "resource_type": kind},
+        )
+        api.req("PATCH", f"/api/uploads/{up['id']}", content=data, headers={"Upload-Offset": "0"})
+        res = api.post(f"/api/uploads/{up['id']}/complete")
+        clips[kind] = (res["id"], data)
+    api.wait_all(pid, {"prepare_resource"})
+    lib = api.get(f"/api/projects/{pid}/resources")["resources"]
+    ok(
+        "Audioressourcen geprüft, Intro vor Titelmusik",
+        [r["resource_type"] for r in lib] == ["intro", "theme", "transition", "outro"]
+        and all(r["status"] == "ready" for r in lib),
+        lib,
+    )
+    ok("Ressourcen sind keine Quellen", len(api.get(f"/api/projects/{pid}/sources")["sources"]) == sources)
+    start = {"version_id": vid, "confirm": True, "without_sound": True}
+    api.post(f"/api/projects/{pid}/production/start", start, expect=409)
+    ok("Produktion ohne Rechtebestätigung der Ressourcen gesperrt", True)
+    for rid, _ in clips.values():
+        api.post(f"/api/resources/{rid}/rights", {"confirmed": True})
+    st = api.post(f"/api/projects/{pid}/production/start", start)
+    res = api.wait(st["job"], "Produktion mit Audioressourcen")["result"]
+    ok("Audioressourcen: keine Neusynthese", res.get("rendered") == 0 and res.get("inserts") == 4, res)
+    det = api.get(f"/api/productions/{st['production_id']}")
+    url = next(e["download"] for e in det["exports"] if e["kind"] == "wav_master")
+    (tmp / "master.wav").write_bytes(api.c.get(url).content)
+    with wave.open(str(tmp / "master.wav")) as w:
+        master = w.readframes(w.getnframes())
+    at = {}
+    for kind, (rid, data) in clips.items():
+        with wave.open(io.BytesIO(data)) as w:
+            frames = w.readframes(w.getnframes())
+        ok(f"{kind}: genau einmal samplegenau im Master", master.count(frames) == 1, master.count(frames))
+        at[kind] = master.index(frames)
+        got = api.c.get(f"/api/media/resources/{rid}?download=1").content
+        ok(f"{kind}: Original unverändert", got == data)
+    ok(
+        "Reihenfolge im Master",
+        sorted(at, key=lambda k: at[k]) == ["intro", "theme", "transition", "outro"],
+        at,
+    )
+    st = api.post(f"/api/projects/{pid}/production/start", {**start, "without_resources": True})
+    api.wait(st["job"], "Produktion ohne Audioressourcen")
+    det = api.get(f"/api/productions/{st['production_id']}")
+    ok("Ausdrücklich ohne Audioressourcen", det["resources"]["skipped"] and not det["resources"]["count"])
+    for rid, _ in clips.values():
+        api.req("DELETE", f"/api/resources/{rid}?force=true")
+    ok("Bibliothek wieder leer", api.get(f"/api/projects/{pid}/resources")["resources"] == [])
 
 
 def _wav(seconds: float, freq: float) -> bytes:

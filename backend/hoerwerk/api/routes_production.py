@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 
 from fastapi import APIRouter
@@ -10,6 +12,7 @@ from sqlalchemy import select
 
 from .. import jobs, storage
 from ..errors import Conflict, NotFound, UserFacingError
+from ..inserts import library, placement
 from ..models import (
     ACTIVE_JOB_STATES,
     ExportFile,
@@ -117,6 +120,23 @@ def plan(project_id: str, _: AuthDep, db: DB, version_id: str | None = None) -> 
                 )
         except UserFacingError as e:
             problems.append({"kind": "voice", "message": e.message, "hint": e.hint or ""})
+    # Zusätzliche Audioressourcen: Dauer/Speicher und Hindernisse, sofern nicht ausdrücklich abgewählt
+    resources: dict[str, Any] | None = None
+    if target is not None:
+        skip = placement.load_layer(db, target.id, "production").skip_all
+        res = placement.resolve(db, target, placement.structure(db, target))
+        extra = placement.cost([] if skip else res.items)
+        resources = {**extra, "skipped": skip}
+        if est is not None:
+            est["insert_seconds"] = extra["added_seconds"]
+            est["insert_bytes"] = extra["added_bytes"]
+            est["bytes_needed"] += extra["added_bytes"]
+        if not skip:
+            problems += [
+                {"kind": "resource", "message": x["message"], "hint": x["hint"]}
+                for x in res.problems
+                if x["blocking"]
+            ]
     disk = storage.disk_status()
     if est and disk["free"] - est["bytes_needed"] < get_settings_min_free():
         problems.append(
@@ -131,6 +151,7 @@ def plan(project_id: str, _: AuthDep, db: DB, version_id: str | None = None) -> 
         "draft_id": draft.id if draft else None,
         "estimate": est,
         "voices": voices_used,
+        "resources": resources,
         "disk": disk,
         "problems": problems,
         "ready": v is not None
@@ -153,6 +174,12 @@ def run_benchmark(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
 
 class PreviewIn(BaseModel):
     version_id: str
+    # Hörprobe eines Übergangs: Kennung der Einfügung aus der Abspielfolge („default:…@Anker“)
+    insert: str | None = Field(default=None, max_length=200)
+    # Stand der Skriptfassung (Schritt 5) statt der Produktion (Schritt 7) anhören
+    script_only: bool = False
+    # Ohne Angabe gilt die gespeicherte Wahl aus Schritt 7
+    without_resources: bool | None = None
 
 
 @router.post("/projects/{project_id}/production/preview")
@@ -161,9 +188,29 @@ def start_preview(project_id: str, body: PreviewIn, _: AuthDep, db: DB) -> dict[
     v = ss.get_version(db, body.version_id, lock=True)
     if v.project_id != project_id:
         raise NotFound("Skriptversion")
+    inserts, block_ids, outside = _preview_scope(db, v, body)
+    # Gleiche Vorschau (Fassung, Ausschnitt, Einfügungen) läuft höchstens einmal
+    dedupe = v.id
+    if inserts or body.insert:
+        payload = json.dumps([placement.signature({"items": inserts}), block_ids])
+        dedupe = f"{v.id}:{hashlib.sha256(payload.encode()).hexdigest()[:24]}"
     # Die Vorschau wird vorab angelegt: Wiederholungen und „Fortsetzen“ nutzen genau diesen Datensatz
     # und bleiben eine Vorschau (nie ein vollständiger Buchlauf, keine verwaisten Datensätze).
-    p = Production(project_id=project_id, script_version_id=v.id, kind="preview", status="queued")
+    p = Production(
+        project_id=project_id,
+        script_version_id=v.id,
+        kind="preview",
+        status="queued",
+        plan={
+            "preview": {
+                "block_ids": block_ids,
+                "dedupe": dedupe,
+                "outside": outside,
+                "boundary": body.insert is not None,
+            },
+            "inserts": {"version": 1, "skipped": False, "items": inserts},
+        },
+    )
     db.add(p)
     db.flush()
     job = jobs.create_job(
@@ -171,12 +218,41 @@ def start_preview(project_id: str, body: PreviewIn, _: AuthDep, db: DB) -> dict[
         "preview",
         project_id,
         {"version_id": v.id, "production_id": p.id},
-        dedupe=v.id,
+        dedupe=dedupe,
         on_created=lambda j: setattr(p, "job_id", j.id),
     )
     if (job.params or {}).get("production_id") != p.id:
         db.delete(p)  # es lief bereits eine Vorschau dieser Fassung
     return job_to_dict(job)
+
+
+def _preview_scope(db: Any, v: ScriptVersion, body: PreviewIn) -> tuple[list[dict[str, Any]], list[str], int]:
+    """(Einfügungen im Ausschnitt, Blöcke, Zahl der Einfügungen außerhalb des Ausschnitts)."""
+    skip = body.without_resources
+    if skip is None:
+        skip = not body.script_only and placement.load_layer(db, v.id, "production").skip_all
+    chapters = placement.structure(db, v)
+    res = placement.resolve(db, v, chapters, with_production=not body.script_only)
+    items = [] if skip and not body.insert else placement.freeze(res.items)
+    rows = ss.blocks(db, v.id)
+    if body.insert is not None:
+        hit = next((i for i in items if i["key"] == body.insert), None)
+        if hit is None:
+            raise Conflict("Diese Einfügung gibt es nicht mehr.", "Ansicht neu laden.")
+        sids = placement.boundary_blocks(chapters, hit)
+        block_ids = [b.id for b in rows if b.stable_id in sids]
+    else:
+        block_ids = prod.preview_blocks(db, v.id)
+    chosen = set(block_ids)
+    in_range = {b.stable_id for b in rows if b.id in chosen}
+    parts = [(c.sid, [b.sid for b in c.blocks if b.sid in in_range]) for c in chapters]
+    parts = [(sid, inside) for sid, inside in parts if inside]
+    mine = placement.preview_items(items, chapters, parts)
+    problems: list[dict[str, Any]] = []
+    for rid in dict.fromkeys(i["resource_id"] for i in mine):
+        problems += placement.resource_problems(db, library.get(db, rid))
+    placement.ensure_playable(problems)
+    return mine, block_ids, len(items) - len(mine)
 
 
 def _queue_production_job(db: Any, p: Production) -> Job:
@@ -198,7 +274,9 @@ def _queue_production_job(db: Any, p: Production) -> Job:
         kind,
         p.project_id,
         params,
-        dedupe=p.script_version_id if kind == "preview" else p.id,
+        dedupe=((p.plan or {}).get("preview") or {}).get("dedupe") or p.script_version_id
+        if kind == "preview"
+        else p.id,
         on_created=link,
     )
 
@@ -210,6 +288,9 @@ class StartIn(BaseModel):
     )
     # Soundstudio aktiv, aber ausdrücklich ohne Geräusche produzieren
     without_sound: bool = False
+    # Ohne zusätzliche Audioressourcen produzieren (unabhängig vom Soundstudio); ohne Angabe gilt die
+    # gespeicherte Wahl aus Schritt 7
+    without_resources: bool | None = None
 
 
 @router.post("/projects/{project_id}/production/start")
@@ -235,7 +316,13 @@ def start_production(project_id: str, body: StartIn, _: AuthDep, db: DB) -> dict
         if vv is None:
             raise UserFacingError("Eine Stimmversion fehlt.")
         voice_svc.ensure_synthesis_allowed(db, vv)
-    storage.require_free_space(prod.estimate(db, plans)["bytes_needed"])
+    skip_resources = body.without_resources
+    if skip_resources is None:
+        skip_resources = placement.load_layer(db, v.id, "production").skip_all
+    inserts = placement.snapshot(db, v, skip=skip_resources)
+    storage.require_free_space(
+        prod.estimate(db, plans)["bytes_needed"] + placement.frozen_cost(inserts["items"])["added_bytes"]
+    )
     from ..sound import plans as sound_plans
 
     sound = sound_plans.production_sound(db, project, v, skip=body.without_sound)
@@ -253,18 +340,24 @@ def start_production(project_id: str, body: StartIn, _: AuthDep, db: DB) -> dict
             )
     if p is not None and (p.plan or {}).get("chapters"):
         stored = prod.plan_from_json(p.plan)
-        if prod.plan_signature(stored) != prod.plan_signature(plans) or _sound_id(p.plan) != _sound_id(
-            {"sound": sound}
+        if (
+            prod.plan_signature(stored) != prod.plan_signature(plans)
+            or _sound_id(p.plan) != _sound_id({"sound": sound})
+            or placement.signature(p.plan.get("inserts")) != placement.signature(inserts)
         ):
-            # Besetzung oder Vertonungsplan geändert: die bisherige Produktion bleibt reproduzierbar
+            # Besetzung, Vertonungsplan oder Audioressourcen geändert: die bisherige Produktion bleibt
+            # reproduzierbar. Bereits vertonte Sätze werden wiederverwendet.
             p = None
+        else:
+            # Klanglich gleich – nur der Verweis auf die Dateien (z. B. nach erneutem Hochladen) wird frisch
+            p.plan = {**p.plan, "inserts": inserts}
     if p is None:
         p = Production(
             project_id=project_id,
             script_version_id=v.id,
             kind="full",
             status="planned",
-            plan={**prod.plan_to_json(plans), "sound": sound},
+            plan={**prod.plan_to_json(plans), "sound": sound, "inserts": inserts},
         )
         db.add(p)
         db.flush()
@@ -304,6 +397,22 @@ def production_summary(db: Any, p: Production) -> dict[str, Any]:
         }
         if (p.plan or {}).get("sound")
         else None,
+        "resources": _resources_summary(p.plan),
+    }
+
+
+def _resources_summary(plan: dict[str, Any] | None) -> dict[str, Any] | None:
+    ins = (plan or {}).get("inserts")
+    if not ins:
+        return None
+    items = ins.get("items", [])
+    return {
+        "skipped": bool(ins.get("skipped")),
+        "count": len(items),
+        "seconds": round(sum(float(i.get("duration_s") or 0) for i in items), 1),
+        "outside": ((plan or {}).get("preview") or {}).get("outside"),
+        "boundary": bool(((plan or {}).get("preview") or {}).get("boundary")),
+        "titles": list(dict.fromkeys(i["title"] for i in items)),
     }
 
 
@@ -450,6 +559,12 @@ def update_production(production_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
                 "„Aktualisieren“ behält die bisherige Besetzung nicht bei. Starte mit „Hörbuch erzeugen“ "
                 "eine neue Produktion – diese bleibt unverändert erhalten.",
             )
+        if placement.changed_since(db, v, p.plan.get("inserts")):
+            raise Conflict(
+                "Audioressourcen oder Abspielreihenfolge haben sich seit dieser Produktion geändert.",
+                "Starte mit „Hörbuch erzeugen“ eine neue Produktion – bereits vertonte Sätze werden "
+                "wiederverwendet, diese Produktion bleibt unverändert erhalten.",
+            )
     return job_to_dict(_queue_production_job(db, p))
 
 
@@ -462,6 +577,8 @@ def delete_production(production_id: str, _: AuthDep, db: DB) -> dict[str, bool]
             raise Conflict("Produktion läuft noch.", "Erst abbrechen, dann löschen.")
     storage.remove_tree(storage.project_dir(p.project_id) / "exports" / p.id)
     db.delete(p)
+    db.flush()
+    library.purge_removed(db, p.project_id)  # entfernte Originale, die nur diese Produktion brauchte
     return {"ok": True}
 
 

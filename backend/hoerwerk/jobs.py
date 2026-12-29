@@ -35,6 +35,8 @@ JOB_KINDS: dict[str, JobKind] = {
     k.name: k
     for k in [
         JobKind("analyze_source", "default", True, "Quelle analysieren"),
+        # Nur technische Prüfung (Lesbarkeit, Spitzenpegel, Abspielfassung) – keine Inhaltsanalyse
+        JobKind("prepare_resource", "default", False, "Audioressource prüfen"),
         JobKind("transcribe", "asr", True, "Transkription"),
         JobKind("diarize", "asr", True, "Sprecher erkennen"),
         JobKind("speaker_profiles", "asr", True, "Stimmabdrücke berechnen"),

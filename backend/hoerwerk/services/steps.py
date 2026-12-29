@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..inserts import placement as inserts
 from ..models import (
     ACTIVE_JOB_STATES,
     Job,
@@ -120,6 +121,9 @@ def production_stale(db: Session, p: Production) -> list[str]:
             reasons.append("Geänderte Stimmversion: " + ", ".join(changed_voices))
     if p.status == "stale":
         reasons.append("Variantenauswahl geändert – neu zusammenstellen")
+    version = db.get(ScriptVersion, p.script_version_id)
+    if version is not None and inserts.changed_since(db, version, (p.plan or {}).get("inserts")):
+        reasons.append("Audioressourcen oder Abspielreihenfolge geändert")
     used_sound = ((p.plan or {}).get("sound") or {}).get("plan_id")
     approved = db.scalar(
         select(SoundPlan.id)

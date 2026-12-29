@@ -12,7 +12,7 @@ from collections.abc import Callable
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .models import Job, Production, Segment, Source
+from .models import AudioResource, Job, Production, Segment, Source
 
 StopHook = Callable[[Session, Job, str], None]
 
@@ -57,7 +57,20 @@ def _production(db: Session, job: Job, status: str) -> None:
     p.status = {"failed": "failed", "cancelled": "cancelled", "paused": "paused"}[status]
 
 
+def _prepare_resource(db: Session, job: Job, status: str) -> None:
+    r = db.get(AudioResource, (job.params or {}).get("resource_id", ""))
+    if r is None or r.status != "checking" or status == "paused":
+        return
+    r.status = "error"
+    r.error = (
+        job.error or "Prüfung fehlgeschlagen."
+        if status == "failed"
+        else "Prüfung abgebrochen – erneut prüfen."
+    )
+
+
 HOOKS: dict[str, StopHook] = {
+    "prepare_resource": _prepare_resource,
     "analyze_source": _analyze_source,
     "transcribe": _transcribe,
     "production": _production,

@@ -28,6 +28,7 @@ from ..engines.catalog import (
     whisper_spec,
 )
 from ..errors import Conflict, UserFacingError
+from ..inserts import assembly, placement
 from ..jobs import JobContext, handler
 from ..models import (
     AsrChunk,
@@ -1263,11 +1264,18 @@ def production(ctx: JobContext) -> dict[str, Any]:
             plans = prod.plan_from_json(p.plan)
         else:
             plans = prod.build_plan(db, v)
-            p.plan = prod.plan_to_json(plans)
+            p.plan = {**(p.plan or {}), **prod.plan_to_json(plans)}
+        # Eingefrorene Audioressourcen: Rechte und Originale bei jedem (Wieder-)Start prüfen, bevor
+        # Rechenzeit in die Vertonung fließt
+        inserts = list(((p.plan or {}).get("inserts") or {}).get("items", []))
+        placement.check_rights(db, inserts)
         _check_voices(db, plans)  # Berechtigung trotzdem bei jedem (Wieder-)Start aktuell prüfen
         p.status = "rendering"
         project_id = p.project_id
-        storage.require_free_space(prod.estimate(db, plans)["bytes_needed"] // 2)
+        storage.require_free_space(
+            prod.estimate(db, plans)["bytes_needed"] // 2 + placement.frozen_cost(inserts)["added_bytes"] // 2
+        )
+    placement.verify_all(inserts)
     units = prod.all_units(plans)
     unit_chapter = {u.key: c.title for c in plans for b in c.blocks for u in b.sentences}
     total = len(units)
@@ -1286,8 +1294,9 @@ def production(ctx: JobContext) -> dict[str, Any]:
             clip = prod.render_unit(db, project_id, u)  # prüft die Berechtigung auch bei Cache-Treffern
             if cached is None or cached.id != clip.id:
                 rendered += 1
+    pcm = insert_tasks.working_copies(ctx, project_id, inserts, abort)
     ctx.progress(step="Kapitel mischen", done=0, total=len(plans) + 1, force=True)
-    remixed = 0
+    remixed = assembled = 0
     out_dir = storage.project_dir(project_id) / "exports" / pid
     chapter_wavs: list[tuple[int, str, Path]] = []
     with session_scope() as db:
@@ -1304,10 +1313,17 @@ def production(ctx: JobContext) -> dict[str, Any]:
         ctx.progress(step="Kapitel mischen", chapter=cp.title, done=n, total=len(plans) + 1, force=True)
         wav = out_dir / "kapitel" / f"kapitel-{n + 1:02d}.wav"
         chapter_sound = sound_plans.chapter_events(sound, cp.stable_id)
+        mine = [i for i in inserts if i["chapter_sid"] == cp.stable_id]
+        inner = any(i["pos"] in ("before", "after") for i in mine)
         with session_scope() as db:
             fp = prod.chapter_fingerprint(db, cp, mix_settings, chapter_sound)
-            if mix_fps.get(str(cp.idx)) != fp or not wav.exists():
-                prod.mix_chapter(
+            if (
+                mix_fps.get(str(cp.idx)) != fp
+                or not wav.exists()
+                or (inner and assembly.read_layout(wav) is None)
+            ):
+                assembly.layout_path(wav).unlink(missing_ok=True)
+                mixed = prod.mix_chapter(
                     db,
                     project_id,
                     cp,
@@ -1316,16 +1332,32 @@ def production(ctx: JobContext) -> dict[str, Any]:
                     sound_events=chapter_sound,
                     narrator_roles=narrator_roles,
                 )
+                assembly.write_layout(wav, mixed)
                 remixed += 1
                 mix_fps[str(cp.idx)] = fp
                 prow = db.get(Production, pid)
                 assert prow is not None
                 prow.mix_fingerprints = dict(mix_fps)
-        chapter_wavs.append((cp.idx, cp.title, wav))
+        # Audioressourcen erst nach der Sprachmischung einfügen: unverändert, ohne Lautheitsanpassung.
+        # Eine reine Platzierungsänderung erneuert so nur diese Montage und den Export.
+        mkey, montage = f"inserts:{cp.idx}", out_dir / "kapitel" / f"montage-{n + 1:02d}.wav"
+        if mine:
+            mfp = assembly.fingerprint(fp, mine)
+            if mix_fps.get(mkey) != mfp or not montage.exists():
+                ctx.progress(message="Audioressourcen einfügen", force=True)
+                assembly.assemble(wav, assembly.read_layout(wav) or {}, mine, pcm, montage, abort)
+                assembled += 1
+                mix_fps[mkey] = mfp
+                insert_tasks.save_fingerprints(pid, mix_fps)
+        elif mkey in mix_fps:
+            mix_fps.pop(mkey)
+            insert_tasks.save_fingerprints(pid, mix_fps)
+            montage.unlink(missing_ok=True)
+        chapter_wavs.append((cp.idx, cp.title, montage if mine else wav))
     with session_scope() as db:
         p, v, project = _production_context(db, pid)
         export_fp = prod.export_fingerprint(
-            project, mix_fps, [c.title for c in plans], sound_credits.collect(db, (p.plan or {}).get("sound"))
+            project, mix_fps, [c.title for c in plans], sound_credits.for_plan(db, p.plan)
         )
         have = db.scalars(select(ExportFile).where(ExportFile.production_id == pid)).all()
         if p.export_fingerprint == export_fp and have and all(storage.resolve(e.path).exists() for e in have):
@@ -1336,6 +1368,7 @@ def production(ctx: JobContext) -> dict[str, Any]:
                 "sentences": total,
                 "rendered": rendered,
                 "chapters_remixed": remixed,
+                "chapters_assembled": assembled,
             }
         p.status = "exporting"
     ctx.progress(step="Exportieren (WAV, MP3, M4B)", done=len(plans), total=len(plans) + 1, force=True)
@@ -1358,7 +1391,7 @@ def production(ctx: JobContext) -> dict[str, Any]:
                 export_fp,
                 progress=lambda label: ctx.progress(message=label, force=True),
                 abort=abort,
-                credits=sound_credits.collect(db, (p.plan or {}).get("sound")),
+                credits=sound_credits.for_plan(db, p.plan),
             )
             ctx.check()  # letzter Abbruchpunkt vor dem Veröffentlichen
             new_paths = {e.path for e in exports}
@@ -1372,6 +1405,8 @@ def production(ctx: JobContext) -> dict[str, Any]:
                 "sentences": total,
                 "rendered": rendered,
                 "chapters_remixed": remixed,
+                "chapters_assembled": assembled,
+                "inserts": len(inserts),
             }
     except BaseException:
         storage.remove_tree(run_dir)
@@ -1395,18 +1430,6 @@ def _remove_old_exports(out_dir: Path, old_paths: list[str], keep: set[str]) -> 
                 d.rmdir()
 
 
-def _choose_preview_blocks(db: Any, vid: str) -> list[str]:
-    bl = [b for b in script_svc.blocks(db, vid) if script_svc.spoken_text(b.text)]
-    chosen, roles, chars = [], set(), 0
-    for b in bl:
-        chosen.append(b.id)
-        roles.add(b.role_id)
-        chars += len(b.text)
-        if (len(roles) >= 2 and chars > 350) or chars > 900:
-            break
-    return chosen
-
-
 @handler("preview")
 def preview(ctx: JobContext) -> dict[str, Any]:
     vid = ctx.params["version_id"]
@@ -1418,28 +1441,37 @@ def preview(ctx: JobContext) -> dict[str, Any]:
         if p is not None and (p.plan or {}).get("chapters"):
             plans = prod.plan_from_json(p.plan)  # Wiederholung nutzt dieselbe Vorschau
         else:
-            plans = prod.build_plan(db, v, block_ids=_choose_preview_blocks(db, vid))
+            chosen = ((p.plan or {}).get("preview") or {}).get("block_ids") if p is not None else None
+            plans = prod.build_plan(db, v, block_ids=chosen or prod.preview_blocks(db, vid))
         _check_voices(db, plans)
         if p is None:  # Aufträge aus älteren Versionen ohne vorab angelegte Vorschau
             p = Production(project_id=project_id, script_version_id=vid, kind="preview")
             db.add(p)
-        p.plan = prod.plan_to_json(plans)
+        p.plan = {**(p.plan or {}), **prod.plan_to_json(plans)}
+        inserts = list((p.plan.get("inserts") or {}).get("items", []))
+        placement.check_rights(db, inserts)
         p.status = "rendering"
         p.job_id = ctx.job_id
         db.flush()
         pid = p.id
+    placement.verify_all(inserts)
     units = prod.all_units(plans)
     for i, u in enumerate(units):
         ctx.check()
         ctx.progress(step="Vorschau vertonen", done=i, total=len(units) + 1)
         with session_scope() as db:
             prod.render_unit(db, project_id, u)
+    pcm = insert_tasks.working_copies(ctx, project_id, inserts, abort)
     ctx.progress(step="Vorschau mischen", done=len(units), total=len(units) + 1, force=True)
     out_dir = storage.project_dir(project_id) / "exports" / pid
     with session_scope() as db:
-        merged = prod.ChapterPlan(0, "Vorschau", [b for c in plans for b in c.blocks])
         wav = out_dir / "vorschau.wav"
-        prod.mix_chapter(db, project_id, merged, wav, loudnorm=True, abort=abort)
+        if inserts:
+            # Dieselbe Montage wie in der Produktion, beschränkt auf den Ausschnitt
+            insert_tasks.preview_montage(db, project_id, plans, inserts, pcm, wav, abort)
+        else:
+            merged = prod.ChapterPlan(0, "Vorschau", [b for c in plans for b in c.blocks])
+            prod.mix_chapter(db, project_id, merged, wav, loudnorm=True, abort=abort)
         mp3 = out_dir / "vorschau.mp3"
         project = db.get(Project, project_id)
         assert project is not None
@@ -1605,4 +1637,4 @@ def ollama_pull(ctx: JobContext) -> dict[str, Any]:
     return {"model": model}
 
 
-from . import sound_tasks  # noqa: E402, F401 – registriert die Soundstudio-Handler
+from . import insert_tasks, sound_tasks  # noqa: E402, F401 – registriert weitere Handler

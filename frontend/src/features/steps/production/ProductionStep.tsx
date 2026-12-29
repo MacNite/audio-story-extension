@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
+import { ApiError } from '../../../api/client'
 import { media, productionApi, scriptApi, speakerApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
 import { soundApi, soundKeys } from '../../../api/sound'
@@ -42,13 +43,15 @@ import { Select } from '../../../components/ui/Field'
 import { Spinner } from '../../../components/ui/Spinner'
 import { useToast } from '../../../components/ui/Toast'
 import { isActive, upsertJob, useJobsOfKind } from '../../../hooks/useJobs'
+import { useSaveActions } from '../../../hooks/useSave'
 import { cn } from '../../../lib/cn'
-import { formatBytes, formatDateTime, formatDuration, formatNumber, percent } from '../../../lib/format'
+import { formatBytes, formatDateTime, formatDuration, formatNumber, percent, plural } from '../../../lib/format'
 import { StepHeader } from '../../project/StepHeader'
 import type { StepProps } from '../../project/stepProps'
 import { SOUND_STEP, stepPath } from '../../project/steps'
 import { ToolPortal } from '../../project/ToolSlot'
-import { describeEstimate } from './productionLogic'
+import { CuePanel } from '../resources/CuePanel'
+import { describeEstimate, describeResources } from './productionLogic'
 
 const EXPORT_LABEL: Record<string, string> = {
   m4b: 'Hörbuch (M4B mit Kapitelmarken)',
@@ -78,6 +81,8 @@ const PROD_STATUS: Record<string, string> = {
 
 const QC_TONE = { ok: 'success', warn: 'warning', failed: 'danger' } as const
 const QC_LABEL = { ok: 'Geprüft', warn: 'Auffällig', failed: 'Fehlgeschlagen' } as const
+
+const withSeparator = (text: string) => (text ? ` · ${text}` : '')
 
 function exportTrack(e: ExportFile, title: string): Track {
   return {
@@ -423,6 +428,7 @@ function ProductionCard({
           : summary.sound === null
             ? ' · ohne Soundstudio'
             : ''}
+        {withSeparator(describeResources(summary.resources))}
       </p>
       {job && (running || failed) ? <InlineJob job={job} /> : null}
       {summary.stale_reasons.length ? (
@@ -482,6 +488,7 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
   const navigate = useNavigate()
   const toast = useToast()
   const player = usePlayer()
+  const save = useSaveActions()
   const [confirm, setConfirm] = useState(false)
   const [withoutSound, setWithoutSound] = useState(false)
   const planQ = useQuery({ queryKey: qk.plan(projectId, null), queryFn: () => productionApi.plan(projectId) })
@@ -510,7 +517,13 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
     onSuccess: (j) => upsertJob(qc, j),
   })
   const start = useMutation({
-    mutationFn: (vid: string) => productionApi.start(projectId, vid, project.sound_enabled && !soundReady && withoutSound),
+    mutationFn: async (vid: string) => {
+      // Gerade geänderte Platzierungen zuerst speichern – die Produktion friert den Serverstand ein
+      if (!(await save.flushAll((key) => key.startsWith('cues:')))) {
+        throw new ApiError(0, 'Eine Änderung an den Audioressourcen ist nicht gespeichert.', 'Bitte unter „Audioressourcen & Abspielreihenfolge“ wiederholen.')
+      }
+      return productionApi.start(projectId, vid, project.sound_enabled && !soundReady && withoutSound)
+    },
     onSuccess: (r) => {
       upsertJob(qc, r.job)
       toast.success('Produktion gestartet', 'Sie läuft auf dem Server weiter – auch wenn du den Browser schließt.')
@@ -521,7 +534,8 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
   const prods = prodsQ.data ?? []
   const full = prods.filter((p) => p.kind === 'full')
   const previews = prods.filter((p) => p.kind === 'preview')
-  const latestPreview = previews[0]
+  // Hörproben einzelner Übergänge gehören zur Abspielfolge, nicht hierher
+  const latestPreview = previews.find((p) => !p.resources?.boundary)
   const activeFull = full.find((p) => isActive(p.job))
   const blocking = (plan?.problems ?? []).filter((p) => p.kind !== 'benchmark')
   const previewTarget = versionId ?? plan?.draft_id ?? null
@@ -567,6 +581,10 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
                 ) : p.kind === 'voice' ? (
                   <Button size="sm" onClick={() => navigate(stepPath(projectId, 4))}>
                     Zum Stimmenstudio
+                  </Button>
+                ) : p.kind === 'resource' ? (
+                  <Button size="sm" onClick={() => document.getElementById('audioressourcen')?.scrollIntoView({ behavior: 'smooth' })}>
+                    Zu den Audioressourcen
                   </Button>
                 ) : undefined
               }
@@ -620,6 +638,12 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
         </Notice>
       ) : null}
 
+      {previewTarget ? (
+        <div id="audioressourcen" className="scroll-mt-24">
+          <CuePanel projectId={projectId} versionId={previewTarget} layer="production" />
+        </div>
+      ) : null}
+
       {/* Vorschau */}
       <section className="space-y-3 rounded-2xl border border-line bg-surface-1 p-4" aria-labelledby="preview-title" data-testid="preview-section">
         <div className="flex flex-wrap items-center gap-2">
@@ -640,6 +664,9 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
         <p className="text-sm text-muted">
           Etwa eine Minute aus dem Anfang mit mehreren Rollenwechseln – zum Prüfen von Stimmen, Pausen und Mischung. Funktioniert auch mit dem
           Entwurf.
+          {plan?.resources?.count && !plan.resources.skipped
+            ? ' Zusätzliche Audioressourcen sind nur enthalten, wenn ihre Stelle in diesem Ausschnitt liegt; andere Stellen hörst du oben über „Übergang anhören“.'
+            : ''}
         </p>
         {previewJob.latest && (isActive(previewJob.latest) || previewJob.latest.status === 'failed') ? <InlineJob job={previewJob.latest} /> : null}
         {preview.error ? <ErrorBox error={preview.error} compact /> : null}
@@ -655,6 +682,7 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
             </Button>
             <span className="text-xs text-muted">
               {latestPreview.version ? `Version ${latestPreview.version.number}` : ''} · {formatDateTime(latestPreview.created_at)}
+              {withSeparator(describeResources(latestPreview.resources))}
             </span>
           </div>
         ) : null}
@@ -698,6 +726,14 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
                 {soundReady && soundPlan
                   ? `Geräuschregie: Vertonungsplan ${soundPlan.number} wird eingemischt.`
                   : 'Geräuschregie: Es wird ausdrücklich ohne Geräusche, Atmosphäre und Musik produziert.'}
+              </p>
+            ) : null}
+            {plan.resources && (plan.resources.count || plan.resources.skipped) ? (
+              <p data-testid="confirm-resources">
+                Audioressourcen:{' '}
+                {plan.resources.skipped
+                  ? 'Es wird ausdrücklich ohne zusätzliche Audioressourcen produziert.'
+                  : `${plural(plan.resources.count, 'Einspielung', 'Einspielungen')}, zusätzlich ${formatDuration(plan.resources.added_seconds)}.`}
               </p>
             ) : null}
             <p>

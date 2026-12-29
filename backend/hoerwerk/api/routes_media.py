@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse
 
 from .. import storage
 from ..errors import NotFound
+from ..inserts import library as inserts
 from ..models import (
     Asset,
     ExportFile,
@@ -90,6 +91,16 @@ def source_original(source_id: str, _: AuthDep, db: DB, download: bool = False) 
     if s is None:
         raise NotFound("Quelle")
     return _send(s.stored_path, s.original_filename if download else None)
+
+
+@router.get("/resources/{resource_id}")
+def audio_resource(resource_id: str, _: AuthDep, db: DB, download: bool = False) -> FileResponse:
+    """Originaldatei einer Audioressource. Spielt der Browser das Format nicht, dient die verlustfreie
+    Arbeitskopie als Hörprobe; der Download ist immer das unveränderte Original."""
+    r = inserts.get(db, resource_id)
+    if download:
+        return _send(r.stored_path, _dl(True, Path(r.original_filename).stem, r.stored_path))
+    return _send(r.stored_path if r.codec in inserts.PLAYABLE or not r.proxy_path else r.proxy_path)
 
 
 @router.get("/sources/{source_id}/analysis")

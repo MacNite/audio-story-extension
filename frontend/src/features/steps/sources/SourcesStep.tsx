@@ -26,22 +26,20 @@ import {
   GripVertical,
   HardDrive,
   ListMusic,
+  Music2,
   MoreHorizontal,
-  Pause,
   Pencil,
   Play,
   RefreshCw,
   RotateCcw,
   Trash2,
-  Upload,
-  X,
 } from 'lucide-react'
-import { useMemo, useRef, useState, type DragEvent } from 'react'
+import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { isApiError } from '../../../api/client'
 import { sourceApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
-import type { Job, Source, SourceList, UploadInfo } from '../../../api/types'
+import type { Job, Source, SourceList } from '../../../api/types'
 import { InlineJob } from '../../../components/jobs/JobCard'
 import { usePlayer, usePlayerTime } from '../../../components/player/PlayerContext'
 import { StaticWaveform } from '../../../components/player/Waveform'
@@ -52,8 +50,8 @@ import { EmptyState } from '../../../components/ui/EmptyState'
 import { ErrorBox, Notice } from '../../../components/ui/ErrorBox'
 import { Checkbox, Input, Segmented } from '../../../components/ui/Field'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '../../../components/ui/Menu'
-import { ProgressBar } from '../../../components/ui/ProgressBar'
 import { Spinner } from '../../../components/ui/Spinner'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../../components/ui/Tabs'
 import { useToast } from '../../../components/ui/Toast'
 import { useJobsOfKind } from '../../../hooks/useJobs'
 import { useSave } from '../../../hooks/useSave'
@@ -65,133 +63,17 @@ import {
   formatDateTime,
   formatDuration,
   formatNumber,
-  formatPercent,
-  formatRate,
   shortHash,
 } from '../../../lib/format'
-import { AUDIO_EXTENSIONS, isAllowedAudio, uploadPercent, type UploadItem } from '../../../lib/upload'
+import { AUDIO_EXTENSIONS, isAllowedAudio } from '../../../lib/upload'
 import { StepHeader } from '../../project/StepHeader'
 import type { StepProps } from '../../project/stepProps'
 import { stepPath } from '../../project/steps'
 import { sourceTrack, usageOf, usageToFlags } from '../common'
+import { ResourcesTab } from './ResourcesTab'
+import { DropZone, InterruptedUploads, UploadList } from './UploadParts'
 
 const LOW_SPACE = 5 * 1000 * 1000 * 1000
-
-// ---------------------------------------------------------------------------- Uploads
-function UploadRow({ item, onPause, onResume, onCancel, onDismiss }: {
-  item: UploadItem
-  onPause: () => void
-  onResume: () => void
-  onCancel: () => void
-  onDismiss: () => void
-}) {
-  const pct = uploadPercent(item)
-  const stateLabel: Record<UploadItem['state'], string> = {
-    pending: 'Wartet …',
-    creating: 'Wird vorbereitet …',
-    uploading: 'Lädt hoch',
-    paused: 'Pausiert',
-    completing: 'Wird geprüft (Format, Prüfsumme, Kapitel) …',
-    done: 'Hochgeladen – Analyse gestartet',
-    error: 'Fehler',
-    cancelled: 'Abgebrochen',
-  }
-  return (
-    <li className="rounded-xl border border-line bg-surface-2 p-3" data-testid="upload-row" data-state={item.state}>
-      <div className="flex items-center gap-3">
-        <FileAudio className="size-5 shrink-0 text-subtle" aria-hidden />
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-semibold">{item.name}</p>
-          <p className="text-xs text-muted">
-            {stateLabel[item.state]}
-            {item.resumed && item.state !== 'done' ? ' · fortgesetzt' : ''} · {formatBytes(item.sent)} von {formatBytes(item.size)}
-            {item.state === 'uploading' ? ` · ${formatRate(item.speed)}` : ''}
-          </p>
-        </div>
-        <span className="text-sm font-semibold tabular-nums">{formatPercent(pct)}</span>
-        <div className="flex gap-1">
-          {item.state === 'uploading' || item.state === 'pending' || item.state === 'creating' ? (
-            <IconButton label={`${item.name} pausieren`} size="sm" onClick={onPause}>
-              <Pause className="size-4" aria-hidden />
-            </IconButton>
-          ) : null}
-          {item.state === 'paused' || item.state === 'error' ? (
-            <IconButton label={item.state === 'error' ? `${item.name} erneut versuchen` : `${item.name} fortsetzen`} size="sm" onClick={onResume}>
-              {item.state === 'error' ? <RotateCcw className="size-4" aria-hidden /> : <Play className="size-4" aria-hidden />}
-            </IconButton>
-          ) : null}
-          {item.state !== 'done' && item.state !== 'cancelled' && item.state !== 'completing' ? (
-            <IconButton label={`${item.name} abbrechen`} size="sm" onClick={onCancel}>
-              <X className="size-4" aria-hidden />
-            </IconButton>
-          ) : (
-            <IconButton label="Aus der Liste entfernen" size="sm" onClick={onDismiss} disabled={item.state === 'completing'}>
-              <X className="size-4" aria-hidden />
-            </IconButton>
-          )}
-        </div>
-      </div>
-      <ProgressBar
-        className="mt-2"
-        value={pct}
-        label={`Upload ${item.name}`}
-        indeterminate={item.state === 'completing'}
-        tone={item.state === 'error' ? 'danger' : item.state === 'paused' ? 'warning' : item.state === 'done' ? 'success' : 'accent'}
-      />
-      {item.error ? <ErrorBox className="mt-2" compact message={item.error.message} hint={item.error.hint} onRetry={onResume} /> : null}
-    </li>
-  )
-}
-
-function DropZone({ onFiles, disabled }: { onFiles: (files: File[]) => void; disabled?: boolean }) {
-  const inputRef = useRef<HTMLInputElement>(null)
-  const [over, setOver] = useState(false)
-  const handleDrop = (e: DragEvent) => {
-    e.preventDefault()
-    setOver(false)
-    onFiles(Array.from(e.dataTransfer.files))
-  }
-  return (
-    <div
-      onDragOver={(e) => {
-        e.preventDefault()
-        setOver(true)
-      }}
-      onDragLeave={() => setOver(false)}
-      onDrop={handleDrop}
-      className={cn(
-        'flex flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed px-6 py-10 text-center transition-colors',
-        over ? 'border-accent bg-accent-soft/60' : 'border-line-strong bg-surface-1',
-      )}
-      data-testid="dropzone"
-    >
-      <Upload className="size-8 text-subtle" aria-hidden />
-      <div>
-        <p className="font-display text-lg font-semibold">Hörbücher hierher ziehen</p>
-        <p className="mt-1 text-sm text-muted">
-          {AUDIO_EXTENSIONS.map((e) => e.toUpperCase()).join(', ')} · ohne Kopierschutz · große Dateien werden in Teilen übertragen und
-          lassen sich nach Abbruch fortsetzen.
-        </p>
-      </div>
-      <Button variant="secondary" icon={<FileAudio className="size-4" aria-hidden />} onClick={() => inputRef.current?.click()} disabled={disabled}>
-        Dateien auswählen …
-      </Button>
-      <input
-        ref={inputRef}
-        type="file"
-        multiple
-        accept={`${AUDIO_EXTENSIONS.map((e) => `.${e}`).join(',')},audio/*`}
-        className="sr-only"
-        aria-label="Hörbuchdateien auswählen"
-        data-testid="file-input"
-        onChange={(e) => {
-          onFiles(Array.from(e.target.files ?? []))
-          e.target.value = ''
-        }}
-      />
-    </div>
-  )
-}
 
 // ---------------------------------------------------------------------------- Quelle
 function SourceName({ source }: { source: Source }) {
@@ -519,41 +401,16 @@ function SourceCard({
   )
 }
 
-function InterruptedUploads({ projectId, open, localIds }: { projectId: string; open: UploadInfo[]; localIds: Set<string> }) {
-  const qc = useQueryClient()
-  const discard = useMutation({
-    mutationFn: (id: string) => sourceApi.abortUpload(id),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.uploads(projectId) }),
-  })
-  const list = open.filter((u) => !localIds.has(u.id))
-  if (!list.length) return null
-  return (
-    <Notice tone="warning" icon={<AlertTriangle className="size-4" aria-hidden />} title="Unterbrochene Uploads">
-      <p>Wähle dieselbe Datei erneut aus, um an der gespeicherten Stelle fortzusetzen.</p>
-      <ul className="mt-2 space-y-1.5">
-        {list.map((u) => (
-          <li key={u.id} className="flex flex-wrap items-center gap-2">
-            <span className="font-medium">{u.filename}</span>
-            <span className="text-xs text-muted">
-              {formatBytes(u.offset)} von {formatBytes(u.size)} ({formatPercent((u.offset / Math.max(1, u.size)) * 100)})
-            </span>
-            <Button size="sm" variant="ghost" loading={discard.isPending && discard.variables === u.id} onClick={() => discard.mutate(u.id)}>
-              Verwerfen
-            </Button>
-          </li>
-        ))}
-      </ul>
-    </Notice>
-  )
-}
-
 // ---------------------------------------------------------------------------- Schritt
+type Tab = 'quellen' | 'ressourcen'
+
 export default function SourcesStep({ projectId, step }: StepProps) {
   const qc = useQueryClient()
   const toast = useToast()
   const navigate = useNavigate()
   const save = useSave()
   const { manager, items } = useUploads(projectId)
+  const [tab, setTab] = useState<Tab>('quellen')
   const list = useQuery({ queryKey: qk.sources(projectId), queryFn: () => sourceApi.list(projectId) })
   const openUploads = useQuery({ queryKey: qk.uploads(projectId), queryFn: () => sourceApi.openUploads(projectId) })
   const analyze = useJobsOfKind(projectId, 'analyze_source')
@@ -645,10 +502,20 @@ export default function SourcesStep({ projectId, step }: StepProps) {
         Lade die Hörbücher oder Hörspiele hoch, aus denen die Fortsetzung entstehen soll. Lege die Reihenfolge fest, wähle, ob eine
         Quelle für Text, Stimmen oder beides genutzt wird, und bestätige die Nutzungsrechte je Datei.
       </StepHeader>
+      <Tabs value={tab} onValueChange={(v) => setTab(v as Tab)}>
+        <TabsList label="Art der Dateien">
+          <TabsTrigger value="quellen" testId="tab-sources">
+            <FileAudio className="size-4" aria-hidden /> Hörbuchquellen
+          </TabsTrigger>
+          <TabsTrigger value="ressourcen" testId="tab-resources">
+            <Music2 className="size-4" aria-hidden /> Zusätzliche Audioressourcen
+          </TabsTrigger>
+        </TabsList>
+        <TabsContent value="quellen" className="space-y-6 pt-5">
       {blockReason && sources.length ? <p className="text-sm text-muted" data-testid="block-reason">{blockReason}</p> : null}
       {transcribe.error && !isApiError(transcribe.error, 409) ? <ErrorBox error={transcribe.error} onRetry={() => transcribe.mutate({})} /> : null}
 
-      <DropZone onFiles={addFiles} />
+      <DropZone onFiles={addFiles} title="Hörbücher hierher ziehen" inputLabel="Hörbuchdateien auswählen" />
       {rejected.length ? (
         <ErrorBox
           message={`Nicht unterstützt: ${rejected.join(', ')}`}
@@ -661,23 +528,13 @@ export default function SourcesStep({ projectId, step }: StepProps) {
           Frei: {formatBytes(disk.free)}. Für jede Quelle wird etwa das Dreifache ihrer Größe benötigt (Original, Upload, Analysefassung).
         </Notice>
       ) : null}
-      {openUploads.data ? <InterruptedUploads projectId={projectId} open={openUploads.data} localIds={localIds} /> : null}
-      {items.length ? (
-        <section aria-label="Uploads">
-          <ul className="space-y-2">
-            {items.map((it) => (
-              <UploadRow
-                key={it.key}
-                item={it}
-                onPause={() => manager.pause(it.key)}
-                onResume={() => manager.resume(it.key)}
-                onCancel={() => void manager.cancel(it.key).then(() => qc.invalidateQueries({ queryKey: qk.uploads(projectId) }))}
-                onDismiss={() => manager.dismiss(it.key)}
-              />
-            ))}
-          </ul>
-        </section>
-      ) : null}
+      {openUploads.data ? <InterruptedUploads open={openUploads.data} localIds={localIds} queryKey={qk.uploads(projectId)} /> : null}
+      <UploadList
+        items={items}
+        manager={manager}
+        doneLabel="Hochgeladen – Analyse gestartet"
+        onChanged={() => void qc.invalidateQueries({ queryKey: qk.uploads(projectId) })}
+      />
 
       <section aria-labelledby="sources-title" className="space-y-3">
         <div className="flex items-baseline justify-between gap-3">
@@ -717,6 +574,11 @@ export default function SourcesStep({ projectId, step }: StepProps) {
           </SortableContext>
         </DndContext>
       </section>
+        </TabsContent>
+        <TabsContent value="ressourcen" className="space-y-6 pt-5">
+          <ResourcesTab projectId={projectId} disk={disk} />
+        </TabsContent>
+      </Tabs>
 
       <ConfirmDialog
         open={!!toDelete}

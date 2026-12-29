@@ -97,6 +97,7 @@ export function BlockCard({
   chapters,
   editable,
   dragDisabled,
+  onInsertAudio,
 }: {
   projectId: string
   version: ScriptVersionDetail
@@ -107,6 +108,8 @@ export function BlockCard({
   chapters: ScriptChapter[]
   editable: boolean
   dragDisabled: boolean
+  /** Audioressource vor bzw. nach diesem Block einfügen; fehlt, solange es keine gibt */
+  onInsertAudio?: (scope: 'block_before' | 'block_after', sid: string) => void
 }) {
   const qc = useQueryClient()
   const save = useSaveActions()
@@ -288,6 +291,18 @@ export function BlockCard({
                         {c.idx + 1}. {c.title}
                       </MenuItem>
                     ))}
+                </>
+              ) : null}
+              {onInsertAudio ? (
+                <>
+                  <MenuSeparator />
+                  <MenuLabel>Audioressource einfügen</MenuLabel>
+                  <MenuItem icon={<Music className="size-4" aria-hidden />} onSelect={() => onInsertAudio('block_before', block.stable_id)}>
+                    Vor diesem Block …
+                  </MenuItem>
+                  <MenuItem icon={<Music className="size-4" aria-hidden />} onSelect={() => onInsertAudio('block_after', block.stable_id)}>
+                    Nach diesem Block …
+                  </MenuItem>
                 </>
               ) : null}
               <MenuSeparator />

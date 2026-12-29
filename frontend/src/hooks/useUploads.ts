@@ -2,9 +2,11 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useSyncExternalStore } from 'react'
 import { qk } from '../api/keys'
 import { UploadManager, type UploadItem } from '../lib/upload'
-import { browserUploadTransport } from '../lib/uploadTransport'
+import { browserUploadTransport, resourceUploadTransport } from '../lib/uploadTransport'
 
-/** Ein Manager je Projekt – Uploads laufen beim Wechsel zwischen Schritten weiter. */
+export type UploadPurpose = 'source' | 'resource'
+
+/** Ein Manager je Projekt und Zweck – Uploads laufen beim Wechsel zwischen Schritten weiter. */
 const registry = new Map<string, UploadManager>()
 const invalidators = new Map<string, () => void>()
 
@@ -29,28 +31,36 @@ function safeStorage(): Storage {
   }
 }
 
-export function getUploadManager(projectId: string): UploadManager {
-  let m = registry.get(projectId)
+export function getUploadManager(projectId: string, purpose: UploadPurpose = 'source'): UploadManager {
+  const key = `${purpose}:${projectId}`
+  let m = registry.get(key)
   if (!m) {
-    m = new UploadManager(projectId, browserUploadTransport, safeStorage(), {
-      onSourceCreated: () => invalidators.get(projectId)?.(),
+    const resource = purpose === 'resource'
+    m = new UploadManager(projectId, resource ? resourceUploadTransport : browserUploadTransport, safeStorage(), {
+      onSourceCreated: () => invalidators.get(key)?.(),
+      storeScope: resource ? 'ressource:' : '',
     })
-    registry.set(projectId, m)
+    registry.set(key, m)
   }
   return m
 }
 
-export function useUploads(projectId: string): { manager: UploadManager; items: UploadItem[] } {
+export function useUploads(projectId: string, purpose: UploadPurpose = 'source'): { manager: UploadManager; items: UploadItem[] } {
   const qc = useQueryClient()
-  const manager = getUploadManager(projectId)
+  const manager = getUploadManager(projectId, purpose)
   useEffect(() => {
-    invalidators.set(projectId, () => {
+    invalidators.set(`${purpose}:${projectId}`, () => {
+      if (purpose === 'resource') {
+        // Kurzer Präfix: Platzierungen und Planung hängen ebenfalls an der Bibliothek
+        void qc.invalidateQueries({ queryKey: ['p', projectId] })
+        return
+      }
       void qc.invalidateQueries({ queryKey: qk.sources(projectId) })
       void qc.invalidateQueries({ queryKey: qk.uploads(projectId) })
       void qc.invalidateQueries({ queryKey: qk.steps(projectId) })
       void qc.invalidateQueries({ queryKey: qk.jobs(projectId) })
     })
-  }, [projectId, qc])
+  }, [projectId, purpose, qc])
   const items = useSyncExternalStore(
     (cb) => manager.subscribe(() => cb()),
     () => manager.getItems(),

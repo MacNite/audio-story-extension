@@ -488,6 +488,9 @@ def fork(db: Session, source: ScriptVersion, note: str = "") -> ScriptVersion:
             )
         )
     db.flush()
+    from ..inserts.placement import copy_layers
+
+    copy_layers(db, source.id, v)  # Platzierungen zusätzlicher Audioressourcen
     return v
 
 
