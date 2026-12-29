@@ -167,6 +167,19 @@ def build_plan(db: Session, v: ScriptVersion, block_ids: list[str] | None = None
     return sorted(plans.values(), key=lambda c: c.idx)
 
 
+def preview_blocks(db: Session, version_id: str) -> list[str]:
+    """Ausschnitt der Kurzvorschau: zusammenhängend ab dem ersten gesprochenen Block."""
+    bl = [b for b in script_svc.blocks(db, version_id) if script_svc.spoken_text(b.text)]
+    chosen, roles, chars = [], set(), 0
+    for b in bl:
+        chosen.append(b.id)
+        roles.add(b.role_id)
+        chars += len(b.text)
+        if (len(roles) >= 2 and chars > 350) or chars > 900:
+            break
+    return chosen
+
+
 def plan_to_json(plans: list[ChapterPlan]) -> dict[str, Any]:
     return {
         "chapters": [
@@ -727,8 +740,10 @@ _STEM_NAMES = {
 }
 
 
-def _ffmpeg(cmd: list[str], abort: Abort = None, poll_seconds: float = 1.0) -> None:
-    """Führt FFmpeg aus; ``abort`` wird regelmäßig aufgerufen und beendet den Prozess bei Abbruch."""
+def _ffmpeg(cmd: list[str], abort: Abort = None, poll_seconds: float = 1.0) -> str:
+    """Führt FFmpeg aus; ``abort`` wird regelmäßig aufgerufen und beendet den Prozess bei Abbruch.
+
+    Liefert die Meldungen von FFmpeg (für Messwerte wie den Spitzenpegel)."""
     with tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err)
         try:
@@ -751,6 +766,8 @@ def _ffmpeg(cmd: list[str], abort: Abort = None, poll_seconds: float = 1.0) -> N
             err.seek(0)
             tail = err.read().decode(errors="replace").strip().splitlines()[-3:]
             raise UserFacingError("FFmpeg-Verarbeitung fehlgeschlagen: " + " | ".join(tail)[:300])
+        err.seek(max(0, err.seek(0, 2) - 65536))
+        return err.read().decode(errors="replace")
 
 
 # ---------------------------------------------------------------------------

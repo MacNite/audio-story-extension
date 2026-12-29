@@ -19,6 +19,7 @@ import { StepHeader } from '../../project/StepHeader'
 import type { StepProps } from '../../project/stepProps'
 import { SOUND_STEP, stepAfterScript, stepPath } from '../../project/steps'
 import { ToolPortal } from '../../project/ToolSlot'
+import { CuePanel } from '../resources/CuePanel'
 import { AssetsPanel } from './AssetsPanel'
 import { BibleView } from './BibleView'
 import { NewVersionForm } from './NewVersionForm'
@@ -279,6 +280,7 @@ export default function ScriptStep({ projectId, project, step }: StepProps) {
                     Freigegebene Versionen sind schreibgeschützt. Für Änderungen „Neue Version bearbeiten“ wählen – die Freigabe bleibt erhalten.
                   </Notice>
                 ) : null}
+                {chapters.length ? <CuePanel projectId={projectId} versionId={version.id} layer="script" editable={isDraft} /> : null}
                 {chapters.length ? (
                   <>
                     <ChapterTabs chapters={chapters} current={chapter?.id ?? null} onSelect={setChapterId} version={version} />

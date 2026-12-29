@@ -1,7 +1,7 @@
 # Sicherung und Wiederherstellung
 
 Gesichert werden müssen **Datenbank** und **Mediendaten** (`/data`: Originale, Transkript-Stände,
-Hörproben, Stimmversionen, Renderings, Exporte, Szenenvorschauen und die Geräuschbibliothek
+Hörproben, Stimmversionen, Renderings, Exporte, zusätzliche Audioressourcen, Szenenvorschauen und die Geräuschbibliothek
 `/data/sound-library` des Soundstudios). Modelle und der Ollama-Cache lassen sich jederzeit neu
 laden und müssen nicht gesichert werden.
 

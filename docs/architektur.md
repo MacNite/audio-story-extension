@@ -125,6 +125,24 @@ Paket `backend/hoerwerk/sound/`, Anleitung in [soundstudio.md](soundstudio.md).
   ein, die Produktion mischt nur freigegebene Pläne (`mix.py`, FFmpeg-Filtergraph mit Ducking).
 * **Credits** (`credits.py`) nur für tatsächlich gemischte Dateien.
 
+## Zusätzliche Audioressourcen
+
+Paket `backend/hoerwerk/inserts/`, Anleitung in [audioressourcen.md](audioressourcen.md). Bewusst getrennt von
+Quellen (keine `Source`-Zeilen, keine Analyse) und vom Soundstudio (keine Geräusch-/Musikspuren).
+
+* **Bibliothek** (`library.py`): gleiche fortsetzbare Uploads wie Quellen (`Upload.purpose = resource`), beim
+  Abschluss entsteht eine `AudioResource`; der Auftrag `prepare_resource` prüft Lesbarkeit, Dauer und Pegel.
+* **Platzierung** (`placement.py`): ein deterministischer Auflöser für alle Ansichten und den Start.
+  `AudioCuePlan` je Fassung und Ebene (`script`, `production`) mit Revision, `AudioCue` je Einzelplatzierung
+  an stabilen Kapitel-, Szenen- oder Blockkennungen. Vorrang: Projektvorgabe → Skript → Produktion.
+* **Eingefrorener Stand:** `Production.plan["inserts"]` enthält Kennungen, Prüfsummen, Anker und Reihenfolge.
+  Wiederaufnahme und Aktualisierung lesen nur diesen Stand; Export-Fingerabdrücke schließen ihn ein.
+* **Montage** (`assembly.py`): Sprachmischung (samt Soundstudio) wird wie bisher erzeugt und danach an
+  Satzpausen blockweise mit verlustfreien Arbeitskopien verkettet – ohne Mischbus, Blenden oder
+  Lautheitsanpassung der Einfügungen. Soundstudio-Klänge pausieren während einer Einspielung. Aus dem
+  Ergebnis entstehen WAV-Master, M4B, MP3 und Kapitelmarken.
+* **Zuordnung:** Buchanfang/-ende gehören zum ersten/letzten Kapitel, „zwischen den Kapiteln“ zum vorherigen.
+
 ## Datenhaltung
 
 ```
@@ -138,6 +156,7 @@ Paket `backend/hoerwerk/sound/`, Anleitung in [soundstudio.md](soundstudio.md).
     renders/<xx>/<schlüssel>-<var>.wav  Satz-Cache (Schlüssel aus Text, Stimme, Engine, Parametern)
     previews/                         Vorhören einzelner Blöcke
     previews/sound/<plan>/<schlüssel>/  Szenenvorschauen des Soundstudios (Mischung und Stems)
+    resources/<ressource>/original.*  zusätzliche Audioressourcen (unverändert, nur lesbar)
     assets/                           Musik und Geräusche (mit Lizenzhinweis)
     exports/<produktion>/             Kapitelmischungen, Master, M4B, MP3, WAV
   sound-library/<xx>/<sha256>.<ext>   Geräuschbibliothek (inhaltsadressiert, projektübergreifend)

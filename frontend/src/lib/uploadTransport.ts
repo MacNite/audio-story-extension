@@ -1,5 +1,6 @@
 import { ApiError, CSRF_HEADER, csrfToken } from '../api/client'
 import { sourceApi } from '../api/endpoints'
+import { resourceApi } from '../api/resources'
 import type { UploadInfo } from '../api/types'
 import type { UploadTransport } from './upload'
 
@@ -60,4 +61,11 @@ export const browserUploadTransport: UploadTransport = {
   abort: async (id) => {
     await sourceApi.abortUpload(id)
   },
+}
+
+/** Zusätzliche Audioressourcen: gleicher Übertragungsweg, aber nie eine Quelle. */
+export const resourceUploadTransport: UploadTransport = {
+  ...browserUploadTransport,
+  create: (projectId, filename, size, resourceType) => resourceApi.createUpload(projectId, filename, size, resourceType),
+  complete: (id) => resourceApi.completeUpload(id),
 }

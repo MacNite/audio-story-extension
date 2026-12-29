@@ -1,8 +1,8 @@
 """Credits und Lizenznachweise für eine Produktion.
 
-Erzeugt nur Einträge für Geräusche, die in genau diesem Export tatsächlich verwendet werden
-(eingefrorener Vertonungsplan). Dateien: ``credits.txt``, ``credits.json``, ``lizenzen.md``,
-``lizenzen.html`` (ohne externe Ressourcen, alle Texte HTML-maskiert).
+Erzeugt nur Einträge für Geräusche und eingefügte Audioressourcen, die in genau diesem Export
+tatsächlich verwendet werden (eingefrorener Stand). Dateien: ``credits.txt``, ``credits.json``,
+``lizenzen.md``, ``lizenzen.html`` (ohne externe Ressourcen, alle Texte HTML-maskiert).
 """
 
 from __future__ import annotations
@@ -61,12 +61,28 @@ def collect(db: Session, sound: dict[str, Any] | None) -> list[dict[str, Any]]:
     return sorted(out, key=lambda x: (not x["attribution_required"], x["title"].lower()))
 
 
+def for_plan(db: Session, plan: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Nachweise einer Produktion: Geräusche des Soundstudios und eingefügte Audioressourcen."""
+    from ..inserts.placement import attribution_items
+
+    return collect(db, (plan or {}).get("sound")) + attribution_items((plan or {}).get("inserts"))
+
+
 def write(project: Project, items: list[dict[str, Any]], out_dir: Path, *, test_mode: bool) -> list[Path]:
     """Schreibt die Nachweisdateien (leer, wenn keine Geräusche verwendet werden)."""
     if not items:
         return []
+    # Zusammenfassender Satz passend zum Inhalt; reine Geräuschlisten behalten den bisherigen Wortlaut
+    mixed, original = any(i["modified"] for i in items), any(not i["modified"] for i in items)
+    heading = "Lizenzen der Geräusche" if not original else "Lizenzen der Audiodateien"
+    notes = []
+    if mixed:
+        notes.append("Alle Geräusche wurden für das Hörspiel geschnitten, im Pegel angepasst bzw. gemischt.")
+    if original:
+        notes.append("Audioressourcen wurden vollständig und unverändert eingefügt.")
+    summary = " ".join(notes)
     files: list[Path] = []
-    header = f"Hörwerk Studio – Geräusch-Credits für „{project.title}“"
+    header = f"Hörwerk Studio – {'Audio' if original else 'Geräusch'}-Credits für „{project.title}“"
     lines = [header, "=" * len(header), ""]
     if test_mode:
         lines += ["TESTMODUS: synthetische Testdaten.", ""]
@@ -76,7 +92,11 @@ def write(project: Project, items: list[dict[str, Any]], out_dir: Path, *, test_
             f"  Quelle: {it['provider_label']}"
             + (f" ({it['upstream_source']})" if it["upstream_source"] else "")
         )
-        lines.append("  Bearbeitet: geschnitten, Pegel angepasst bzw. mit Effekten gemischt.")
+        lines.append(
+            "  Bearbeitet: geschnitten, Pegel angepasst bzw. mit Effekten gemischt."
+            if it["modified"]
+            else "  Unverändert und vollständig eingefügt (nur ins Exportformat umgerechnet)."
+        )
     lines.append("")
     p = out_dir / "credits.txt"
     storage.atomic_write_bytes(p, "\n".join(lines).encode())
@@ -89,7 +109,7 @@ def write(project: Project, items: list[dict[str, Any]], out_dir: Path, *, test_
         ).encode(),
     )
     files.append(p)
-    md = [f"# Lizenzen der Geräusche – {project.title}", ""]
+    md = [f"# {heading} – {project.title}", ""]
     md.append("| Titel | Urheber | Quelle | Lizenz | Namensnennung |")
     md.append("|---|---|---|---|---|")
     for it in items:
@@ -101,7 +121,7 @@ def write(project: Project, items: list[dict[str, Any]], out_dir: Path, *, test_
             "erforderlich" if it["attribution_required"] else "nicht erforderlich",
         ]
         md.append("| " + " | ".join(c.replace("|", "/").replace("\n", " ") for c in cells) + " |")
-    md += ["", "Alle Geräusche wurden für das Hörspiel geschnitten, im Pegel angepasst bzw. gemischt.", ""]
+    md += ["", summary, ""]
     p = out_dir / "lizenzen.md"
     storage.atomic_write_bytes(p, "\n".join(md).encode())
     files.append(p)
@@ -124,11 +144,11 @@ def write(project: Project, items: list[dict[str, Any]], out_dir: Path, *, test_
     doc = (
         '<!doctype html><html lang="de"><head><meta charset="utf-8">'
         f"<title>Lizenzen – {html.escape(project.title)}</title></head><body>"
-        f"<h1>Lizenzen der Geräusche – {html.escape(project.title)}</h1>"
+        f"<h1>{heading} – {html.escape(project.title)}</h1>"
         '<table border="1" cellpadding="4"><thead><tr><th>Titel</th><th>Urheber</th><th>Quelle</th>'
         "<th>Lizenz</th><th>Lizenztext</th><th>Namensnennung</th></tr></thead>"
         f"<tbody>{rows}</tbody></table>"
-        "<p>Alle Geräusche wurden für das Hörspiel geschnitten, im Pegel angepasst bzw. gemischt.</p>"
+        f"<p>{summary}</p>"
         "</body></html>"
     )
     p = out_dir / "lizenzen.html"

@@ -937,6 +937,9 @@ export interface Estimate {
   bytes_needed: number
   basis: Record<string, { rtf: number; measured_at: string; cpu_threads: number }>
   chapters?: { idx: number; title: string; sentences: number }[]
+  /** Anteil der zusätzlichen Audioressourcen (in bytes_needed bereits enthalten) */
+  insert_seconds?: number
+  insert_bytes?: number
 }
 
 export interface PlanVoice {
@@ -957,6 +960,8 @@ export interface ProductionPlan {
   disk: DiskStatus
   problems: PlanProblem[]
   ready: boolean
+  /** Zusätzliche Audioressourcen der Abspielfolge */
+  resources?: { count: number; added_seconds: number; added_bytes: number; skipped: boolean } | null
 }
 
 export interface ExportFile {
@@ -990,6 +995,8 @@ export interface ProductionSummary {
   exports: ExportFile[]
   /** Eingemischter Vertonungsplan (Soundstudio); null = ohne Geräusche produziert */
   sound?: { plan_number: number | null; events: number } | null
+  /** Eingefrorene Audioressourcen; `outside`/`boundary` nur bei Vorschauen */
+  resources?: { skipped: boolean; count: number; seconds: number; outside: number | null; boundary: boolean; titles: string[] } | null
 }
 
 export interface RenderVariant {

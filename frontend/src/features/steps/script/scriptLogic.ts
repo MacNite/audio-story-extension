@@ -41,7 +41,7 @@ export function missingCasting(v: ScriptVersionDetail, roleNames: Map<string, st
 }
 
 /** Speicherschlüssel, die zur Skriptfassung gehören (Blöcke, Reihenfolge, Kapitel, Handlungsplan, Titel). */
-const SCRIPT_SAVE_PREFIXES = ['block:', 'move:', 'chapter:', 'outline:', 'version-title:'] as const
+const SCRIPT_SAVE_PREFIXES = ['block:', 'move:', 'chapter:', 'outline:', 'version-title:', 'cues:script:'] as const
 
 export function isScriptSaveKey(key: string): boolean {
   return SCRIPT_SAVE_PREFIXES.some((p) => key.startsWith(p))

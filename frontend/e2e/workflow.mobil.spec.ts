@@ -59,6 +59,23 @@ for (const step of STEPS) {
   })
 }
 
+test('Audioressourcen mobil: Bibliothek und Abspielreihenfolge ohne Überlauf', async () => {
+  await page.goto(`/projekte/${projectId}/schritt/quellen`)
+  await page.getByTestId('tab-resources').click()
+  await expect(page.getByTestId('resource-card').first()).toBeVisible()
+  await expectNoHorizontalOverflow(page)
+  await shot(page, 'mobil-08-audioressourcen')
+  await page.goto(`/projekte/${projectId}/schritt/produktion`)
+  await page.getByTestId('cue-panel').scrollIntoViewIfNeeded()
+  await expect(page.getByTestId('sequence-insert').first()).toBeVisible()
+  await expectNoHorizontalOverflow(page)
+  await page.getByTestId('add-placement').first().click()
+  await expect(page.getByTestId('placement-dialog')).toBeVisible()
+  await expectNoHorizontalOverflow(page)
+  await shot(page, 'mobil-09-platzieren')
+  await page.getByTestId('placement-dialog').getByRole('button', { name: 'Abbrechen' }).click()
+})
+
 test('Werkzeuge, Player und Transkriptsuche mobil', async () => {
   // Werkzeugbereich (Aufträge) als Schublade
   await page.getByTestId('open-tools').click()

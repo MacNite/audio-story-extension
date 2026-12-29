@@ -138,6 +138,10 @@ class Upload(Base):
     received_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
     status: Mapped[str] = mapped_column(String(20), default="open")  # open|complete|aborted
     source_id: Mapped[str | None] = mapped_column(String(32))
+    # "source": Hörbuchquelle (Analyse, Transkription); "resource": fertige Audioressource zum Einfügen
+    purpose: Mapped[str] = mapped_column(String(16), default="source", server_default="source")
+    resource_type: Mapped[str | None] = mapped_column(String(20))
+    resource_id: Mapped[str | None] = mapped_column(String(32))
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = _ts()
 
@@ -1054,3 +1058,88 @@ class SoundSecret(Base):
     meta: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)  # nie geheim (z. B. Ablaufzeit)
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = _ts()
+
+
+# ---------------------------------------------------------------------------
+# Zusätzliche Audioressourcen: fertige Dateien (Intro, Titelmusik, Trenner …), unverändert eingefügt
+# ---------------------------------------------------------------------------
+class AudioResource(Base):
+    """Hochgeladene Audiodatei eines Projekts. Das Original wird nie verändert, nie analysiert (keine
+    Transkription, keine Sprecher- oder Stimmverarbeitung) und nie an andere Dienste übertragen."""
+
+    __tablename__ = "audio_resources"
+    id: Mapped[str] = _id()
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(300))
+    original_filename: Mapped[str] = mapped_column(String(300))
+    ext: Mapped[str] = mapped_column(String(10))
+    stored_path: Mapped[str] = mapped_column(String(500))
+    # Verlustfreie Arbeitskopie zum Abspielen, falls Browser das Original nicht wiedergeben können
+    proxy_path: Mapped[str | None] = mapped_column(String(500))
+    sha256: Mapped[str] = mapped_column(String(64), index=True)
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+    format_name: Mapped[str] = mapped_column(String(80), default="")
+    codec: Mapped[str] = mapped_column(String(80), default="")
+    duration_s: Mapped[float] = mapped_column(Float, default=0.0)
+    sample_rate: Mapped[int] = mapped_column(Integer, default=0)
+    channels: Mapped[int] = mapped_column(Integer, default=0)
+    bit_rate: Mapped[int] = mapped_column(Integer, default=0)
+    peak_db: Mapped[float | None] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(20), default="checking")  # checking|ready|error
+    error: Mapped[str | None] = mapped_column(Text)
+    # Hinweise der technischen Prüfung (Übersteuerung, Umrechnung …) – nie eine Änderung am Original
+    notes: Mapped[list[Any]] = mapped_column(JSONType, default=list)
+    resource_type: Mapped[str] = mapped_column(String(20), default="other")
+    default_placement: Mapped[str] = mapped_column(String(20), default="manual")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    rights_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rights_statement: Mapped[str | None] = mapped_column(Text)
+    license_code: Mapped[str] = mapped_column(String(20), default="own")
+    license_version: Mapped[str] = mapped_column(String(10), default="")
+    author: Mapped[str] = mapped_column(String(300), default="")
+    source_url: Mapped[str] = mapped_column(String(500), default="")
+    license_note: Mapped[str] = mapped_column(Text, default="")
+    # Entfernt, aber noch von Produktionen gebraucht: Original bleibt bis zu deren Löschung liegen
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+
+
+class AudioCuePlan(Base):
+    """Platzierungsebene einer Skriptfassung: ``script`` (Schritt 5) oder ``production`` (Schritt 7)."""
+
+    __tablename__ = "audio_cue_plans"
+    __table_args__ = (UniqueConstraint("version_id", "layer"),)
+    id: Mapped[str] = _id()
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    version_id: Mapped[str] = mapped_column(ForeignKey("script_versions.id", ondelete="CASCADE"))
+    layer: Mapped[str] = mapped_column(String(12))
+    revision: Mapped[int] = mapped_column(Integer, default=0)
+    # Ressourcen-ID → {"placement": Standardregel oder null, "skip": [Kapitel-IDs], "excluded": bool}
+    rules: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    # Anker → Reihenfolge der Einträge ("default:<ressource>" bzw. "cue:<id>")
+    anchor_order: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
+    # Nur Produktion: ausdrücklich ohne zusätzliche Audioressourcen
+    skip_all: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+
+
+class AudioCue(Base):
+    """Einzelplatzierung einer Audioressource an einem stabilen Anker (Kapitel, Szene, Block)."""
+
+    __tablename__ = "audio_cues"
+    id: Mapped[str] = _id()
+    plan_id: Mapped[str] = mapped_column(ForeignKey("audio_cue_plans.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    resource_id: Mapped[str] = mapped_column(ForeignKey("audio_resources.id", ondelete="CASCADE"), index=True)
+    # Nur Produktion: ersetzt diese Platzierung aus dem Skript
+    base_cue_id: Mapped[str | None] = mapped_column(String(32))
+    scope: Mapped[str] = mapped_column(String(20))
+    target_sid: Mapped[str | None] = mapped_column(String(80))
+    # Bezeichnung des Ziels beim Speichern – erklärt eine später nicht mehr auflösbare Platzierung
+    target_label: Mapped[str] = mapped_column(String(300), default="")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = _ts()

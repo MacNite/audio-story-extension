@@ -426,8 +426,8 @@ export const productionApi = {
       `/api/projects/${enc(pid)}/production/plan${versionId ? `?version_id=${enc(versionId)}` : ''}`,
     ),
   benchmark: (pid: string) => api.post<Job>(`/api/projects/${enc(pid)}/production/benchmark`, {}),
-  preview: (pid: string, versionId: string) =>
-    api.post<Job>(`/api/projects/${enc(pid)}/production/preview`, { version_id: versionId }),
+  preview: (pid: string, versionId: string, opts: { insert?: string; script_only?: boolean } = {}) =>
+    api.post<Job>(`/api/projects/${enc(pid)}/production/preview`, { version_id: versionId, ...opts }),
   start: (pid: string, versionId: string, withoutSound = false) =>
     api.post<{ production_id: string; job: Job }>(`/api/projects/${enc(pid)}/production/start`, {
       version_id: versionId,

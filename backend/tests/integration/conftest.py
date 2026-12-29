@@ -198,3 +198,56 @@ def user_client(app: Any, name: str, *, change_password: bool = True) -> tuple[A
         assert r.status_code == 200, r.text
         h = {"X-CSRF-Token": r.json()["csrf_token"]}
     return c, h
+
+
+MASTER = "pytest-master-schluessel-0123456789abcdef"
+
+
+@pytest.fixture()
+def api(authed: tuple[Any, dict[str, str]], monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """Kurzschreibweise für angemeldete Anfragen mit Statusprüfung."""
+    from sqlalchemy import select
+
+    from hoerwerk.config import get_settings
+
+    c, h = authed
+    monkeypatch.setenv("HOERWERK_TEXTAI_MASTER_KEY", MASTER)
+    get_settings.cache_clear()
+
+    class A:
+        client = c
+        headers = h
+
+        def req(self, method: str, url: str, expect: int | tuple[int, ...] = 200, **kw: Any) -> Any:
+            r = c.request(method, url, headers=h, **kw)
+            exp = expect if isinstance(expect, tuple) else (expect,)
+            assert r.status_code in exp, f"{method} {url} → {r.status_code}: {r.text[:800]}"
+            return r.json() if r.headers.get("content-type", "").startswith("application/json") else r
+
+        def get(self, url: str, **kw: Any) -> Any:
+            return self.req("GET", url, **kw)
+
+        def post(self, url: str, body: Any = None, **kw: Any) -> Any:
+            return self.req("POST", url, json=body, **kw)
+
+        def put(self, url: str, body: Any = None, **kw: Any) -> Any:
+            return self.req("PUT", url, json=body, **kw)
+
+        def patch(self, url: str, body: Any = None, **kw: Any) -> Any:
+            return self.req("PATCH", url, json=body, **kw)
+
+    yield A()
+    from hoerwerk.db import session_scope
+    from hoerwerk.models import AppSetting, SoundSecret
+
+    with session_scope() as db:  # globale Sound-Einstellungen zurücksetzen
+        row = db.get(AppSetting, "sound")
+        if row is not None:
+            db.delete(row)
+        for s in db.scalars(select(SoundSecret)).all():
+            db.delete(s)
+    from hoerwerk.redis_client import get_redis
+
+    for k in get_redis().scan_iter("sound:*"):
+        get_redis().delete(k)
+    get_settings.cache_clear()

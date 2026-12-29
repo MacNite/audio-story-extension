@@ -7,7 +7,7 @@ import os
 import shutil
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import FileResponse
@@ -17,6 +17,7 @@ from sqlalchemy import func, select, text
 from .. import audio, jobs, storage
 from ..config import get_settings
 from ..errors import Conflict, NotFound, UserFacingError
+from ..inserts import library as inserts
 from ..models import Segment, Source, SourceChapter, Upload, utcnow
 from ..serializers import job_to_dict
 from ..services.assignments import busy_sources
@@ -80,6 +81,9 @@ def get_source(db: Any, source_id: str) -> Source:
 class UploadIn(BaseModel):
     filename: str = Field(min_length=1, max_length=300)
     size: int = Field(gt=0)
+    # „source“: Hörbuchquelle; „resource“: fertige Audioressource (nie analysiert oder transkribiert)
+    purpose: Literal["source", "resource"] = "source"
+    resource_type: str | None = Field(default=None, max_length=20)
 
 
 def _lock_upload(db: Any, upload_id: str) -> None:
@@ -127,6 +131,9 @@ def upload_to_dict(u: Upload) -> dict[str, Any]:
         "offset": u.received_bytes,
         "status": u.status,
         "source_id": u.source_id,
+        "purpose": u.purpose,
+        "resource_type": u.resource_type,
+        "resource_id": u.resource_id,
         "chunk_size": min(get_settings().max_chunk_bytes, 8 * 1024 * 1024),
     }
 
@@ -146,8 +153,16 @@ def create_upload(project_id: str, body: UploadIn, _: AuthDep, db: DB) -> dict[s
             f"Die Datei ist größer als erlaubt ({s.max_upload_bytes / 1e9:.0f} GB).",
             "HOERWERK_MAX_UPLOAD_BYTES anpassen oder Datei teilen.",
         )
+    if body.purpose == "resource" and (body.resource_type or "other") not in inserts.TYPES:
+        raise UserFacingError("Unbekannte Art der Audioressource.")
     storage.require_free_space(body.size * 3)  # Original + Upload + Analysefassung
-    u = Upload(project_id=project_id, filename=Path(body.filename).name[:300], size_bytes=body.size)
+    u = Upload(
+        project_id=project_id,
+        filename=Path(body.filename).name[:300],
+        size_bytes=body.size,
+        purpose=body.purpose,
+        resource_type=(body.resource_type or "other") if body.purpose == "resource" else None,
+    )
     db.add(u)
     db.flush()
     _upload_path(u.id).touch()
@@ -155,8 +170,15 @@ def create_upload(project_id: str, body: UploadIn, _: AuthDep, db: DB) -> dict[s
 
 
 @router.get("/projects/{project_id}/uploads")
-def list_uploads(project_id: str, _: AuthDep, db: DB) -> list[dict[str, Any]]:
-    rows = db.scalars(select(Upload).where(Upload.project_id == project_id, Upload.status == "open")).all()
+def list_uploads(
+    project_id: str, _: AuthDep, db: DB, purpose: Literal["source", "resource"] = "source"
+) -> list[dict[str, Any]]:
+    """Unterbrochene Uploads je Zweck – ein Audioressourcen-Upload erscheint nie als Hörbuchquelle."""
+    rows = db.scalars(
+        select(Upload).where(
+            Upload.project_id == project_id, Upload.status == "open", Upload.purpose == purpose
+        )
+    ).all()
     return [upload_to_dict(u) for u in rows]
 
 
@@ -209,6 +231,8 @@ def complete_upload(upload_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
     db.refresh(u)
     if u.status == "complete" and u.source_id:
         return source_to_dict(db, get_source(db, u.source_id))
+    if u.status == "complete" and u.resource_id:
+        return inserts.to_dict(db, inserts.get(db, u.resource_id))
     if u.status != "open":
         raise Conflict("Dieser Upload wurde abgebrochen.", "Datei erneut hochladen.")
     path = _upload_path(u.id)
@@ -225,6 +249,17 @@ def complete_upload(upload_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
         db.commit()
         path.unlink(missing_ok=True)
         raise
+    if u.purpose == "resource":
+        # Fertige Audioressource: kein Source-Datensatz, keine Analyse, keine Transkription – nur eine
+        # technische Prüfung (lesbar, Spitzenpegel, verlustfreie Arbeitskopie)
+        storage.require_free_space(size + int(float(info["duration"] or 0) * 192_000))
+        r = inserts.create_from_upload(db, u, path, info, storage.sha256_file(path))
+        u.status = "complete"
+        u.resource_id = r.id
+        db.flush()
+        jobs.create_job(db, "prepare_resource", u.project_id, {"resource_id": r.id}, dedupe=r.id)
+        path.unlink(missing_ok=True)
+        return inserts.to_dict(db, r)
     # Laufzeitbasierte Platzprüfung: Analysefassung (16 kHz, 16 Bit) + Zwischenstände, unabhängig davon,
     # wie stark das Original komprimiert ist
     storage.require_free_space(int(float(info["duration"] or 0) * 32000 * 1.5))
@@ -290,7 +325,7 @@ def abort_upload(upload_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
     _lock_upload(db, u.id)
     if u.status == "complete":
         raise Conflict(
-            "Der Upload ist bereits abgeschlossen.", "Die Quelle kann in der Liste gelöscht werden."
+            "Der Upload ist bereits abgeschlossen.", "Die Datei kann in der Liste gelöscht werden."
         )
     u.status = "aborted"
     db.commit()
