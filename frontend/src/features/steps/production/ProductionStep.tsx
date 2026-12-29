@@ -18,7 +18,6 @@ import {
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
-import { ApiError } from '../../../api/client'
 import { media, productionApi, scriptApi, speakerApi } from '../../../api/endpoints'
 import { qk } from '../../../api/keys'
 import { soundApi, soundKeys } from '../../../api/sound'
@@ -51,6 +50,7 @@ import type { StepProps } from '../../project/stepProps'
 import { SOUND_STEP, stepPath } from '../../project/steps'
 import { ToolPortal } from '../../project/ToolSlot'
 import { CuePanel } from '../resources/CuePanel'
+import { flushCues, flushForPreview } from '../resources/cueSaves'
 import { describeEstimate, describeResources } from './productionLogic'
 
 const EXPORT_LABEL: Record<string, string> = {
@@ -513,15 +513,16 @@ export default function ProductionStep({ projectId, project, step }: StepProps) 
   const productLabel = project.kind === 'radio_play' ? 'Hörspiel' : 'Hörbuch'
 
   const preview = useMutation({
-    mutationFn: (vid: string) => productionApi.preview(projectId, vid),
+    mutationFn: async (vid: string) => {
+      await flushForPreview(save, vid)
+      return productionApi.preview(projectId, vid)
+    },
     onSuccess: (j) => upsertJob(qc, j),
   })
   const start = useMutation({
     mutationFn: async (vid: string) => {
       // Gerade geänderte Platzierungen zuerst speichern – die Produktion friert den Serverstand ein
-      if (!(await save.flushAll((key) => key.startsWith('cues:')))) {
-        throw new ApiError(0, 'Eine Änderung an den Audioressourcen ist nicht gespeichert.', 'Bitte unter „Audioressourcen & Abspielreihenfolge“ wiederholen.')
-      }
+      await flushCues(save, vid)
       return productionApi.start(projectId, vid, project.sound_enabled && !soundReady && withoutSound)
     },
     onSuccess: (r) => {

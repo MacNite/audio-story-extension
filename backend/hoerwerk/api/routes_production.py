@@ -316,10 +316,7 @@ def start_production(project_id: str, body: StartIn, _: AuthDep, db: DB) -> dict
         if vv is None:
             raise UserFacingError("Eine Stimmversion fehlt.")
         voice_svc.ensure_synthesis_allowed(db, vv)
-    skip_resources = body.without_resources
-    if skip_resources is None:
-        skip_resources = placement.load_layer(db, v.id, "production").skip_all
-    inserts = placement.snapshot(db, v, skip=skip_resources)
+    inserts = placement.snapshot(db, v, skip=body.without_resources)
     storage.require_free_space(
         prod.estimate(db, plans)["bytes_needed"] + placement.frozen_cost(inserts["items"])["added_bytes"]
     )

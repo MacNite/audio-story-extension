@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -16,6 +17,8 @@ from ..models import AuthSession, Project, User
 from ..security import CSRF_HEADER, SESSION_COOKIE, lookup_session
 
 DB = Annotated[Session, Depends(get_db, scope="function")]
+CLIENT_HEADER = "x-client-id"  # zufällige Kennung des Browser-Tabs (nur für Live-Ereignisse)
+CLIENT_ID_RE = re.compile(r"[A-Za-z0-9-]{8,64}")
 UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
 # Solange ein neues Passwort fällig ist, sind nur diese Endpunkte erlaubt
 PASSWORD_CHANGE_PATHS = {"/api/auth/password", "/api/auth/logout", "/api/auth/me"}
@@ -61,6 +64,9 @@ def require_auth(request: Request, db: DB) -> Auth:
         )
     # Ab hier prüft jede geladene Projektzeile die Sichtbarkeit für diesen Benutzer (access.py)
     bind_actor(db, user)
+    client_id = request.headers.get(CLIENT_HEADER, "")
+    if CLIENT_ID_RE.fullmatch(client_id):
+        db.info["client_id"] = client_id
     return Auth(user, sess)
 
 

@@ -159,3 +159,5 @@ Konflikte kommen als HTTP 409 mit `code`: `stale_revision`, `link_required`, `sp
 Migration `0008_speaker_editor` ergänzt nur Spalten: `projects.speaker_mode` (leer = getrennt, wie bisher),
 `projects.speakers_confirmation`, `segments.role_manual` und `script_versions.assignment_fingerprint`. Schon
 gesetzte Rollen an Abschnitten gelten als Handarbeit; frühere Bestätigungen bleiben gültig.
+Migration `0010_confirmation_baseline` hinterlegt für sie den Stand beim Update als Vergleich, damit auch dort
+spätere Änderungen Schritt 3 auf „Veraltet“ setzen.

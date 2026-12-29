@@ -13,7 +13,6 @@ from hoerwerk.db import session_scope
 from hoerwerk.models import (
     DiarizationTurn,
     Job,
-    Project,
     Role,
     ScriptBlock,
     Segment,
@@ -892,10 +891,36 @@ def test_confirmation_names_reasons_and_becomes_stale(ed: Any) -> None:
     assert step["status"] == "veraltet" and step["stale"] and s.info()["confirmation"]["stale"]
     s.undo()  # exakt der bestätigte Stand
     assert s.get(f"/api/projects/{s.pid}")["steps"][2]["status"] == "fertig"
-    with session_scope() as db:  # Bestätigung aus älterer Fassung gilt weiter
-        db.get(Project, s.pid).speakers_confirmation = None
-    s.assign(b, [gb[0]["id"]], speaker=CLEAR)
-    assert s.get(f"/api/projects/{s.pid}")["steps"][2]["status"] == "fertig"
+
+
+def test_changes_are_announced_after_commit(ed: Any, monkeypatch: Any) -> None:
+    """Andere Ansichten laden erst nach dem Speichern neu; der auslösende Tab ist erkennbar."""
+    from hoerwerk import events
+
+    s = ed("Melden")
+    a = s.book()
+    g = s.tl(a)["segments"]
+    seen: list[Any] = []
+
+    def record(pid: str, what: str, extra: Any = None) -> None:
+        with session_scope() as db:  # eigene Verbindung: sieht nur Gespeichertes
+            seen.append((pid, what, extra, db.get(Segment, g[0]["id"]).speaker_id))
+
+    changes = f"/api/projects/{s.pid}/changes"
+    before = s.get(changes)["revision"]
+    real = events.project_event
+    monkeypatch.setattr(events, "project_event", record)
+    s.h["X-Client-Id"] = "tab-12345678"
+    r = s.assign(a, [g[0]["id"]], speaker=new("A"))
+    assert seen == [(s.pid, "speakers", {"origin": "tab-12345678"}, r["created_speaker_id"])]
+    s.assign(a, [g[0]["id"]], speaker=use("fremd"), status=400)
+    assert len(seen) == 1, "abgelehnte Änderungen melden nichts"
+    s.undo()
+    assert [x[3] for x in seen] == [r["created_speaker_id"], None]
+    monkeypatch.setattr(events, "project_event", real)
+    assert s.get(changes)["revision"] == before
+    s.mode("separate")
+    assert s.get(changes)["revision"] not in ("", before)
 
 
 def test_large_source_stays_quick(ed: Any) -> None:

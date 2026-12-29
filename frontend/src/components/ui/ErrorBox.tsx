@@ -10,6 +10,7 @@ export function ErrorBox({
   hint,
   onRetry,
   retryLabel = 'Erneut versuchen',
+  onDiscard,
   className,
   compact,
 }: {
@@ -18,6 +19,8 @@ export function ErrorBox({
   hint?: string | null
   onRetry?: () => void
   retryLabel?: string
+  /** Bietet „Verwerfen“ an, wenn die fehlgeschlagene Änderung aufgegeben werden darf */
+  onDiscard?: () => void
   className?: string
   compact?: boolean
 }) {
@@ -41,6 +44,11 @@ export function ErrorBox({
       {onRetry ? (
         <Button size="sm" variant="secondary" icon={<RotateCcw className="size-3.5" aria-hidden />} onClick={onRetry}>
           {retryLabel}
+        </Button>
+      ) : null}
+      {onDiscard ? (
+        <Button size="sm" variant="ghost" onClick={onDiscard}>
+          Verwerfen
         </Button>
       ) : null}
     </div>

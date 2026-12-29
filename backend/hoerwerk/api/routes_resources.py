@@ -9,7 +9,8 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from .. import jobs
-from ..errors import UserFacingError
+from ..errors import Conflict, UserFacingError
+from ..events import project_changed
 from ..inserts import library, placement
 from ..models import utcnow
 from ..services import script as script_svc
@@ -78,6 +79,7 @@ def patch_resource(resource_id: str, body: ResourcePatch, _: AuthDep, db: DB) ->
         if value is not None:
             setattr(r, name, value.strip())
     db.flush()
+    project_changed(db, r.project_id, "resources")
     return library.to_dict(db, r)
 
 
@@ -91,6 +93,7 @@ def confirm_rights(resource_id: str, body: RightsIn, _: AuthDep, db: DB) -> dict
     r.rights_confirmed_at = utcnow() if body.confirmed else None
     r.rights_statement = library.RIGHTS_STATEMENT if body.confirmed else None
     db.flush()
+    project_changed(db, r.project_id, "resources")
     return library.to_dict(db, r)
 
 
@@ -108,20 +111,32 @@ def verify_resource(resource_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
 @router.delete("/resources/{resource_id}")
 def delete_resource(resource_id: str, _: AuthDep, db: DB, force: bool = False) -> dict[str, Any]:
     r = library.get(db, resource_id)
-    return {"ok": True, "file_removed": library.remove(db, r, force=force)}
+    project_id = r.project_id
+    file_removed = library.remove(db, r, force=force)
+    project_changed(db, project_id, "resources")
+    return {"ok": True, "file_removed": file_removed}
 
 
 class OrderIn(BaseModel):
     ids: list[str] = Field(max_length=2000)
+    # Reihenfolge, von der diese Änderung ausging – weicht sie ab, wurde anderswo sortiert (409)
+    base: list[str] | None = Field(default=None, max_length=2000)
 
 
 @router.post("/projects/{project_id}/resources/order")
 def order_resources(project_id: str, body: OrderIn, _: AuthDep, db: DB) -> dict[str, bool]:
-    get_project(db, project_id)
+    p = get_project(db, project_id)
+    db.refresh(p, with_for_update=True)  # gleichzeitige Sortierungen nacheinander prüfen und speichern
     rows = {r.id: r for r in library.listing(db, project_id)}
     if set(body.ids) != set(rows) or len(body.ids) != len(rows):
         raise UserFacingError("Die Liste ist nicht mehr aktuell.", "Seite neu laden und erneut sortieren.")
+    if body.base is not None and body.base != list(rows):
+        raise Conflict(
+            "Die Reihenfolge wurde inzwischen an anderer Stelle geändert.",
+            "Prüfe die aktuelle Reihenfolge und sortiere bei Bedarf erneut.",
+        )
     library.reorder([rows[i] for i in body.ids])
+    project_changed(db, project_id, "resources")
     return {"ok": True}
 
 
@@ -162,4 +177,5 @@ def put_cues(
 ) -> dict[str, Any]:
     v = script_svc.get_version(db, version_id, lock=True)
     placement.save_layer(db, v, layer, body.model_dump())
+    project_changed(db, v.project_id, "resources")
     return placement.overview(db, v)

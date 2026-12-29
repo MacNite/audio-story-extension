@@ -12,6 +12,7 @@ from .. import jobs
 from ..config import get_settings
 from ..engines import catalog
 from ..errors import Conflict, NotFound, UserFacingError
+from ..events import project_changed
 from ..models import (
     Project,
     Role,
@@ -237,6 +238,7 @@ def list_speakers(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
             "expected_speakers": project.expected_speakers,
             "preset": project.diarization_preset,
             "presets": catalog.preset_status(),
+            "default": catalog.default_embedding(),
             "isolation_available": get_settings().test_mode or catalog.spec_installed(catalog.SEPARATION)[0],
         },
         "undo": undo_info(op),
@@ -271,6 +273,7 @@ def undo_speakers(project_id: str, _: AuthDep, db: DB, body: UndoIn | None = Non
         snap = last.snapshot
         asg.ensure_idle(db, project_id, snap["sources"] if last.kind == "editor" else snap.get("turns", {}))
     op = idn.undo(db, project_id)
+    project_changed(db, project_id, "speakers")
     out: dict[str, Any] = {"undone": op.label, "kind": op.kind, "job": None}
     if op.kind == "diarize":  # Stimmabdrücke und Hörproben des früheren Stands neu bilden
         out["job"] = job_to_dict(jobs.create_job(db, "speaker_profiles", project_id, {}))
@@ -289,7 +292,9 @@ def refresh_speakers(project_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
 def accept_reliable(project_id: str, _: AuthDep, db: DB) -> dict[str, int]:
     get_project(db, project_id)
     with asg.mode_guard(db, project_id):
-        return idn.accept_reliable(db, project_id)
+        out = idn.accept_reliable(db, project_id)
+    project_changed(db, project_id, "speakers")
+    return out
 
 
 @router.get("/sources/{source_id}/speaker-timeline")
@@ -311,6 +316,7 @@ def make_dialogue(source_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
 def delete_dialogue(source_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
     src = get_source(db, source_id)
     isolation.track_path(src.project_id, src.id).unlink(missing_ok=True)
+    project_changed(db, src.project_id, "speakers")
     return {"ok": True}
 
 
@@ -351,6 +357,7 @@ def patch_speaker(speaker_id: str, body: SpeakerPatch, _: AuthDep, db: DB) -> di
         idn.set_verified(s, body.verified)
     if body.aliases is not None:
         s.aliases = list(dict.fromkeys(spk.clean_name(a) for a in body.aliases if a.strip()))
+    project_changed(db, s.project_id, "speakers")
     return {"ok": True}
 
 
@@ -379,6 +386,7 @@ def merge(body: MergeIn, _: AuthDep, db: DB) -> dict[str, bool]:
     target, others = _merge_args(db, body)
     with asg.mode_guard(db, target.project_id):
         idn.merge(db, target, others, override=body.override)
+    project_changed(db, target.project_id, "speakers")
     return {"ok": True}
 
 
@@ -403,6 +411,7 @@ def different(body: PairIn, _: AuthDep, db: DB) -> dict[str, bool]:
     if a.project_id != b.project_id or a.id == b.id:
         raise UserFacingError("Wähle zwei verschiedene Sprecher desselben Projekts.")
     idn.reject_pair(db, a, b)
+    project_changed(db, a.project_id, "speakers")
     return {"ok": True}
 
 
@@ -416,6 +425,7 @@ def split(speaker_id: str, body: SplitIn, _: AuthDep, db: DB) -> dict[str, Any]:
     s = get_speaker(db, speaker_id)
     with asg.mode_guard(db, s.project_id):
         new = idn.split(db, s, body.segment_ids, body.name)
+    project_changed(db, s.project_id, "speakers")
     return {"id": new.id, "name": new.name}
 
 
@@ -435,7 +445,10 @@ def suggest_split(speaker_id: str, _: AuthDep, db: DB) -> dict[str, Any]:
 
 @router.post("/speakers/{speaker_id}/clips/suggest")
 def resuggest_clips(speaker_id: str, _: AuthDep, db: DB) -> list[dict[str, Any]]:
-    return [clip_to_dict(c) for c in spk.select_clips(db, get_speaker(db, speaker_id))]
+    s = get_speaker(db, speaker_id)
+    clips = spk.select_clips(db, s)
+    project_changed(db, s.project_id, "speakers")
+    return [clip_to_dict(c) for c in clips]
 
 
 class ClipIn(BaseModel):
@@ -470,6 +483,7 @@ def add_clip(speaker_id: str, body: ClipIn, _: AuthDep, db: DB) -> dict[str, Any
         manual=True,
         warnings=["Manuell gewählt – Referenztext prüfen"] if not body.ref_text else [],
     )
+    project_changed(db, s.project_id, "speakers")
     return clip_to_dict(clip)
 
 
@@ -499,6 +513,7 @@ def patch_clip(clip_id: str, body: ClipPatch, _: AuthDep, db: DB) -> dict[str, A
         c.warnings = [w for w in (c.warnings or []) if "Referenztext" not in w]
     if body.favorite is not None:
         c.favorite = body.favorite
+    project_changed(db, get_speaker(db, c.speaker_id).project_id, "speakers")
     return clip_to_dict(c)
 
 
@@ -509,8 +524,10 @@ def delete_clip(clip_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
     c = db.get(SpeakerClip, clip_id)
     if c is None:
         raise NotFound("Hörprobe")
+    project_id = get_speaker(db, c.speaker_id).project_id
     storage.resolve(c.path).unlink(missing_ok=True)
     db.delete(c)
+    project_changed(db, project_id, "speakers")
     return {"ok": True}
 
 
@@ -528,6 +545,7 @@ def decide_match(match_id: str, decision: str, _: AuthDep, db: DB) -> dict[str, 
         target, other = (a, b) if a.speech_seconds >= b.speech_seconds else (b, a)
         with asg.mode_guard(db, target.project_id):
             idn.merge(db, target, [other])
+        project_changed(db, m.project_id, "speakers")
         return {"ok": True, "status": "accepted"}
     if decision == "reject":
         idn.reject(db, m)
@@ -535,6 +553,7 @@ def decide_match(match_id: str, decision: str, _: AuthDep, db: DB) -> dict[str, 
         m.status = decision
     else:
         raise UserFacingError("Entscheidung muss accept, reject, unsure, later oder pending sein.")
+    project_changed(db, m.project_id, "speakers")
     return {"ok": True, "status": m.status}
 
 
@@ -593,6 +612,7 @@ def create_role(project_id: str, body: RoleIn, _: AuthDep, db: DB) -> dict[str, 
         )
         db.add(r)
         db.flush()
+    project_changed(db, project_id, "roles")
     return role_to_dict(r)
 
 
@@ -626,6 +646,7 @@ def patch_role(role_id: str, body: RolePatch, _: AuthDep, db: DB) -> dict[str, A
             if v is None or v.project_id != r.project_id:
                 raise UserFacingError("Stimme gehört nicht zu diesem Projekt.")
         r.voice_id = data["voice_id"] or None
+    project_changed(db, r.project_id, "roles")
     return role_to_dict(r)
 
 
@@ -636,6 +657,7 @@ def delete_role(role_id: str, _: AuthDep, db: DB) -> dict[str, bool]:
         raise NotFound("Rolle")
     for s in db.scalars(select(Segment).where(Segment.role_id == role_id)).all():
         s.role_id, s.role_manual = None, False
+    project_changed(db, r.project_id, "roles")
     db.delete(r)
     return {"ok": True}
 
@@ -651,6 +673,7 @@ def decide_proposal(role_id: str, speaker_id: str, decision: str, _: AuthDep, db
     with asg.mode_guard(db, r.project_id):
         role_svc.decide(db, r, speaker_id, accept=decision == "accept")
         db.flush()
+    project_changed(db, r.project_id, "roles")
     return role_to_dict(r)
 
 
@@ -688,5 +711,6 @@ def confirm_speakers(project_id: str, _: AuthDep, db: DB, body: ConfirmIn | None
         )
     p.speakers_confirmed_at = utcnow()
     p.speakers_confirmation = asg.confirmation_stamp(db, p, check)
+    project_changed(db, project_id, "speakers")
     p.last_step = max(p.last_step, 4)
     return {"ok": True, "open": check["open"]}

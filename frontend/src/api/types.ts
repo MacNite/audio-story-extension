@@ -376,6 +376,11 @@ export type MatchStatus = 'pending' | 'later' | 'unsure'
 
 export type DiarizePreset = 'fast' | 'balanced' | 'accurate'
 
+export interface DiarizeDefault {
+  preset: DiarizePreset | null
+  model: string
+  installed: boolean
+}
 export interface DiarizePresetInfo {
   key: DiarizePreset
   label: string
@@ -596,6 +601,8 @@ export interface SpeakerOverview {
     expected_speakers: number | null
     preset: DiarizePreset | null
     presets: DiarizePresetInfo[]
+    /** Gilt ohne Auswahl; `preset` ist null, wenn keine Stufe das eingestellte Modell verwendet */
+    default: DiarizeDefault
     isolation_available: boolean
   }
   undo: UndoInfo | null

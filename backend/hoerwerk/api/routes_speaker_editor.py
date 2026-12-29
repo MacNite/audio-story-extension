@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 
 from ..errors import UserFacingError
+from ..events import project_changed
 from ..models import Project, Segment, Source, SpeakerOperation, utcnow
 from ..services import assignments as asg
 from ..services import identities as idn
@@ -128,6 +129,7 @@ def assign(project_id: str, body: AssignIn, _: AuthDep, db: DB) -> dict[str, Any
     )
     p.last_step = max(p.last_step, 3)
     p.updated_at = utcnow()
+    project_changed(db, project_id, "speakers")
     return {
         "revision": asg.revision(db, body.source_id),
         "segment_ids": [s.id for s in res.segments],
@@ -153,6 +155,7 @@ def set_mode(project_id: str, body: ModeIn, _: AuthDep, db: DB) -> dict[str, Any
     p = db.scalar(select(Project).where(Project.id == get_project(db, project_id).id).with_for_update())
     assert p is not None
     editor.set_mode(db, p, body.mode)
+    project_changed(db, project_id, "speakers")
     return {"mode": asg.mode_of(p), "mode_chosen": True}
 
 

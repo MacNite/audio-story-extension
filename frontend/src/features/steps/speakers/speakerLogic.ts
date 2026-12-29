@@ -1,4 +1,4 @@
-import type { DiarizePresetInfo, EvidenceKind, ReviewItem, ReviewKind, Role, Speaker, TimelineSegment } from '../../../api/types'
+import type { DiarizeDefault, DiarizePreset, DiarizePresetInfo, EvidenceKind, ReviewItem, ReviewKind, Role, Speaker, TimelineSegment } from '../../../api/types'
 
 /** Erwartete Stimmenzahl: leer = keine Angabe (0), sonst ganze Zahl; ungültig → null. */
 export function parseExpected(raw: string, upper = 50): number | null {
@@ -9,10 +9,20 @@ export function parseExpected(raw: string, upper = 50): number | null {
   return n >= 1 && n <= upper ? n : null
 }
 
-/** Vorauswahl: Projektwert, sonst „Ausgewogen“, sonst die erste installierte Voreinstellung. */
-export function defaultPreset(current: DiarizePresetInfo['key'] | null, presets: DiarizePresetInfo[]): DiarizePresetInfo['key'] | null {
-  const ok = (k: string | null) => presets.some((p) => p.key === k && p.installed)
+/**
+ * Vorauswahl: Projektwert, sonst das auf dem Server eingestellte Modell – ein Update oder ein zusätzlich
+ * geladenes Modell ändert die Wahl nicht von selbst. Nur wenn das Modell fehlt, wird eine installierte Stufe
+ * vorgeschlagen. null = Servermodell ohne eigene Stufe (oder nichts installiert).
+ */
+export function defaultPreset(
+  current: DiarizePreset | null,
+  server: DiarizeDefault | null,
+  presets: DiarizePresetInfo[],
+): DiarizePreset | null {
+  const ok = (k: string | null | undefined) => presets.some((p) => p.key === k && p.installed)
   if (current && ok(current)) return current
+  if (!current && server?.installed) return server.preset
+  if (server?.preset && ok(server.preset)) return server.preset
   if (ok('balanced')) return 'balanced'
   return presets.find((p) => p.installed)?.key ?? null
 }

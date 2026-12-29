@@ -325,6 +325,17 @@ def preset_status() -> list[dict[str, Any]]:
     ]
 
 
+def default_embedding() -> dict[str, Any]:
+    """Modell, das ohne gewählte Voreinstellung gilt; ``preset`` ist leer, wenn keine Stufe es verwendet."""
+    s = get_settings()
+    emb = s.diarization_embedding
+    return {
+        "preset": next((k for k, (_, e, _help) in PRESETS.items() if e == emb), None),
+        "model": EMBEDDING[emb].label,
+        "installed": s.test_mode or all(spec_installed(x)[0] for x in selected_diarization_specs()),
+    }
+
+
 def catalog_status() -> list[dict[str, Any]]:
     selected = {sp.key for sp in selected_diarization_specs()}
     out = []

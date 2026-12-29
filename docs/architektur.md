@@ -51,6 +51,10 @@ laufen als UID 568 mit schreibgeschütztem Root-Dateisystem, ohne Capabilities u
 * **Live-Status:** Worker schreiben Ereignisse in einen Redis-Stream; die API liefert sie per SSE
   (`/api/events`, `Last-Event-ID`, Wiederverbindung). Die Oberfläche fällt bei Störungen auf Abfragen
   per Intervall zurück.
+* **Änderungen anderer Ansichten:** Sprecher-, Editor- und Ressourcen-Routen melden sie mit
+  `events.project_changed` erst nach dem Datenbank-Commit. Das Ereignis trägt die Kennung des auslösenden
+  Browser-Tabs (`X-Client-Id`), der selbst nicht neu lädt. Ohne SSE fragt die Oberfläche
+  `GET /api/projects/{id}/changes` ab und lädt nur bei neuem Wert neu.
 
 ## Text-KI (lokal, hybrid, extern)
 

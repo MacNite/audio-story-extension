@@ -22,6 +22,7 @@ import { formatBytes, formatDateTime, formatNumber, formatPrecise, plural } from
 import { AUDIO_EXTENSIONS, isAllowedAudio } from '../../../lib/upload'
 import { resourceTrack } from '../resources/cueLogic'
 import { DropZone, InterruptedUploads, UploadList } from './UploadParts'
+import { useResourceOrder } from './useResourceOrder'
 
 /** Textfeld, das beim Verlassen oder mit Enter speichert. */
 function SavedInput({
@@ -296,7 +297,6 @@ function ResourceCard({
 
 export function ResourcesTab({ projectId, disk }: { projectId: string; disk: DiskStatus | undefined }) {
   const qc = useQueryClient()
-  const save = useSave()
   const { manager, items } = useUploads(projectId, 'resource')
   const list = useQuery({
     queryKey: resourceKeys.list(projectId),
@@ -312,24 +312,12 @@ export function ResourcesTab({ projectId, disk }: { projectId: string; disk: Dis
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   )
-  const resources = list.data?.resources ?? []
+  const { resources, reorder } = useResourceOrder(projectId, list.data?.resources ?? [])
   const refresh = () => qc.invalidateQueries({ queryKey: ['p', projectId] })
   const addFiles = (files: File[]) => {
     const ok = files.filter((f) => isAllowedAudio(f.name))
     setRejected(files.filter((f) => !isAllowedAudio(f.name)).map((f) => f.name))
     if (ok.length) manager.add(ok, type)
-  }
-  const reorder = (ids: string[]) => {
-    qc.setQueryData<ResourceList>(resourceKeys.list(projectId), (prev) =>
-      prev ? { ...prev, resources: ids.map((id) => prev.resources.find((r) => r.id === id)!).filter(Boolean) } : prev,
-    )
-    void save.run('resource-order', async () => {
-      try {
-        await resourceApi.order(projectId, ids)
-      } finally {
-        void refresh()
-      }
-    })
   }
   const onDragEnd = (e: DragEndEvent) => {
     if (!e.over || e.active.id === e.over.id) return

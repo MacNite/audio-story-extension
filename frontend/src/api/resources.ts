@@ -191,7 +191,9 @@ export const resourceApi = {
   verify: (id: string) => api.post<unknown>(`/api/resources/${enc(id)}/verify`, {}),
   remove: (id: string, force = false) =>
     api.delete<{ ok: boolean; file_removed: boolean }>(`/api/resources/${enc(id)}${force ? '?force=true' : ''}`),
-  order: (pid: string, ids: string[]) => api.post<{ ok: boolean }>(`/api/projects/${enc(pid)}/resources/order`, { ids }),
+  /** `base`: Reihenfolge, von der die Änderung ausgeht – weicht der Server ab, antwortet er mit 409 */
+  order: (pid: string, ids: string[], base: string[]) =>
+    api.post<{ ok: boolean }>(`/api/projects/${enc(pid)}/resources/order`, { ids, base }),
   cues: (versionId: string) => api.get<CueOverview>(`/api/script-versions/${enc(versionId)}/cues`),
   saveCues: (versionId: string, layer: CueLayer, state: LayerState) =>
     api.put<CueOverview>(`/api/script-versions/${enc(versionId)}/cues/${layer}`, state),
