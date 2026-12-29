@@ -57,7 +57,8 @@ const library = async () => (await api.get<{ resources: Resource[] }>(`/api/proj
 const sequence = () => page.getByTestId('sequence-insert').locator('p.font-semibold').allTextContents()
 
 test.beforeAll(async ({ browser }) => {
-  page = await browser.newPage()
+  // Eigener Kontext statt browser.newPage(): nur so lässt sich ein zweiter Tab derselben Sitzung öffnen
+  page = await (await browser.newContext()).newPage()
   api = new Api(page)
   await login(page)
   await page.getByRole('button', { name: `Weiterarbeiten an ${PROJECT_TITLE}` }).click()
@@ -70,7 +71,7 @@ test.beforeAll(async ({ browser }) => {
 })
 
 test.afterAll(async () => {
-  await page?.close()
+  await page?.context().close()
 })
 
 test('Schritt 1: Audioressourcen hochladen, beschreiben und Rechte bestätigen', async () => {
